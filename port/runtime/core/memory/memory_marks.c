@@ -45,9 +45,14 @@ static struct { uint64_t addr, size, missed, first; } top[TOP_N];
 static int ntop;
 
 int mem_marks_init(void) {
+#ifdef __PROSPERO__
+    // PS5 uses ps5_mem.c's soft write watch (rt_ww_mark) instead of RT_MARKS_BASE (which is above PS_LIMIT).
+    return 1;
+#else
     if (!plat_mem_reserve(RT_MARKS_BASE, MARKS_SIZE, 0) || !plat_mem_commit(RT_MARKS_BASE, MARKS_SIZE)) return 0;
     plat_mem_name(marks, MARKS_SIZE, "mkw page marks");
     return 1;
+#endif
 }
 
 // Not on ARM: the mark is a plain store after the guest's, which x86 shows to other threads in that order and ARM may
@@ -72,6 +77,10 @@ void mem_marks_plugin(void) {
 }
 
 void mem_marks_config(void) {
+#ifdef __PROSPERO__
+    mode = 0;
+    return;
+#else
     const char *e = cfg_get("MKW_PAGE_MARKS");
     by_default = !e || !*e;
     mode = e && !strcmp(e, "check") ? MODE_CHECK : rt_knob("PAGE_MARKS", default_mode());
@@ -80,12 +89,18 @@ void mem_marks_config(void) {
     static const char *const what[] = {"", "answer the write tracking", "answer in the B blocks", "answer in the A blocks",
                                        "checked against the OS"};
     if (mode) rt_log("mem: page marks %s (MKW_PAGE_MARKS)", what[mode]);
+#endif
 }
 
 static void mark_pages(uint64_t addr, uint64_t n) {
+#ifdef __PROSPERO__
+    void ps5_ww_note(uint64_t addr, uint64_t n);
+    ps5_ww_note(addr, n);
+#else
     if (!n || addr >= RT_ADDRESS_LIMIT) return;
     uint64_t last = addr + n - 1 < RT_ADDRESS_LIMIT ? addr + n - 1 : RT_ADDRESS_LIMIT - 1;
     memset(marks + addr / PAGE, 1, last / PAGE - addr / PAGE + 1);
+#endif
 }
 
 // check: the pages of [addr, addr + n) reported with no mark until now, taken off the open ones.
