@@ -190,6 +190,14 @@ int ov_lan_address(uint8_t ip[4], uint8_t mask[4]) {
     if (lan_scan(want, lan_offer, &best) < 0) return -1;
     if (best.seen) a = best.a, m = best.m;
     if (!a.s_addr && want.s_addr) a = want, m.s_addr = htonl(0xffffff00u);   // MKW_LAN_IP not on an interface: /24
+#ifdef __PROSPERO__
+    // (ps5) Fall back to 127.0.0.1/24 if no LAN interface was found so LAN Play -> 2P -> Create Room
+    // (local 2P split-screen Free Roam) always works even offline.
+    if (!a.s_addr) {
+        a.s_addr = htonl(0x7f000001u);
+        m.s_addr = htonl(0xffffff00u);
+    }
+#endif
     if (a.s_addr && is_tailscale(a)) m.s_addr = htonl(0xffc00000u);   // the range, even when picked by want
     if (!a.s_addr) {
         rt_log("nifm: no network interface with a local network address: no LAN");

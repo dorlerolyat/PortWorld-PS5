@@ -36,3 +36,7 @@ replay_par_pipe = 1
 replay_par_scan = 1
 early_walk = 1
 sleep_yield = 1
+
+; Local 2P split-screen Free Roam (offline via LAN Play -> 2P -> Create Room)
+lan = 1
+
