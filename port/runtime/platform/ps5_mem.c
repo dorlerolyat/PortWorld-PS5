@@ -1667,8 +1667,14 @@ int plat_mem_decommit(uint64_t addr, uint64_t n) {
 
 int plat_mem_protect(uint64_t addr, uint64_t n, int prot) {
     if (!n) return 1;
-    uint64_t lo = down(addr, CPG), hi = up(addr + n, CPG);
-    if (prot != PLAT_PROT_RW && (lo != addr || hi != addr + n)) return 0;   // closing: whole console pages only
+    uint64_t lo, hi;
+    if (prot == PLAT_PROT_RW) {
+        lo = down(addr, CPG), hi = up(addr + n, CPG);
+    } else {
+        // Narrowing access on 16 KiB console pages: only tighten whole console pages fully inside [addr, addr + n),
+        // leaving any partial boundary console page at its more permissive neighbour's access (like 16 KiB Linux).
+        lo = up(addr, CPG), hi = down(addr + n, CPG);
+    }
     int k = prot == PLAT_PROT_RW ? KPROT_READ | KPROT_WRITE : prot == PLAT_PROT_READ ? KPROT_READ : 0;
     big_enter();
     int ok = 1;

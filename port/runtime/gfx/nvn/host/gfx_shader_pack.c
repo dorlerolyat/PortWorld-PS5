@@ -24,10 +24,14 @@ void gfx_shader_pack_open(const char *dir) {
     snprintf(p, sizeof p, "%s/shaders.pack", dir);
     uint64_t pack_time = plat_path_write_time(p), dir_time = plat_path_write_time(dir);
     if (!pack_time) return;
+#ifndef __PROSPERO__
     if (dir_time > pack_time) {
         rt_log("gfx_shader: %s is older than its folder: the loose files are read", p);
         return;
     }
+#else
+    (void)dir_time;
+#endif
     PlatFile *f = plat_file_open(p);
     uint8_t head[16];
     uint32_t version = 0, n = 0;
