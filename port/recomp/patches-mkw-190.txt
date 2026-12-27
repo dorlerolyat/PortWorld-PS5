@@ -129,6 +129,12 @@ spin sdk 70c68c 70c7b8 70c7c8   # 32 instructions; loads
 set lan MKW_LAN 0
 site lan main c66e6c 391e127f 391e1274   # strb wzr, [x19, #0x784] -> strb w20: LAN Play chosen; 1.0.0's bf1d44; 1.8.0's bdfc2c
 
+# Experimental 2P/3P/4P Free Roam (MKW_FREEROAM_MP=1): in ReadyFreeRun (main+0x1d0af50), zero w20 before
+# `tbz w20, #0, #0x1d0b01c` so it always takes the multi-player branch (main+0x1d0b01c) which queries the
+# local player count (0x352010) and configures split-screen viewports (0x992aa0: 1/2/4-way) and frame budget (0x352040).
+set freeroam_mp MKW_FREEROAM_MP 0
+site freeroam_mp main 1d0afb4 2a0003f4 2a1f03f4   # mov w20, w0 -> mov w20, wzr
+
 # zstd on the host's libzstd (runtime/sdk/ov/ov_zstd.c). main+0xe2280 is ZSTD_decompressMultiFrame: the only function
 # with both frame magics (0xfd2fb528, 0x184d2a50); main+0xe1c60, the one-shot wrapper (0xd0 bytes, the call at +0x94 as
 # 1.0.0's main+0x407d34), and main+0xf0a10 call it.

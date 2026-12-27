@@ -426,6 +426,7 @@ static const CfgRow rows[] = {
     K("EARLY_READ_RANGE"),
     // (ps5) PortWorld-PS5 keys
     K("DEPTH_CLEAR_ALL"),
+    K("FREEROAM_MP"),
     K("GPU_MEM_LIMIT_HEAP0"),
     K("GPU_MEM_LIMIT_HEAP1"),
     K("IMG_DEDICATED_KIB"),

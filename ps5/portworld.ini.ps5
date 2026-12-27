@@ -39,4 +39,6 @@ sleep_yield = 1
 
 ; Local 2P split-screen Free Roam (offline via LAN Play -> 2P -> Create Room)
 lan = 1
+; Experimental 2P/3P/4P Free Roam (ReadyFreeRun keeps local player count instead of forcing 1P)
+freeroam_mp = 1
 

@@ -80,6 +80,8 @@ void ps5_boot(void) {
         if (root[0]) break;
         if (plat_dir_exists(probe)) snprintf(root, sizeof root, "%s", probe);
     }
+    // (ps5) Allow internal /data/mkwps5 when no USB/ext drive holds mkwps5
+    if (!root[0] && plat_dir_exists("/data/mkwps5")) snprintf(root, sizeof root, "/data/mkwps5");
     // (Port World, 30/11) the all-in-one .ffpkg brings the game and its data inside the image (/app0, read-only):
     // nothing to copy by hand, so the writable data folder (saves, logs, caches) may not exist yet. Make it beside
     // the titles on the extended storage, else on the first USB drive.
