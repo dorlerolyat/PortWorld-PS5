@@ -1,7 +1,9 @@
-// Copyright (c) 2026 MacNativeGames contributors; Copyright (c) 2026 Valiantsin Dzerakh;
-// Copyright (c) Ryujinx Team and Contributors. MIT License.
-/* Delay, standard reverb and compressor DSP; the one-length delay ring (no tap reads an unwritten slot).
-   Runtime samples are normalized floats. */
+// Adapted from MacNativeGames games/totk/runtime/audio_effects.c @ b75be8c (MIT, Copyright (c) 2026 MacNativeGames contributors).
+// The one-length delay ring (no tap reads an unwritten slot): totk-pc-recomp d22a19c (MIT).
+// Algorithms from Ryujinx.Audio (MIT, Copyright (c) Ryujinx Team and Contributors).
+/* Delay, standard reverb and compressor DSP, ported from Ryujinx.Audio.
+   Copyright (c) Ryujinx Team and Contributors. MIT license:
+   third_party/licenses/Ryujinx-Audio.txt. Runtime samples are normalized floats. */
 #include "audio_effects.h"
 #include "host.h"
 #include <math.h>
@@ -46,7 +48,7 @@ static float line_tap(const DelayLine *d,unsigned sample,int offset) {
 static float gain10(float x) { return x>=0?1:x<=-5.3f?0:powf(10,x); }
 static const float fdn_time[4][4]={{53.953247f,79.192566f,116.238770f,130.615295f},{53.953247f,79.192566f,116.238770f,170.615295f},{5,10,5,10},{47.03f,71,103,170}};
 static const float decay_time[4][4]={{7,9,13,17},{7,9,13,17},{1,1,1,1},{7,7,13,9}};
-/* Early reflections are indexed by EarlyMode. These are the reference DSP's five
+/* Early reflections are indexed by EarlyMode. These are Ryujinx.Audio's five
    tables; its own version reads the first row for every mode. */
 static const float early_time[5][10]={
     {0,3.5f,2.8f,3.9f,2.7f,13.4f,7.9f,8.4f,9.9f,12},

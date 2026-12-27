@@ -11,8 +11,8 @@ from glsl.common import PT, RZ, URZ, Unsupported, multi_load, pred, reg
 class ThreadOps:
     def fswzadd(self, i: Insn) -> str:
         """FSWZADD Rd, Ra, Rc, mask: per quad lane, Ra * {1,1,-1,0}[k] + Rc * {1,-1,1,1}[k] with k the lane's 2 bits
-        of the mask; used for derivatives across a quad. SM86 swaps codes 1 and 2 against Maxwell's table
-        (SwizzleAdd, MIT): nvdisasm names code 2 NP (c - a) and 3 ZP (c)."""
+        of the mask; used for derivatives across a quad. SM86 swaps codes 1 and 2 against Maxwell's table (Ryujinx
+        SwizzleAdd.glsl, MIT): nvdisasm names code 2 NP (c - a) and 3 ZP (c), as eden-nx2 lower_to_maxwell.h FSWZADD."""
         self.uses_subgroup = True
         k = f"(({i.v('npCtrl')}u >> ((gl_SubgroupInvocationID & 3u) * 2u)) & 3u)"
         a, c = self.src_f(i, "a"), self.src_f(i, "c")
@@ -185,7 +185,7 @@ class ThreadOps:
     TASK_WORDS: ClassVar[int] = 1024  # payload words (4 KiB; RADV allows 16 KiB): 32 records of 10 words fit
 
     def task_isbe(self, i: Insn) -> str:
-        """Task programs (the NV_mesh_shader model on Ampere): ISBEWR.O.ATTR [0x4] is the
+        """Task programs (the NV_mesh_shader model on Ampere, eden-nx2 rows 89 and 97): ISBEWR.O.ATTR [0x4] is the
         number of mesh workgroups, ISBEWR.O.ATTR [Ra + 0x10 + n] the payload the mesh workgroups read at the same
         offsets; ISBERD.ATTR [RZ] reads word 0 of the input, the workgroup index (the task multiplies it by 32 and adds
         the lane). Measured on MKW's 7 task programs (31/10/2026)."""
@@ -238,8 +238,8 @@ class ThreadOps:
             # one at the end still returns, as every lane reaching it does
             predicated = i.v("Pg", PT) != PT or i.v("Pg@not", 0)
             return "exited = true;" if self.zombie and predicated else "return;"
-        # Each target with any component takes four registers, component c in base + c, written or not
-        # (PrepareForReturn, MIT): packing the written ones read the wrong
+        # Each target with any component takes four registers, component c in base + c, written or not (Ryujinx
+        # EmitterContext.PrepareForReturn, MIT; eden-nx2 exit_program.cpp): packing the written ones read the wrong
         # register in 117 FS with a partial mask (4617398a, omap 0b1001: w in R3, was R1).
         out, r = [], 0
         for rt in range(8):
@@ -252,8 +252,8 @@ class ThreadOps:
                     out.append(f"out_color{rt}[{comp}] = uintBitsToFloat(r{r + comp});")
                     self.out_attrs.add(rt)
             r += 4
-        # Depth two registers after the last colour target (the one between is the sample mask); counting
-        # components gives the same with whole targets. Without it a
+        # Depth two registers after the last colour target (the one between is the sample mask), as eden-nx2
+        # exit_program.cpp; Ryujinx GetDepthRegister counts components, the same with whole targets. Without it a
         # depth-only FS had no effect and the driver dropped it: the race's half-resolution depth stayed at 1.0 and its
         # lighting at 0 (run-race29, 31/10/2026).
         if self.sph.omap_depth:

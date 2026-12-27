@@ -1,6 +1,7 @@
 // NVN entry points beyond the core implementation that only report stored object state, attach debugging metadata,
 // convert timestamps or take hardware hints. None of them changes rendering
-// results. Copyright (c) 2026 jhaizhou. MIT License. Its *Deferred binds and
+// results. Ported from MacNativeGames games/totk/third_party/d2r_gfx/gfx/nvn/totk_nvn_ext.c @ b75be8cf (MIT,
+// Copyright (c) 2026 jhaizhou; origin d2r-mobile); mach timing and Metal wording dropped. Its *Deferred binds and
 // memory-callback switches live with the command buffer in nvn_api_cmd.c.
 #include <stdint.h>
 #include <string.h>
@@ -16,7 +17,7 @@
 void nvn_pool_invalidate(const pool_t *p, uint64_t off, uint64_t size) {
     if (!p->mem || nvn_gpu_only((uintptr_t)p->mem) || off >= p->size || !size) return;
     if (size > p->size - off) size = p->size - off;
-    mem_early_invalidate((uintptr_t)p->mem + off, size);   // PW_EARLY_READ: no wait for other bytes of its pages
+    mem_early_invalidate((uintptr_t)p->mem + off, size);   // MKW_EARLY_READ: no wait for other bytes of its pages
     gfx_backend()->guest_read((uintptr_t)p->mem + off, size);
 }
 
@@ -60,7 +61,7 @@ static uint64_t ticks_to_ns(uint64_t t) { return t * RT_TICK_NS; }
 // uint64_t nvnDeviceGetCurrentTimestampInNanoseconds(const NVNdevice *d)
 NVN_API(nvnDeviceGetCurrentTimestampInNanoseconds) { ret_x(c, ticks_to_ns(rt_ticks())); }
 // uint64_t nvnDeviceGetTimestampInNanoseconds(const NVNdevice *d, const NVNcounterData *counter)
-// The last value read is kept for PW_FRAME_TRACE (game.c): the frame object reads its GPU end time with it.
+// The last value read is kept for MKW_FRAME_TRACE (game.c): the frame object reads its GPU end time with it.
 volatile uint64_t nvn_timestamp_last;
 NVN_API(nvnDeviceGetTimestampInNanoseconds) {
     uint64_t t = ((const NVNcounterData *)arg_p(c, 1))->timestamp;
@@ -170,7 +171,7 @@ NVN_API(nvnTextureViewSetSwizzle) {
     v->set_swizzle = 1;
 }
 // void nvnTextureViewSetDepthStencilMode(NVNtextureView *v, NVNtextureDepthStencilMode mode): STENCIL makes the replay
-// sample a depth-stencil texture through a stencil-aspect view (vk_exec_view.c get_view)
+// sample a depth-stencil texture through a stencil-aspect view (vk_exec_view.c get_view; nxnative hle_nvn.c)
 NVN_API(nvnTextureViewSetDepthStencilMode) {
     uint32_t m = (uint32_t)arg_x(c, 1);
     if (m > NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL) rt_fatal("nvn: invalid texture view depth-stencil mode %u", m);

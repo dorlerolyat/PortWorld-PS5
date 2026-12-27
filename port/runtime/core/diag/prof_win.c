@@ -1,22 +1,29 @@
-// Sampling profiler (PW_PROFILE=<path>) and per-frame timing (PW_TRACE=perf). tools/prof_report.py reads the profile.
+// Sampling profiler (MKW_PROFILE=<path>) and per-frame timing (MKW_TRACE=perf). tools/prof_report.py reads the profile.
 // A host thread wakes every 1 ms and, for every other thread, suspends it, reads Rip and resumes it. The sampler never
 // allocates or takes a lock between SuspendThread and ResumeThread and never runs guest code. The profile is text:
 //   mkw-prof 1 / base <hex> / period_us / samples N / thread <tid> <samples> <in-exe samples> / module <base> <size> <path> /
-//   rip <hex> <count> <role> (the top PROF_TOP Rips per thread role: 1 main, 2 render, 3 replay, 0 any other) / stack <count> <rip> <caller> ... (PW_PROFILE_RENDER or
-//   PW_PROFILE_CHAINS only, the top PROF_STACKS call chains)
-// With PW_PROFILE_RENDER (the render thread) or PW_PROFILE_CHAINS=1 (every thread, chains of all threads summed: for
+//   rip <hex> <count> <role> (the top PROF_TOP Rips per thread role: 1 main, 2 render, 3 replay, 4 the replay's chunk
+//   threads, 5 the other guest threads, 6 the other vk threads, 7 MKW_PROFILE_HANDLE's guest thread, 0 any other) /
+//   stack <count> <rip> <caller> ...
+//   (MKW_PROFILE_RENDER or MKW_PROFILE_CHAINS only, the top PROF_STACKS call chains). Roles 4-6 come from the thread's
+//   name (plat_thread_new_ex's SetThreadDescription): the chunk threads record most of a race frame's submission
+//   (vk_exec_par.c) and were counted with every idle thread as "other", so the recording's own cost could not be read.
+// MKW_PROFILE_CPU=1: a thread that ran no cycle since its previous sample (QueryThreadCycleTime) is not sampled, so the
+// counts are CPU time, not wall time: the chunk threads wait for work most of a frame, and their waits in ntdll
+// otherwise outnumber their recording.
+// With MKW_PROFILE_RENDER (the render thread) or MKW_PROFILE_CHAINS=1 (every thread, chains of all threads summed: for
 // short frame ranges, as each sample copies a stack) the sampler also copies up to STK_COPY bytes of the suspended
 // thread's stack and, after
 // ResumeThread, unwinds the copy with the .pdata tables (RtlVirtualUnwind), so it takes no lock while the thread is
 // suspended. The unwind stops at the first frame outside the copy; deeper callers are cut.
-// PW_PROFILE_AT=<frame> writes the profile at that present and stops sampling, for a run that does not end by
+// MKW_PROFILE_AT=<frame> writes the profile at that present and stops sampling, for a run that does not end by
 // itself (--seconds counts the world clock, which stands still at the title).
-// PW_PROFILE_SLOW=<ms> keeps every thread's chains of the last half second in a ring (a thread outside the exe, mostly
+// MKW_PROFILE_SLOW=<ms> keeps every thread's chains of the last half second in a ring (a thread outside the exe, mostly
 // waiting, copies 8 KiB of stack, one in it STK_COPY; a thread that ran no cycle since its previous sample is not
 // suspended and repeats its previous chain; a sample that took over 2 ms to stop its thread, which happens while the
 // thread is in a long kernel call, is written as `tstall <tid> <ms into the window> <ms stopping> <rip>...` with the
 // chain where the thread stopped) and, after a present at least <ms> after the previous one, writes
-// that interval's samples (plus the 20 ms before) to <PW_PROFILE>.f<frame>: the profile format, one `stack 1` line per
+// that interval's samples (plus the 20 ms before) to <MKW_PROFILE>.f<frame>: the profile format, one `stack 1` line per
 // sample, and `tstack <tid> <ms into the window> <rip>...` lines that keep the thread and the time. At most 64 dumps.
 #include <windows.h>
 #include <psapi.h>
@@ -46,8 +53,9 @@
 
 typedef struct { uint64_t rip, n; } RipCount;
 #define PROF_DEPTH 24             // frames kept per call chain, the sampled Rip first
-// cycles, depth, last: PW_PROFILE_SLOW only, the thread's cycle count and chain at its previous sample
-typedef struct { DWORD tid; HANDLE h; uint64_t n, in_exe, cycles; uint32_t depth; uint64_t last[PROF_DEPTH]; } ThreadSlot;
+// cycles, depth, last: MKW_PROFILE_SLOW only, the thread's cycle count and chain at its previous sample
+// role: 4-6 by the thread's name (header), else 0; main, render and replay are told by their ids at each sample
+typedef struct { DWORD tid; HANDLE h; uint64_t n, in_exe, cycles; uint32_t depth; uint8_t role; uint64_t last[PROF_DEPTH]; } ThreadSlot;
 
 static RipCount table[PROF_SLOTS];
 typedef struct { uint64_t hash, n; uint32_t depth; uint64_t rip[PROF_DEPTH]; } StackCount;
@@ -61,17 +69,21 @@ static const char *out_path;
 static HANDLE sampler;
 static volatile LONG stop, written;
 static uintptr_t exe_lo, exe_hi;
-static int only_render;             // PW_PROFILE_RENDER=1: sample the render thread only
-static int only_main;               // PW_PROFILE_MAIN=1: sample the guest main thread only
-static int only_replay;             // PW_PROFILE_REPLAY=1: sample the replay thread only (PW_REPLAY_ASYNC)
-static int only_roles;              // PW_PROFILE_ROLES=1: main, render and replay only. With PW_PROFILE_SLOW the ring then
+static int only_render;             // MKW_PROFILE_RENDER=1: sample the render thread only
+static int only_main;               // MKW_PROFILE_MAIN=1: sample the guest main thread only
+static int only_replay;             // MKW_PROFILE_REPLAY=1: sample the replay thread only (MKW_REPLAY_ASYNC)
+static int only_roles;              // MKW_PROFILE_ROLES=1: main, render and replay only. With MKW_PROFILE_SLOW the ring then
                                     // holds ~11 s of those three instead of ~0.2 s of ~140 threads (wslow1, 06/11/2026)
-static int chains;                  // call chains are kept: PW_PROFILE_RENDER or PW_PROFILE_CHAINS
+static int chains;                  // call chains are kept: MKW_PROFILE_RENDER or MKW_PROFILE_CHAINS
+static int cpu_only;                // MKW_PROFILE_CPU=1: only threads that ran since their previous sample
+static uint32_t prof_handle;        // MKW_PROFILE_HANDLE=<guest handle, hex>: that guest thread is role 7 (one thread
+                                    // of the ~96 guest ones: crit_path.py names the one on the frame's critical path)
+#define CPU_IDLE_CYCLES 200000u     // MKW_PROFILE_CPU: fewer cycles since the last sample is a blocked thread (below)
 static volatile uint64_t cur_frame; // last presented frame
-static uint64_t frame_lo, frame_hi; // PW_PROFILE_FRAMES=<lo>-<hi>: sample only while presents lo..hi-1 are pending
-static int64_t world_lo, world_hi;  // PW_PROFILE_FRAMES=w<lo>-<hi>: only while the world clock is in [lo, hi) s (us)
+static uint64_t frame_lo, frame_hi; // MKW_PROFILE_FRAMES=<lo>-<hi>: sample only while presents lo..hi-1 are pending
+static int64_t world_lo, world_hi;  // MKW_PROFILE_FRAMES=w<lo>-<hi>: only while the world clock is in [lo, hi) s (us)
 
-#define SLOW_RING (1u << 15)        // PW_PROFILE_SLOW: about 0.5 s of samples of every thread
+#define SLOW_RING (1u << 15)        // MKW_PROFILE_SLOW: about 0.5 s of samples of every thread
 #define SLOW_DUMPS 64
 typedef struct { uint64_t t; DWORD tid; uint32_t depth; uint64_t rip[PROF_DEPTH]; } Sample;
 static Sample ring[SLOW_RING];
@@ -79,8 +91,8 @@ static uint64_t ring_n;
 #define STALL_RING 1024
 static Sample stalls[STALL_RING];   // t: when the stop began; rip[PROF_DEPTH - 1] holds the stop's ns
 static uint64_t stall_n;
-static uint64_t slow_ns;            // PW_PROFILE_SLOW in ns, 0 off
-static uint64_t write_at;           // PW_PROFILE_AT, 0 off
+static uint64_t slow_ns;            // MKW_PROFILE_SLOW in ns, 0 off
+static uint64_t write_at;           // MKW_PROFILE_AT, 0 off
 static volatile LONG64 dump_lo, dump_hi, dump_frame;   // the render thread asks for a window, the sampler writes it
 
 static void count_rip(uint64_t rip) {
@@ -114,6 +126,25 @@ static void count_stack(const uint64_t *rip, uint32_t depth) {
     stacks_dropped++;
 }
 
+// Whether rip is in a loaded module, which then stays loaded for good. The sampled thread runs again while its copy is
+// unwound, so a DLL freed meanwhile (the drivers probed at boot) took its unwind tables away under RtlVirtualUnwind: an
+// access violation in ntdll at boot (wload1, 25/12/2026).
+static struct { uintptr_t lo, hi; } pins[512];
+static int n_pins;
+static int pin_module(uint64_t rip) {
+    for (int i = 0; i < n_pins; i++)
+        if (rip >= pins[i].lo && rip < pins[i].hi) return 1;
+    HMODULE m;
+    MODULEINFO mi;
+    if (n_pins == (int)(sizeof pins / sizeof *pins) ||
+        !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, (LPCWSTR)(uintptr_t)rip, &m) ||
+        !GetModuleInformation(GetCurrentProcess(), m, &mi, sizeof mi))
+        return 0;
+    pins[n_pins].lo = (uintptr_t)mi.lpBaseOfDll;
+    pins[n_pins++].hi = (uintptr_t)mi.lpBaseOfDll + mi.SizeOfImage;
+    return 1;
+}
+
 // Unwinds the stack copied to stk_buf from real address lo (n bytes). Registers that point into the copied range are
 // moved into the copy, so frame-pointer frames read the copy too. Returns the number of frames.
 static uint32_t unwind_copy(CONTEXT *c, uintptr_t lo, size_t n, uint64_t *rip) {
@@ -126,10 +157,11 @@ static uint32_t unwind_copy(CONTEXT *c, uintptr_t lo, size_t n, uint64_t *rip) {
     while (d < PROF_DEPTH && c->Rip && c->Rsp >= buf && c->Rsp + 8 <= end) {
         // Saved registers popped from the copy still hold addresses of the real stack: move them into the copy, so a
         // frame-pointer function unwinds inside it. A frame register left outside the copy ends the chain: unwinding
-        // through it read whatever it pointed at (an access violation in ntdll, 06/11/2026, PW_PROFILE_SLOW).
+        // through it read whatever it pointed at (an access violation in ntdll, 06/11/2026, MKW_PROFILE_SLOW).
         for (unsigned i = 0; i < sizeof regs / sizeof *regs; i++)
             if (*regs[i] >= lo && *regs[i] < lo + n) *regs[i] = *regs[i] - lo + buf;
         rip[d++] = c->Rip;
+        if (!pin_module(c->Rip)) break;   // its tables may go away while they are read
         DWORD64 base;
         PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(c->Rip, &base, NULL);
         if (f) {
@@ -144,6 +176,18 @@ static uint32_t unwind_copy(CONTEXT *c, uintptr_t lo, size_t n, uint64_t *rip) {
         }
     }
     return d;
+}
+
+// The role a thread's name gives it (header): "vk chunks" 4, a guest thread ("guest", "guest main") 5, another "vk "
+// thread 6, anything else (unnamed, the driver's, SDL's) 0. A name set after the thread was first seen is not seen.
+static uint8_t name_role(HANDLE h) {
+    PWSTR d = NULL;
+    uint8_t role = 0;
+    if (SUCCEEDED(GetThreadDescription(h, &d)) && d) {
+        role = !wcscmp(d, L"vk chunks") ? 4 : !wcsncmp(d, L"guest", 5) ? 5 : !wcsncmp(d, L"vk ", 3) ? 6 : 0;
+        LocalFree(d);
+    }
+    return role;
 }
 
 // Re-lists the process's threads: keeps the handle of a thread seen before, opens new ones, closes the gone ones.
@@ -164,7 +208,7 @@ static void refresh_threads(DWORD self) {
             old->h = NULL;
         } else {
             HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
-            if (h) next[n++] = (ThreadSlot){.tid = te.th32ThreadID, .h = h};
+            if (h) next[n++] = (ThreadSlot){.tid = te.th32ThreadID, .h = h, .role = name_role(h)};
         }
     }
     CloseHandle(snap);
@@ -172,6 +216,9 @@ static void refresh_threads(DWORD self) {
         if (threads[i].h) CloseHandle(threads[i].h);   // exited; its counts are lost with the slot
     memcpy(threads, next, sizeof(ThreadSlot) * n);
     n_threads = n;
+    uint32_t ht = prof_handle ? kern_thread_tid(prof_handle) : 0;
+    for (int i = 0; ht && i < n_threads; i++)
+        if (threads[i].tid == ht) threads[i].role = 7;
 }
 
 static void write_modules(FILE *f) {
@@ -251,6 +298,11 @@ static DWORD WINAPI sampler_main(void *arg) {
                 (only_roles && t->tid != main_tid && t->tid != render_tid && t->tid != replay_tid))
                 continue;
             uint64_t cyc = 0;
+            // MKW_PROFILE_CPU: a thread that stayed blocked since its last sample is skipped. Suspending a thread runs a
+            // kernel APC on it, which counts cycles even when it waits: equal counts never came (prof-gp-cpu, 27/11/2026:
+            // every thread sampled at every tick), so under CPU_IDLE_CYCLES since the count read after the last
+            // ResumeThread is idle (a 1 ms period of running is ~3-4.8 million cycles on the 2.6-4.8 GHz Tiger Lake).
+            if (cpu_only && !slow_ns && QueryThreadCycleTime(t->h, &cyc) && cyc - t->cycles < CPU_IDLE_CYCLES) continue;
             if (slow_ns && t->depth && QueryThreadCycleTime(t->h, &cyc) && cyc == t->cycles) {   // still waiting
                 Sample *s = &ring[ring_n++ & (SLOW_RING - 1)];
                 s->t = now, s->tid = t->tid, s->depth = t->depth;
@@ -265,7 +317,8 @@ static DWORD WINAPI sampler_main(void *arg) {
             size_t n = 0;
             MEMORY_BASIC_INFORMATION mb;
             // a thread stopped between its sub rsp and the stack probe has Rsp in the guard page: touching it would fault
-            if (ok && chains && VirtualQuery((void *)ctx.Rsp, &mb, sizeof mb) && mb.State == MEM_COMMIT &&
+            // (MKW_PROFILE_HANDLE with MKW_PROFILE_CHAINS: that thread's chains only)
+            if (ok && chains && (!prof_handle || t->role == 7) && VirtualQuery((void *)ctx.Rsp, &mb, sizeof mb) && mb.State == MEM_COMMIT &&
                 !(mb.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
                 n = (uintptr_t)mb.BaseAddress + mb.RegionSize - ctx.Rsp;   // the committed stack above Rsp
                 size_t cap = slow_ns && (ctx.Rip < exe_lo || ctx.Rip >= exe_hi) ? 8u << 10 : STK_COPY;
@@ -273,8 +326,9 @@ static DWORD WINAPI sampler_main(void *arg) {
                 memcpy(stk_buf, (void *)ctx.Rsp, n);
             }
             ResumeThread(t->h);
+            if (cpu_only && !slow_ns) QueryThreadCycleTime(t->h, &t->cycles);   // the sample's own cycles left out
             if (!ok) continue;
-            uint64_t role = t->tid == main_tid ? 1 : t->tid == render_tid ? 2 : t->tid == replay_tid ? 3 : 0;
+            uint64_t role = t->tid == main_tid ? 1 : t->tid == render_tid ? 2 : t->tid == replay_tid ? 3 : t->role;
             count_rip(ctx.Rip | role << 56);   // user-mode addresses are below 2^47
             uint64_t chain[PROF_DEPTH] = {ctx.Rip};
             uint32_t d = n ? unwind_copy(&ctx, ctx.Rsp, n, chain) : 0;
@@ -323,8 +377,12 @@ void prof_sampler_write(void) {
     }
     fprintf(f, "mkw-prof 1\nbase %llx\nperiod_us 1000\nsamples %llu\ndropped %llu\n", (unsigned long long)(uintptr_t)GetModuleHandleW(NULL),
             (unsigned long long)total, (unsigned long long)dropped);
-    for (int i = 0; i < n_threads; i++)
-        fprintf(f, "thread %lu %llu %llu\n", threads[i].tid, (unsigned long long)threads[i].n, (unsigned long long)threads[i].in_exe);
+    for (int i = 0; i < n_threads; i++) {   // main, render and replay by their ids (the sample roles), else the name's
+        DWORD t = threads[i].tid;
+        unsigned role = t == main_tid ? 1 : t == render_tid ? 2 : t == replay_tid ? 3 : threads[i].role;
+        fprintf(f, "thread %lu %llu %llu %u\n", t, (unsigned long long)threads[i].n, (unsigned long long)threads[i].in_exe,
+                role);
+    }
     write_modules(f);
     int cnt = 0;
     for (uint32_t i = 0; i < PROF_SLOTS; i++)
@@ -347,22 +405,26 @@ void prof_sampler_write(void) {
 }
 
 int prof_sampler_start(void) {
-    out_path = cfg_get("PW_PROFILE");
+    out_path = cfg_get("MKW_PROFILE");
     if (!out_path || !*out_path) {
         out_path = NULL;
         return 0;
     }
-    only_render = cfg_get("PW_PROFILE_RENDER") != NULL;
-    only_main = !only_render && cfg_get("PW_PROFILE_MAIN") != NULL;
-    only_replay = !only_render && !only_main && cfg_get("PW_PROFILE_REPLAY") != NULL;
-    only_roles = cfg_get("PW_PROFILE_ROLES") != NULL;
-    const char *ch = cfg_get("PW_PROFILE_CHAINS");
-    const char *sl = cfg_get("PW_PROFILE_SLOW");
+    only_render = cfg_get("MKW_PROFILE_RENDER") != NULL;
+    only_main = !only_render && cfg_get("MKW_PROFILE_MAIN") != NULL;
+    only_replay = !only_render && !only_main && cfg_get("MKW_PROFILE_REPLAY") != NULL;
+    only_roles = cfg_get("MKW_PROFILE_ROLES") != NULL;
+    const char *pc = cfg_get("MKW_PROFILE_CPU");
+    cpu_only = pc && *pc && strcmp(pc, "0");
+    const char *ph = cfg_get("MKW_PROFILE_HANDLE");
+    prof_handle = ph ? (uint32_t)strtoul(ph, NULL, 16) : 0;
+    const char *ch = cfg_get("MKW_PROFILE_CHAINS");
+    const char *sl = cfg_get("MKW_PROFILE_SLOW");
     slow_ns = sl && atoi(sl) > 0 ? (uint64_t)atoi(sl) * 1000000ull : 0;
     chains = only_render || only_main || only_replay || slow_ns || (ch && *ch && strcmp(ch, "0"));
-    const char *at = cfg_get("PW_PROFILE_AT");
+    const char *at = cfg_get("MKW_PROFILE_AT");
     write_at = at ? strtoull(at, NULL, 10) : 0;
-    const char *fr = cfg_get("PW_PROFILE_FRAMES");
+    const char *fr = cfg_get("MKW_PROFILE_FRAMES");
     double wl, wh;
     if (fr && fr[0] == 'w' && sscanf(fr + 1, "%lf-%lf", &wl, &wh) == 2 && wl >= 0 && wl < wh)
         world_lo = (int64_t)(wl * 1e6), world_hi = (int64_t)(wh * 1e6);
@@ -381,12 +443,15 @@ int prof_sampler_start(void) {
     return 1;
 }
 
-// perf_present, every present: the frame the sampler's PW_PROFILE_FRAMES window counts, and a PW_PROFILE_SLOW
-// dump of a present at least slow_ns after the previous one (d 0 on the first present).
+// perf_present, every present: the frame the sampler's MKW_PROFILE_FRAMES window counts, and a MKW_PROFILE_SLOW
+// dump of a present at least slow_ns after the previous one (d 0 on the first present), inside that window only: the
+// window has no samples outside it, and the loading's slow presents used up the 64 dumps before the race.
 void prof_sampler_frame(uint64_t frame, uint64_t now, uint64_t d) {
     cur_frame = frame;
     if (write_at && frame == write_at) prof_sampler_write();
-    if (slow_ns && d >= slow_ns && !dump_hi) {
+    int64_t w = world_hi ? frame_step_world_us() : 0;
+    int in_window = (!frame_hi || (frame >= frame_lo && frame < frame_hi)) && (!world_hi || (w >= world_lo && w < world_hi));
+    if (slow_ns && d >= slow_ns && !dump_hi && in_window) {
         dump_lo = (LONG64)(now - d - 20000000ull);
         dump_frame = (LONG64)frame;
         InterlockedExchange64(&dump_hi, (LONG64)now);

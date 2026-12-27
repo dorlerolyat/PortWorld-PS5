@@ -1,6 +1,6 @@
 // The plugin `build/mkw --probe-plugin` loads (tools/plugin/probe.sh builds it into build/mods/plugin-probe/plugin/):
 // one of each hook of mkw_plugin.h, with answers the probe (runtime/probes/plugin_probe.c) recognises. Also the
-// smallest example of a plugin: it includes only mkw_plugin.h and links against nothing of the port.
+// smallest example of a plugin: it includes only mkw_plugin.h and links against nothing of mkw-recomp.
 #include "mkw_plugin.h"
 
 #define TICK "_ZN2nn2os13GetSystemTickEv"
@@ -42,7 +42,7 @@ static void loaded(void *user) {
     if (tick_guest) api->override_address(tick_guest, tick_at);
 }
 
-PW_PLUGIN_EXPORT int mkw_plugin_init(const MkwPluginApi *a, uint32_t version, const char **message) {
+MKW_PLUGIN_EXPORT int mkw_plugin_init(const MkwPluginApi *a, uint32_t version, const char **message) {
     if (version < 1 || a->size < sizeof(MkwPluginApi)) {
         *message = "needs plugin API 1";
         return 1;

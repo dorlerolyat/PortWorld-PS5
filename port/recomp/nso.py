@@ -1,4 +1,4 @@
-# Copyright (c) 2026 Peiikai. MIT License.
+# Adapted from LAS Recomp tools/nso.py @ da35b83 (MIT, Copyright (c) 2026 Peiikai).
 """NSO loader: decompress segments, build the memory image, parse MOD0/dynamic info."""
 import struct
 import sys

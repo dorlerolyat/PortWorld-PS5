@@ -12,6 +12,8 @@
 #include "nvn_api.h"
 #include "nvn_tex.h"
 #include "tex.h"
+#include "vk_stereo.h"
+#include "vk_temporal.h"
 #include "vk.h"
 #include "vk_exec.h"
 #include "platform/platform.h"
@@ -54,9 +56,8 @@ static int view_format(const tex_t *t, const view_t *v, int blocks, VkFormat *ou
 
 static void resolve_target(const tex_t *t, const view_t *v, int has_v, int depth_slot, VkExecTarget *o) {
     memset(o, 0, sizeof *o);
+    o->tex = t;
     if (!t) return;
-    o->tex = *t;
-    o->has_tex = 1;
     const VkTexImage *img = vk_texture_get(t);
     VkImageUsageFlags need = depth_slot ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     int is3d = img && img->type == VK_IMAGE_TYPE_3D && !depth_slot;   // slices drawn through 2D views (2D_ARRAY_COMPATIBLE)
@@ -124,10 +125,16 @@ static void resolve_target(const tex_t *t, const view_t *v, int has_v, int depth
                       layers);
             layers = 1;
         }
-    } else if (!depth_slot && has_v && v->set_format && v->format != t->d.format) {
-        if (view_format(t, v, 0, &fmt)) nvn_fmt = v->format;
-        else exec_warn_once(W_VIEW_FORMAT, "render target view format %#x of a format %#x texture: texture format used",
-                       v->format, t->d.format);
+    } else if (!depth_slot) {
+        // A mutable image shared between sRGB and UNORM descriptors (vk_texture.c key_format) still renders through
+        // this descriptor's own format (sRGB encoding on or off), unless the view overrides it below.
+        TexVkFormat tf;
+        if (tex_vk_format(t->d.format, &tf) && tf.vk != fmt && tf.vk == vk_srgb_twin(fmt)) fmt = tf.vk;
+        if (has_v && v->set_format && v->format != t->d.format) {
+            if (view_format(t, v, 0, &fmt)) nvn_fmt = v->format;
+            else exec_warn_once(W_VIEW_FORMAT, "render target view format %#x of a format %#x texture: texture format used",
+                           v->format, t->d.format);
+        }
     }
     o->image = img->image;
     o->img = img;
@@ -146,7 +153,7 @@ static void resolve_target(const tex_t *t, const view_t *v, int has_v, int depth
 }
 
 /* The size of a pass without attachments: the far corner of viewport 0, else of the scissor, 1..16384, as
-   other ports size it. TotK draws a fragment shader that only writes a storage buffer into a 1x1
+   MacNativeGames and nxnative size it. TotK draws a fragment shader that only writes a storage buffer into a 1x1
    viewport; a pass sized by the viewport's width alone puts an offset viewport outside the scissor, and the cave rock
    loses its ambient light. */
 void vk_exec_noatt_dims(const VkExec *ex, uint32_t *w, uint32_t *h) {
@@ -169,8 +176,9 @@ void resolve_rt(VkExec *ex) {
     uint32_t w = UINT32_MAX, h = UINT32_MAX, layers = UINT32_MAX, samples = 0;
     for (int i = 0; i < 8; i++) {
         VkExecTarget *t = &ex->color[i];
-        const tex_t *ct = (i < n && (ex->rt_has_color & (1u << i))) ? &ex->rt_color_val[i] : NULL;
-        resolve_target(ct, &r->cview[i], i < n && r->has_cview[i], 0, t);
+        resolve_target(i < n ? r->color[i] : NULL, &r->cview[i], i < n && r->has_cview[i], 0, t);
+        vk_tmp_target(t);   // the screen target at the output's size (vk_temporal.c)
+        if (ex->hud && !i) vk_st_hud_target(ex, t);   // VR: the HUD into an image of its own
         ex->pass_color[i] = t->image ? t->format : VK_FORMAT_UNDEFINED;
         ex->pipe.color_fmt[i] = t->image ? t->nvn_format : 0;
         if (!t->image) continue;
@@ -180,7 +188,7 @@ void resolve_rt(VkExec *ex) {
         if (!samples) samples = t->samples;
     }
     VkExecTarget *d = &ex->depth;
-    resolve_target(ex->rt_has_depth ? &ex->rt_depth_val : NULL, &r->dview, r->has_dview, 1, d);
+    resolve_target(r->depth, &r->dview, r->has_dview, 1, d);
     ex->pass_depth = d->image && (d->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? d->format : VK_FORMAT_UNDEFINED;
     ex->pass_stencil = d->image && (d->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ? d->format : VK_FORMAT_UNDEFINED;
     ex->pipe.depth_fmt = d->image ? d->nvn_format : 0;
@@ -265,10 +273,19 @@ void views_release(VkExec *ex) {
 // draw and the frame waited 35-97 ms for a pipeline when its layer came up (13/11/2026, RTX 5070 Ti: 4 such waits in
 // 20 minutes after the load), though skipping it only leaves that layer 12 frames behind. Volumes and LUTs drawn once,
 // and what a load draws after a long gap, are further back and still wait.
+// Nor is a target recent before ESTABLISHED_FRAMES frames rendered it with no longer gap: what the game makes once over
+// a few frames was a one-shot target only in the first. #1165 (Arc, empty pipeline cache): the last pass of such a
+// target was skipped in its second frame ("seen 115/0" at 116, a 6144x6144 map) and it stayed wrong for the session.
 #define RECENT_FRAMES 16
-typedef struct { VkImage image; uint32_t level, layer; uint64_t last, prev; } TargetFrames;
+#define ESTABLISHED_FRAMES 4
+typedef struct {
+    VkImage image;
+    uint32_t level, layer;
+    uint64_t last, prev;
+    uint32_t n;   // frames that rendered it, none more than RECENT_FRAMES after the one before
+} TargetFrames;
 static TargetFrames tfr[1024];
-static PlatMutex tfr_lock = PLAT_MUTEX_INIT;   // chunks end passes on several threads (PW_REPLAY_PAR)
+static PlatMutex tfr_lock = PLAT_MUTEX_INIT;   // chunks end passes on several threads (MKW_REPLAY_PAR)
 
 static TargetFrames *tfr_slot(const VkExecTarget *t) {
     uint64_t h = ((uint64_t)(uintptr_t)t->image ^ (uint64_t)t->level << 56 ^ (uint64_t)t->base_layer << 40) *
@@ -283,8 +300,11 @@ static int tfr_match(const TargetFrames *e, const VkExecTarget *t) {
 void tfr_note(const VkExecTarget *t, uint64_t stamp) {
     TargetFrames *e = tfr_slot(t);
     plat_mutex_lock(&tfr_lock);
-    if (!tfr_match(e, t)) *e = (TargetFrames){t->image, t->level, t->base_layer, 0, 0};
-    if (e->last != stamp) e->prev = e->last, e->last = stamp;
+    if (!tfr_match(e, t)) *e = (TargetFrames){t->image, t->level, t->base_layer, 0, 0, 0};
+    if (e->last != stamp) {
+        if (stamp - e->last > RECENT_FRAMES) e->n = 0;
+        e->prev = e->last, e->last = stamp, e->n++;
+    }
     plat_mutex_unlock(&tfr_lock);
 }
 
@@ -293,7 +313,8 @@ int tfr_recent(const VkExecTarget *t, uint64_t stamp) {
     TargetFrames e = *tfr_slot(t);
     plat_mutex_unlock_shared(&tfr_lock);
     uint64_t before = e.last == stamp ? e.prev : e.last;   // the last frame before this one that rendered it
-    return tfr_match(&e, t) && before && before < stamp && stamp - before <= RECENT_FRAMES;
+    return tfr_match(&e, t) && before && before < stamp && stamp - before <= RECENT_FRAMES &&
+           e.n - (e.last == stamp) >= ESTABLISHED_FRAMES;
 }
 
 int vk_exec_targets_recent(VkExec *ex, int any) {

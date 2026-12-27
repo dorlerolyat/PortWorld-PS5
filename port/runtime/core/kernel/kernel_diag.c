@@ -1,5 +1,5 @@
 // Part of the kernel (kernel.c; split from it 06/11/2026, same sources and licences as its header).
-// PW_CRIT, the PW_TRACE=sched accounting and report, and PW_CORE_DIAG: diagnostics of the scheduler.
+// MKW_CRIT, the MKW_TRACE=sched accounting and report, and MKW_CORE_DIAG: diagnostics of the scheduler.
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -7,12 +7,13 @@
 
 #include "cfg.h"
 #include "kernel_int.h"
+#include "prof.h"
 #include "platform/platform.h"
 
 
-// ---- PW_CRIT=<first>-<last frame> with PW_TRACE=sched: every state change and wake of the guest threads and
-// every present over those frames, written to PW_CRIT_OUT (default crit.bin) at the last one, for
-// tools/crit_path.py, which walks the chain of waits back from each present (holding G). PW_CRIT=w<lo>-<hi> takes
+// ---- MKW_CRIT=<first>-<last frame> with MKW_TRACE=sched: every state change and wake of the guest threads and
+// every present over those frames, written to MKW_CRIT_OUT (default crit.bin) at the last one, for
+// tools/crit_path.py, which walks the chain of waits back from each present (holding G). MKW_CRIT=w<lo>-<hi> takes
 // world-clock seconds instead (frame_step_world_us): from the first present at or after lo to the first after hi, so a
 #define CRIT_N (1u << 22)                // 128 MiB, about 2000 fight frames
 static CritEv *g_crit;
@@ -28,7 +29,7 @@ void crit_add(int kind, uint32_t a, uint32_t b, int st, uint64_t obj, uint64_t t
     else __atomic_store_n(&g_crit_n, CRIT_N, __ATOMIC_RELAXED);
 }
 
-// ---- PW_TRACE=sched accounting (holding G)
+// ---- MKW_TRACE=sched accounting (holding G)
 #define RW_N 32
 static RtThread *g_render;                               // the thread that presents (sched trace, core diag)
 typedef struct { int st; uint32_t waker; uint64_t obj, ns; } WaitRec;
@@ -63,7 +64,7 @@ void acct(RtThread *t, int st) {
     t->st_since = now;
 }
 
-// ---- PW_CORE_DIAG=1: why ready threads wait for a virtual core, and for how long
+// ---- MKW_CORE_DIAG=1: why ready threads wait for a virtual core, and for how long
 // Each core wait is split into classes: the owner asked to give the core up ran game code (DG_GAME, the part an
 // asynchronous preemption would remove), was in a host call or SVC that kept the core (DG_HOST), every owner the waiter
 // may displace was of better or equal priority (DG_EQ: Horizon waits too), or the worse owners were claimed by better
@@ -89,11 +90,11 @@ uint64_t g_dg_samples, g_dg_lines, g_sync36, g_sync36_flag;
 
 void diag_init(void) {
     if (g_diag >= 0) return;
-    const char *e = cfg_get("PW_CORE_DIAG");
+    const char *e = cfg_get("MKW_CORE_DIAG");
     g_diag = e && *e && strcmp(e, "0");
     if (g_diag) {
         kern_host_track = 1;
-        rt_log("core-diag: on (PW_CORE_DIAG)");
+        rt_log("core-diag: on (MKW_CORE_DIAG)");
     }
 }
 
@@ -195,16 +196,18 @@ void dg_sample(RtThread *t) {
 
 // perf_present, every present: a line for a present over 25 ms, the 60-present summary.
 void kern_core_diag_frame(uint64_t frame, uint64_t interval_ns) {
-    if (g_ap > 0 && frame && frame % 600 == 0) {   // PW_ASYNC_PREEMPT counters since the start
+    if (g_ap > 0 && frame && frame % 600 == 0) {   // MKW_ASYNC_PREEMPT counters since the start
         lock();
         uint64_t v[8] = {g_ap_sent, g_ap_taken, g_ap_host, g_ap_pc, g_ap_deferred, g_ap_fail, g_ap_spin_ok, g_sync36};
         unlock();
+        char top[512];   // since the last line; the counts are of the run
+        hostfn_refused_top(top, sizeof top);
         rt_log("kernel: frame %llu: asynchronous preemption: %llu interrupted, %llu cores given up there; refused: "
                "%llu in a host call, %llu outside game code, %llu preemption disabled, %llu failed; %llu waits ended "
-               "in the first spin; SVC 0x36 %llu",
+               "in the first spin; SVC 0x36 %llu%s%s",
                (unsigned long long)frame, (unsigned long long)v[0], (unsigned long long)v[1], (unsigned long long)v[2],
                (unsigned long long)v[3], (unsigned long long)v[4], (unsigned long long)v[5], (unsigned long long)v[6],
-               (unsigned long long)v[7]);
+               (unsigned long long)v[7], *top ? "; host calls most refused lately: " : "", top);
     }
     if (g_diag <= 0) return;
     DgWindow w;
@@ -258,55 +261,18 @@ void kern_core_diag_frame(uint64_t frame, uint64_t interval_ns) {
     }
     if (o) rt_log("core-diag: owners (ms/frame):%s", s);
 }
-// PW_TRACE=sched: every 120 presents, the time split of the busiest threads (running, waiting for a core, host
+// MKW_TRACE=sched: every 120 presents, the time split of the busiest threads (running, waiting for a core, host
 // calls) and of the render thread, the render and the main thread's longest waits by object and by the thread whose
 // signal ended them, and the preemption latency.
 #define REP_N 8
-// At each present (holding G): starts recording at PW_CRIT's first frame, stops and writes the file at its last.
+// At each present (holding G): starts recording at MKW_CRIT's first frame, stops and writes the file at its last.
 // File: "CRIT", thread count, event count (u32 each); per thread handle, priority, flags (1 main, 2 presents), host
 // tid (u32 each); then the CritEv records.
-#define CRIT_WINDOWS 8
-static unsigned long long crit_win[CRIT_WINDOWS][2];
-static int crit_nw = 1, crit_at;   // frame windows (1 in world mode) and the one being recorded
-static void crit_next(void) {      // the next window, the buffer emptied; none left: recording ends
-    __atomic_store_n(&g_crit_n, 0, __ATOMIC_RELAXED);
-    if (++crit_at < crit_nw && crit_win[crit_at][0] > g_crit_hi) {
-        g_crit_lo = crit_win[crit_at][0], g_crit_hi = crit_win[crit_at][1];
-        rt_log("crit: next window, frames %llu-%llu", (unsigned long long)g_crit_lo, (unsigned long long)g_crit_hi);
-    } else {
-        g_crit_lo = g_crit_hi = UINT64_MAX;
-    }
-}
-typedef struct { uint32_t *rows, nt, n; uint64_t lo, hi; } CritJob;
-static volatile int g_crit_writing;   // a window's file being written: no recording until it is
-static void crit_writer(void *arg) {
-    CritJob *j = arg;
-    const char *base = cfg_get("PW_CRIT_OUT");
-    char path[512];
-    snprintf(path, sizeof path, crit_nw > 1 ? "%s.%d" : "%s", base && *base ? base : "crit.bin", crit_at + 1);
-    FILE *f = fopen(path, "wb");
-    if (f) {
-        fwrite("CRIT", 1, 4, f);
-        fwrite(&j->nt, 4, 1, f);
-        fwrite(&j->n, 4, 1, f);
-        fwrite(j->rows, 16, j->nt, f);
-        fwrite(g_crit, sizeof *g_crit, j->n, f);
-        fclose(f);
-        rt_log("crit: %u events, %u threads, frames %llu-%llu in %s%s", j->n, j->nt, (unsigned long long)j->lo,
-               (unsigned long long)j->hi, path, j->n >= CRIT_N ? " (buffer full: the last frames are incomplete)" : "");
-    } else {
-        rt_log("crit: cannot write %s", path);
-    }
-    free(j->rows);
-    crit_next();
-    __atomic_store_n(&g_crit_writing, 0, __ATOMIC_RELEASE);
-}
-
 static void crit_frame(RtThread *self, uint64_t frame) {
     static int parsed;
     if (!parsed) {
         parsed = 1;
-        const char *e = cfg_get("PW_CRIT");
+        const char *e = cfg_get("MKW_CRIT");
         unsigned long long lo, hi;
         double wl, wh;
         if (e && e[0] == 'w' && sscanf(e + 1, "%lf-%lf", &wl, &wh) == 2 && wl >= 0 && wl < wh &&
@@ -315,14 +281,9 @@ static void crit_frame(RtThread *self, uint64_t frame) {
             g_crit_lo = g_crit_hi = UINT64_MAX;
             rt_log("crit: recording world seconds %g-%g", wl, wh);
         } else if (e && sscanf(e, "%llu-%llu", &lo, &hi) == 2 && lo < hi && (g_crit = malloc(CRIT_N * sizeof *g_crit))) {
-            // (Port World) several windows, "lo-hi,lo-hi,...", one file each (PW_CRIT_OUT.1, .2, ...): one Grand Prix
-            // run covers several races and circuits (2026-11-19: the closing check of every improvement)
-            crit_nw = 0;
-            for (const char *p = e; p && crit_nw < CRIT_WINDOWS; p = strchr(p, ','), p = p ? p + 1 : NULL)
-                if (sscanf(p, "%llu-%llu", &lo, &hi) == 2 && lo < hi) crit_win[crit_nw][0] = lo, crit_win[crit_nw++][1] = hi;
-            g_crit_lo = crit_win[0][0];
-            g_crit_hi = crit_win[0][1];
-            rt_log("crit: recording frames %llu-%llu (%d window%s)", (unsigned long long)g_crit_lo, (unsigned long long)g_crit_hi, crit_nw, crit_nw > 1 ? "s" : "");
+            g_crit_lo = lo;
+            g_crit_hi = hi;
+            rt_log("crit: recording frames %llu-%llu", lo, hi);
         }
     }
     if (g_crit && g_crit_whi && g_crit_hi == UINT64_MAX) {   // world mode: fix the frames as the clock passes lo and hi
@@ -333,30 +294,71 @@ static void crit_frame(RtThread *self, uint64_t frame) {
         }
         if (w > g_crit_whi) g_crit_hi = frame;
     }
-    if (!g_crit || __atomic_load_n(&g_crit_writing, __ATOMIC_ACQUIRE) || frame < g_crit_lo || frame > g_crit_hi) return;
+    if (!g_crit || frame < g_crit_lo || frame > g_crit_hi) return;
     g_crit_on = 1;
     crit_add(CRIT_FRAME, self ? self->handle : 0, 0, 0, frame, kern_now_ns());
     if (frame < g_crit_hi) return;
     g_crit_on = 0;
-    // (Port World) written by a thread of its own, not here under G: writing 30-36 MB to the USB drive while holding G
-    // stopped every guest thread for 5-67 s at each window's end (run p90, 2026-11-19). The thread rows are copied now;
-    // the next window starts once the file is written (crit_frame waits for g_crit_writing to clear).
-    uint32_t nt = 0;
-    for (RtThread *t = g_all; t; t = t->all) nt++;
-    uint32_t *rows = malloc((size_t)nt * 16);
-    if (!rows) {
-        crit_next();
+    const char *path = cfg_get("MKW_CRIT_OUT");
+    FILE *f = fopen(path && *path ? path : "crit.bin", "wb");
+    if (!f) {
+        rt_log("crit: cannot write %s", path && *path ? path : "crit.bin");
         return;
     }
-    uint32_t k = 0;
-    for (RtThread *t = g_all; t && k < nt; t = t->all, k++) {
+    uint32_t nt = 0;
+    for (RtThread *t = g_all; t; t = t->all) nt++;
+    fwrite("CRIT", 1, 4, f);
+    fwrite(&nt, 4, 1, f);
+    fwrite(&g_crit_n, 4, 1, f);
+    for (RtThread *t = g_all; t; t = t->all) {
         uint32_t row[4] = {t->handle, (uint32_t)t->prio, (uint32_t)(t->is_main | (t == g_render) << 1), t->tid};
-        memcpy(rows + 4 * k, row, 16);
+        fwrite(row, 4, 4, f);
     }
-    static CritJob job;
-    job = (CritJob){rows, k, __atomic_load_n(&g_crit_n, __ATOMIC_RELAXED), g_crit_lo, g_crit_hi};
-    __atomic_store_n(&g_crit_writing, 1, __ATOMIC_RELEASE);
-    if (!plat_thread_spawn(crit_writer, &job, "crit writer", 0)) crit_writer(&job);
+    fwrite(g_crit, sizeof *g_crit, g_crit_n, f);
+    fclose(f);
+    rt_log("crit: %u events, %u threads, frames %llu-%llu%s", g_crit_n, nt, (unsigned long long)g_crit_lo,
+           (unsigned long long)g_crit_hi, g_crit_n >= CRIT_N ? " (buffer full: the last frames are incomplete)" : "");
+}
+
+// MKW_GUEST_PRIO (default 0; "ab" in the B blocks): the guest threads' host threads above normal priority. With the game
+// running ahead of the recording (MKW_FENCE_EARLY) the frame's critical path was one guest thread running (guest 0x105c
+// in a 24-kart Grand Prix, 9 ms of an 18 ms frame, fe-crit 27/11/2026) while the 7 chunk threads, the replay and the
+// driver's threads competed with it for 8 cores at the same priority. Applied at a present when the switch changes and
+// every 60 presents for threads made since. Called from perf_present. Off: measured worse without the game running
+// ahead (w60gp 05/12/2026, GTX 1050 Ti on a 6-core i5-8400, 60 fps fixed, in-run A/B): frame +1.87 ±0.18 ms, all of it
+// the replay (+2.05 ±0.12), whose thread the raised guest threads now preempt; GPU unchanged.
+void kern_prio_frame(uint64_t frame) {
+    static int mode = -1, applied = -1;
+    static uint32_t n_applied;
+    if (mode < 0) {
+        mode = rt_knob("GUEST_PRIO", "0");
+        if (mode) rt_log("kernel: guest threads above normal priority%s (MKW_GUEST_PRIO)", mode == 2 ? " in the B blocks" : "");
+    }
+    if (!mode) return;
+    int on = RT_KNOB_ON(mode);
+    uint32_t tids[512], n = 0;
+    lock();
+    uint32_t all = 0;
+    for (RtThread *t = g_all; t; t = t->all) all++;
+    if (on == applied && (all == n_applied || frame % 60)) {
+        unlock();
+        return;
+    }
+    for (RtThread *t = g_all; t && n < 512; t = t->all)
+        if (t->tid) tids[n++] = t->tid;
+    unlock();
+    for (uint32_t i = 0; i < n; i++) plat_thread_set_priority_tid(tids[i], on ? PLAT_PRIO_ABOVE_NORMAL : PLAT_PRIO_NORMAL);
+    applied = on, n_applied = all;
+}
+
+// prof.h: the sampler's MKW_PROFILE_HANDLE (the guest thread tools/run/crit_path.py names, as a role of its own).
+uint32_t kern_thread_tid(uint32_t handle) {
+    uint32_t tid = 0;
+    lock();
+    for (RtThread *t = g_all; t && !tid; t = t->all)
+        if (t->handle == handle) tid = t->tid;
+    unlock();
+    return tid;
 }
 
 void kern_sched_report(uint64_t frame) {
@@ -365,6 +367,7 @@ void kern_sched_report(uint64_t frame) {
         uint32_t h;
         int prio, render;
         uint64_t mask, entry, ns[S_N], nblk, npre, cpu, lw_ns, lw_n, lw_max, lg_ns, lg_n, lg_max, sl_n, sl_req, sl_act;
+        uint64_t wd[4];
         uint64_t sp_n, sp_ho, sp_site;
     } Row;
     Row rows[REP_N + 1];
@@ -416,6 +419,7 @@ void kern_sched_report(uint64_t frame) {
         r->nblk = t->nblk;
         r->npre = t->npre;
         r->lw_ns = t->lw_ns, r->lw_n = t->lw_n, r->lw_max = t->lw_max;
+        memcpy(r->wd, t->wd, sizeof r->wd);
         r->lg_ns = t->lg_ns, r->lg_n = t->lg_n, r->lg_max = t->lg_max;
         r->sl_n = t->sl_n, r->sl_req = t->sl_req, r->sl_act = t->sl_act;
         r->sp_n = t->sp_n, r->sp_ho = t->sp_ho, r->sp_site = t->sp_site;
@@ -442,6 +446,7 @@ void kern_sched_report(uint64_t frame) {
         memset(t->st_ns, 0, sizeof t->st_ns);
         t->nblk = t->npre = 0;
         t->lw_ns = t->lw_n = t->lw_max = t->lg_ns = t->lg_n = t->lg_max = t->sl_n = t->sl_req = t->sl_act = 0;
+        memset(t->wd, 0, sizeof t->wd);
         t->sp_n = t->sp_ho = 0;   // racy against the thread's own increments: a few passes may be lost
     }
     memset(g_rw, 0, sizeof g_rw);
@@ -466,10 +471,12 @@ void kern_sched_report(uint64_t frame) {
                r->h, r->prio, (unsigned long long)r->mask, s, 100.0 * r->cpu / span, (unsigned long long)r->nblk,
                (unsigned long long)r->npre, r->entry ? d : "main");
         rt_log("sched:   %#x wake to run avg %.1f us max %.0f us (%llu), core grant to run avg %.1f us max %.0f us "
-               "(%llu), sleep %llu asked avg %.1f us took avg %.1f us", r->h, r->lw_n ? r->lw_ns / 1e3 / r->lw_n : 0.0,
+               "(%llu), sleep %llu asked avg %.1f us took avg %.1f us; waits signalled within 20 us %llu, 100 us %llu, "
+               "1 ms %llu, later %llu", r->h, r->lw_n ? r->lw_ns / 1e3 / r->lw_n : 0.0,
                r->lw_max / 1e3, (unsigned long long)r->lw_n, r->lg_n ? r->lg_ns / 1e3 / r->lg_n : 0.0, r->lg_max / 1e3,
                (unsigned long long)r->lg_n, (unsigned long long)r->sl_n, r->sl_n ? r->sl_req / 1e3 / r->sl_n : 0.0,
-               r->sl_n ? r->sl_act / 1e3 / r->sl_n : 0.0);
+               r->sl_n ? r->sl_act / 1e3 / r->sl_n : 0.0, (unsigned long long)r->wd[0], (unsigned long long)r->wd[1],
+               (unsigned long long)r->wd[2], (unsigned long long)r->wd[3]);
         if (r->sp_n) {
             ldr_describe(r->sp_site, d, sizeof d);
             rt_log("sched:   %#x spin wait passes %llu, core handoffs %llu, last at %s", r->h,
@@ -483,4 +490,37 @@ void kern_sched_report(uint64_t frame) {
             rt_log("sched: %s wait %d: %s on %s%#llx%s: %.1f%%", k ? "main" : "render", j + 1, s_name[rw[k][j].st],
                    rw[k][j].st == S_HOST ? "exe+" : "", (unsigned long long)rw[k][j].obj, by, 100.0 * rw[k][j].ns / span);
         }
+}
+
+// ctl `threads` (any thread, no lock: a snapshot for a hung run, where every guest thread sleeps and ptrace is not
+// allowed): each guest thread's wait (kind, address or key, object) and its guest return addresses from lr and the
+// frame-pointer chain, main+off for main. lhz120tt2 (19/11/2026): the race stopped at frame 1097 with every thread in
+// a futex and nothing said where.
+void kern_dump_threads(void) {
+    static const char *const wk[] = {"run", "lock", "condvar", "address", "sync"};
+    const uint64_t main_base = 0x7000000000ull, main_end = main_base + 0x10000000ull;
+    for (RtThread *t = __atomic_load_n(&g_all, __ATOMIC_ACQUIRE); t; t = t->all) {
+        Cpu *c = t->cur ? t->cur : t->cpu;
+        char bt[256];
+        int n = 0;
+        uint64_t ra[9];
+        int k = 0;
+        ra[k++] = c->x[30];
+        uint64_t fp = c->x[29];
+        for (; k < 9 && fp && !(fp & 7) && t->stack_top && fp < t->stack_top && fp + 0x1000000 > t->stack_top; k++) {
+            ra[k] = ((const uint64_t *)(uintptr_t)fp)[1];
+            uint64_t up = ((const uint64_t *)(uintptr_t)fp)[0];
+            if (up <= fp) { k++; break; }
+            fp = up;
+        }
+        for (int i = 0; i < k && n < (int)sizeof bt - 32; i++)
+            n += ra[i] >= main_base && ra[i] < main_end
+                     ? snprintf(bt + n, sizeof bt - n, " main+%#llx", (unsigned long long)(ra[i] - main_base))
+                     : snprintf(bt + n, sizeof bt - n, " %#llx", (unsigned long long)ra[i]);
+        int w = t->wkind;
+        rt_log("threads: h %#x prio %d core %d %s host %d addr %#llx key %#llx obj %#llx svc %#x exited %d; lr/fp:%s",
+               t->handle, t->prio, t->cur_core, w >= 0 && w < 5 ? wk[w] : "?",
+               __atomic_load_n(&t->host_depth, __ATOMIC_RELAXED), (unsigned long long)t->waddr,
+               (unsigned long long)t->wkey, (unsigned long long)t->wobj, t->dg_svc, t->exited, n ? bt : "");
+    }
 }

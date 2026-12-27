@@ -1,7 +1,9 @@
 // Vulkan surface and swapchain, present blit, 60 Hz vsync thread, focus: the window-system-free half of the window
 // (the other half: gfx_window_sdl.c, through gfx_wsys.h).
-// Swapchain set-up: Copyright (c) 2026 Peiikai. MIT License. Focus and vsync behaviour: Copyright (c) 2026
-// MacNativeGames contributors. MIT License.
+// Swapchain set-up ported from LAS Recomp, runtime/nvn/vulkan/device.c:254-330 (https://github.com/peiikai/LASRecomp @
+// da35b83a9611d046a9a681aae668d7085954d37f, MIT, Copyright (c) 2026 Peiikai). Focus and vsync behaviour from
+// MacNativeGames, games/totk/runtime/frontend.m:88-97, 175-176, 350-352 (https://github.com/ly05010419/MacNativeGames @
+// b75be8cfa704df3701e86130c8ced268e79d6b11, MIT, Copyright (c) 2026 MacNativeGames contributors).
 //
 // Threads: the window thread (the back end's) owns the window and never runs guest code. The vsync thread signals the
 // bound system events. Presents come from any host thread (the back end's present worker) and take g_pl; every queue
@@ -9,32 +11,39 @@
 // dirty (gfx_window_mark_dirty), the next present (or gfx_window_resize) rebuilds it.
 //
 // The in-game menu (ui/menu/menu.h) draws over the game image in the present's command buffer, after the blit. The window's
-// size and fullscreen state are the settings PW_WINDOW_SIZE and PW_FULLSCREEN, which the back end applies at start
+// size and fullscreen state are the settings MKW_WINDOW_SIZE and MKW_FULLSCREEN, which the back end applies at start
 // and whenever a cfg_set changes them (window_settings_live -> gfx_window_apply_settings).
+#include "vk_reflex_frame.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "cfg.h"
+#include <math.h>
 #include "flight.h"
 #include "fs.h"
 #include "gfx.h"
+#include "gfx_acquire.h"
+#include "gfx_eyes.h"
+#include "vr/vr.h"
 #include "gfx_wsys.h"
 #include "hacks.h"
 #include "host.h"
 #include "nvn_api.h"
+#include "plugin.h"
 #include "ui/menu/menu.h"
 #include "vk.h"
+#include "vk_present_ready.h"
+#include "vk_stereo.h"
 #include "platform/platform.h"
 
 #define FRAMES (2 * VK_FG_MAX)   // slots made: frame generation blits VK_FG_MAX at once, and reusing a slot waits for
                                  // its fence (the present thread holding the replay's drain)
 #define MAX_IMAGES 16
 #define VSYNC_NS 1000000000ull
-#define VSYNC_HZ 60
 
 // ---- queue lock
-// Taking it sends the parts waiting for the submit thread first (vk_sync.c, PW_SUBMIT_THREAD): what the taker submits
+// Taking it sends the parts waiting for the submit thread first (vk_sync.c, MKW_SUBMIT_THREAD): what the taker submits
 // comes after them in queue order.
 static PlatRMutex g_ql;
 void vk_queue_lock(void) {
@@ -53,41 +62,80 @@ static int g_started;
 
 void gfx_window_mark_dirty(void) { plat_xchg32(&g_dirty, 1); }
 
+uint64_t gfx_frame_next(void) { return vk_be_next_frame_id(); }
+
 // The window gained or lost the focus: the game hears it as nn::oe's focus state and a notification message, from
 // its startup logo's end on (ov_system.c oe_set_focus).
-static volatile int32_t g_menu_open;
 void gfx_window_focus_changed(int in) {
     plat_xchg32(&g_focused, in);
-    oe_set_focus(in && !g_menu_open);          // pinned to 1 by PW_ASSUME_FOCUS inside
+    oe_set_focus(in);                          // pinned to 1 by MKW_ASSUME_FOCUS inside
     plat_inc32(&g_focus_msgs);
 }
 
-// The port's menu opened or closed (menu.cpp change_open): the game hears it as the focus going and coming back, as on
-// the console when HOME is pressed, so a race pauses itself with the game's own pause screen while the menu is open
-// (18/11/2026: the menu pauses the game as the pause button does).
-void gfx_menu_focus(int open) {
-    plat_xchg32(&g_menu_open, open);
-    oe_set_focus(!open && g_focused);
-    plat_inc32(&g_focus_msgs);
+// A plugin's overlay covers the game (MkwPluginApi.focus_set(0, ..)), as the console's HOME menu does: the game hears
+// out of focus until the hold ends and is suspended if it lets the console do that (ov_system.c oe_hold_focus), and
+// the output is silent meanwhile (audio_mixer.c), with any MKW_BACKGROUND_MUTE.
+// The pause key (core/hacks/pause.c) is a second hold of the same kind, one that always asks for the suspension, as an
+// emulator's pause: the game hears HOME, waits in its present and the audio renderer stops (audren.c), unless the game
+// asked to be only notified (online), when it runs on out of focus and silent, as behind the console's HOME menu. The
+// two holds add up: the plugin's ending keeps a pause, and the other way round. hold_lock orders the two callers.
+static volatile int32_t g_focus_hold, g_hold_suspend, g_paused;
+static PlatMutex hold_lock = PLAT_MUTEX_INIT;
+static int focus_hold_apply(void) {
+    int out = g_focus_hold || g_paused, suspend = g_paused || (g_focus_hold && g_hold_suspend);
+    return oe_hold_focus(out, suspend);
 }
+int gfx_window_focus_hold(int out, int suspend) {
+    out = out != 0;
+    plat_mutex_lock(&hold_lock);
+    if (plat_xchg32(&g_focus_hold, out) != out)
+        rt_log("gfx: a plugin %s", out ? "holds the game out of focus" : "gives the focus back to the window");
+    plat_xchg32(&g_hold_suspend, suspend != 0);
+    int r = focus_hold_apply();
+    plat_mutex_unlock(&hold_lock);
+    return r;
+}
+int gfx_window_pause(int on) {
+    on = on != 0;
+    plat_mutex_lock(&hold_lock);
+    plat_xchg32(&g_paused, on);
+    int r = focus_hold_apply();
+    plat_mutex_unlock(&hold_lock);
+    return r;
+}
+int gfx_window_paused(void) { return g_paused; }
+int gfx_window_focus_held(void) { return g_focus_hold || g_paused; }
 
 // The window was closed: the process ends with it, as in MNG, once a save Commit still running in the background is
-// done.
-void gfx_window_closed(void) {
-    rt_log("gfx: window closed; exiting");
+// done. then: what comes after that end (main.c), the start screen again (the native overlay's Close game) or the
+// game again (Restart game). Each line starts as the plain one does: the start screen's last-run notice knows a clean
+// end by it (tools/prepare/lastrun.py).
+enum { END_EXIT, END_TO_START, END_RESTART };
+static _Noreturn void window_end(int then) {
+    rt_log(then == END_TO_START  ? "gfx: window closed; exiting to the start screen (Close game)"
+           : then == END_RESTART ? "gfx: window closed; exiting to start the game again (Restart game)"
+                                 : "gfx: window closed; exiting");
+    plugins_exit();   // the mods' goodbyes (a seat given back), before the saves finish
     fs_save_flush();
+    vk_pipeline_prewarm_abandon();   // clean close mid-prewarm: not a driver crash (#1166)
     vk_pipeline_save();
     prof_write();   // plat_exit runs no atexit handlers
+    rt_log_sync();  // the process ends with the GPU still busy: a reset there must not take the log with it (#1205)
+    if (then == END_TO_START) rt_back_to_start();
+    if (then == END_RESTART) rt_restart_game();
     plat_exit(0);
 }
+void gfx_window_closed(void) { window_end(END_EXIT); }
+void gfx_window_closed_to_start(void) { window_end(END_TO_START); }
+void gfx_window_closed_restart(void) { window_end(END_RESTART); }
 
-// PW_FULLSCREEN=1: borderless window over the monitor. PW_WINDOW_SIZE=<w>x<h>: client area of the window (the
+// MKW_FULLSCREEN=1: borderless window over the monitor. MKW_WINDOW_SIZE=<w>x<h>: client area of the window (the
 // swapchain follows the window; the game image is scaled to it).
-int gfx_cfg_fullscreen(void) { return cfg_bool("PW_FULLSCREEN"); }
+int gfx_cfg_fullscreen(void) { return cfg_bool("MKW_FULLSCREEN"); }
 
 void gfx_cfg_window_size(int *w, int *h) {
     int x = 0, y = 0;
-    if (sscanf(cfg_value("PW_WINDOW_SIZE"), "%dx%d", &x, &y) != 2 || x < 640 || y < 360 || x > 7680 || y > 4320)
+    if (sscanf(cfg_value("MKW_WINDOW_SIZE"), "%dx%d", &x, &y) != 2 || x < 640 || y < 360 || x > 7680 || y > 4320)
         sscanf(cfg_meta("WINDOW_SIZE")->def, "%dx%d", &x, &y);   // unparsable or out of range: the default
     *w = x;
     *h = y;
@@ -104,6 +152,204 @@ void gfx_window_set_refresh(double hz) {
 
 double vk_present_refresh_hz(void) { return __atomic_load_n(&g_rate_mhz, __ATOMIC_RELAXED) / 1000.0; }
 
+// The length of a vsync tick in ns (the console's 60 Hz). The Switch's game is locked to its display; here the tick is
+// locked to the host's display when its refresh is a whole multiple of about 60 Hz (within 0.5 %): 2 / 119.880 Hz
+// (16.683 ms) on a TV at 119.88 Hz instead of 16.667. At exactly 60 the presents drifted across the TV's vblanks and
+// every few seconds frames were shown for one refresh and the next for three: 44 frames held 25 ms in 45 s of race
+// with frame generation off (PresentMon, dep-off, 15/11/2026). The game counts presents (game.c), so it runs 0.1 %
+// slower in real time; sound has its own clock. Only with frame generation asked for (MKW_FRAMEGEN not off), whose
+// made frames need the display's clock; without it the tick stays the console's 60 Hz as in main (PR 462 review,
+// 16/11/2026: everyone's game ran 0.1 % slow on 59.94 Hz screens). MKW_VSYNC_LOCK=1 forces it, =0 never.
+// ---- the vblank phase (VK_KHR_present_wait). With the tick locked to the display, the presents keep one phase against
+// its vblanks for the whole session; at a phase near a vblank a game frame shown for one refresh and the next for
+// three (or, with frame generation, two flips in one refresh and one dropped: 461 of 5231 in lock-dg, 15/11/2026)
+// went on for good. A thread of its own waits for each game frame's present (vkWaitForPresentKHR on its id) and
+// measures the time from vkQueuePresentKHR to the display; over 120 frames, a spread of half a refresh or more means
+// the flips straddle a vblank, and the pacer moves its phase by half a refresh (gfx_pace_nudge_take, nvn_api_obj.c).
+// Like the tick: only with frame generation asked for; MKW_PHASE_LOCK=1 (or nudge) forces it, =0 never. Never with
+// MKW_VK_PRESENT=immediate, which has no vblank to keep a phase against (clock_has_vblanks; MKW_IMMEDIATE_AT_TIME=0
+// keeps it there).
+static struct {
+    PlatMutex m;
+    PlatCond cv;
+    uint64_t id[64], t[64];
+    VkSwapchainKHR sc[64];
+    int head, n, busy, hold, started;
+    double lat[120];
+    int nl, cool;
+    uint64_t moves;
+    // the vblank clock: a display time (ns) and the refresh, kept from the presents' display times
+    uint64_t vb;
+    double vb_err;
+    int vb_n;
+} PW = {.m = PLAT_MUTEX_INIT, .cv = PLAT_COND_INIT};
+
+// The clock needs display times that are vblanks. With MKW_VK_PRESENT=immediate the display takes each image as it
+// comes (a tear): the present wait returned 0.42 ms after the present (p50), so the clock learned the flips' own times,
+// half a refresh before its vblanks, and each present moved it 0.79 ms earlier at 60 Hz. The game's frame went out
+// every 15.89 ms and one in 22 a refresh later, at 32.56 ms: 4.4 % of the race frames, and 94 % of the game's frames
+// over 25 ms followed one (acq-169-60-1: frame generation auto at a fixed 60 fps on a 60 Hz display, so no made
+// frames; 25/11/2026). In a window too, composed by the desktop: the wait returned 0.45-3.3 ms after the present (p50
+// per 120 frames) and the clock's error was 3.5-7.7 ms, against whole refreshes and a half and 0.24-1.03 ms with FIFO
+// in a window or full screen (lat-win-imm-1, lat-win-fifo-1, lat-fs-fifo-1: Windows 10, NVIDIA). Immediate has no
+// vblank to keep a phase against: no clock there, and the flips go at their time, as without frame generation. In an
+// A/B over 10.5 min of races (vbi-169-60-2) the screen's intervals over 25 ms went from 4.21 % to 0.13 %, lower in all
+// 15 cycles, the GPU and the replay unchanged; with 2x at 30 fps over 6 min (vbi-169-30-1), from 1.76 % to 0.06 % of
+// the flips, lower in all 7. A compositor that still shows immediate presents at its vblanks (Wayland without
+// tearing) would give the clock vblanks: MKW_IMMEDIATE_AT_TIME=0 keeps it in immediate as before; "ab" switches it
+// with the MKW_AB blocks.
+static int clock_has_vblanks(void) {
+    static int mode = -1;
+    if (mode < 0) mode = rt_knob("IMMEDIATE_AT_TIME", "1");
+    return !RT_KNOB_ON(mode) || strcmp(gfx_window_present_mode(), "immediate") != 0;
+}
+
+// The time to call vkQueuePresentKHR for a flip shown at the first vblank whose call time is not before t: half a
+// refresh before that vblank, so the call's own jitter (the flip thread's wake-up, the queue) cannot move it into the
+// next or the last refresh. 0 while the vblank clock is unknown (no present wait yet) or off (clock_has_vblanks).
+uint64_t vk_present_flip_time(uint64_t t) {
+    if (!clock_has_vblanks()) return 0;
+    double hz = vk_present_refresh_hz();
+    plat_mutex_lock(&PW.m);
+    uint64_t vb = PW.vb_n >= 8 ? PW.vb : 0;
+    plat_mutex_unlock(&PW.m);
+    if (!vb || hz <= 0) return 0;
+    double r = 1e9 / hz;
+    double k = ceil(((double)t + r * 0.5 - (double)vb) / r);   // the first vblank at least half a refresh after t
+    return (uint64_t)((double)vb + k * r - r * 0.5);
+}
+static volatile int64_t g_nudge;
+uint64_t gfx_vsync_tick_ns(void);
+int64_t gfx_pace_nudge_take(void) { return plat_xchg64(&g_nudge, 0); }
+
+// A pacing switch of frame generation's (MKW_VSYNC_LOCK, MKW_PHASE_LOCK): "0" never, any other value always, unset
+// while frame generation is asked for. Read live: the menu turns frame generation on and off.
+static int fg_pacing(const char *key) {
+    const char *v = cfg_get(key);
+    return v && *v ? strcmp(v, "0") != 0 : vk_fg_wanted();
+}
+
+static int phase_lock_on(void) {
+    if (!vk_ctx() || !vk_ctx()->has_present_wait || !fg_pacing("MKW_PHASE_LOCK")) return 0;
+    if (clock_has_vblanks()) return 1;
+    static int told;   // MKW_PHASE_LOCK=1 (or nudge) asked for it: say why not, once
+    const char *v = told ? NULL : cfg_get("MKW_PHASE_LOCK");
+    if (v && *v) {   // (not "0": fg_pacing)
+        told = 1;
+        rt_log("gfx: MKW_PHASE_LOCK=%s: no vblank phase with MKW_VK_PRESENT=immediate, the flips go at their time "
+               "(MKW_IMMEDIATE_AT_TIME=0 keeps it)", v);
+    }
+    return 0;
+}
+
+uint64_t vk_present_game_id(uint64_t frame) { return phase_lock_on() ? frame : 0; }
+
+static int pw_cmp(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y;
+}
+
+static void pw_main(void *arg) {
+    (void)arg;
+    PFN_vkWaitForPresentKHR wait = (PFN_vkWaitForPresentKHR)vkGetDeviceProcAddr(vk_ctx()->device, "vkWaitForPresentKHR");
+    if (!wait) return;
+    plat_mutex_lock(&PW.m);
+    for (;;) {
+        while (!PW.n || PW.hold) plat_cond_wait(&PW.cv, &PW.m);
+        int i = PW.head;
+        uint64_t id = PW.id[i], t = PW.t[i];
+        VkSwapchainKHR sc = PW.sc[i];
+        PW.head = (PW.head + 1) % 64, PW.n--;
+        PW.busy = 1;
+        plat_mutex_unlock(&PW.m);
+        VkResult r = wait(vk_ctx()->device, sc, id, 50000000ull);
+        uint64_t now = kern_now_ns();
+        plat_mutex_lock(&PW.m);
+        PW.busy = 0;
+        plat_cond_broadcast(&PW.cv);
+        if (r != VK_SUCCESS) continue;
+        {   // the vblank clock: each display time moves it a tenth of the way, wrapped to the nearest refresh
+            double hz = vk_present_refresh_hz();
+            if (hz > 0) {
+                double rr = 1e9 / hz;
+                if (!PW.vb) PW.vb = now;
+                double e = (double)now - (double)PW.vb;
+                e -= rr * floor(e / rr + 0.5);
+                PW.vb = (uint64_t)((double)PW.vb + e * 0.1);
+                PW.vb_err = PW.vb_err * 0.9 + fabs(e) * 0.1;
+                PW.vb_n++;
+            }
+        }
+        PW.lat[PW.nl++] = (double)(now - t) / 1e6;
+        if (PW.nl < 120) continue;
+        PW.nl = 0;
+        double s[120];
+        memcpy(s, PW.lat, sizeof s);
+        qsort(s, 120, sizeof *s, pw_cmp);
+        double hz = vk_present_refresh_hz(), refresh = hz > 0 ? 1000.0 / hz : 16.667;
+        double spread = s[108] - s[12];   // p90 - p10
+        // (moving the pacer's phase: MKW_PHASE_LOCK=nudge; frame generation places its flips on the vblank clock)
+        static int nudge = -1;
+        if (nudge < 0) nudge = cfg_get("MKW_PHASE_LOCK") && !strcmp(cfg_get("MKW_PHASE_LOCK"), "nudge");
+        int move = !nudge ? 0 : PW.cool ? (PW.cool--, 0)
+                 : spread > refresh * 0.45 && gfx_vsync_tick_ns() != VSYNC_NS / (uint64_t)frame_logic_hz();
+        if (move) {
+            plat_xchg64(&g_nudge, (int64_t)(refresh * 0.5e6));
+            PW.cool = 2, PW.moves++;
+        }
+        if ((rt_trace & RT_TRACE_PRESENT) || move)
+            rt_log("present: to the display p10 %.2f p50 %.2f p90 %.2f ms (a refresh %.2f), vblank clock error %.2f ms%s",
+                   s[12], s[60], s[108], refresh, PW.vb_err / 1e6,
+                   move ? ": the flips straddle a vblank, phase moved by half a refresh" : "");
+    }
+}
+
+static void pw_note(uint64_t id, uint64_t t, VkSwapchainKHR sc) {   // g_pl held, after the present
+    if (!id || !phase_lock_on()) return;
+    plat_mutex_lock(&PW.m);
+    if (!PW.started) {
+        PW.started = 1;
+        if (!plat_thread_spawn(pw_main, NULL, "present wait", 0)) PW.started = -1;
+    }
+    if (PW.n < 64 && !PW.hold) {
+        int i = (PW.head + PW.n) % 64;
+        PW.id[i] = id, PW.t[i] = t, PW.sc[i] = sc, PW.n++;
+        plat_cond_broadcast(&PW.cv);
+    }
+    plat_mutex_unlock(&PW.m);
+}
+
+static void pw_hold(int on) {   // a swapchain goes: nothing waits on it (g_pl held)
+    plat_mutex_lock(&PW.m);
+    PW.hold = on;
+    if (on) {
+        PW.n = 0;
+        while (PW.busy) plat_cond_wait(&PW.cv, &PW.m);
+    }
+    plat_cond_broadcast(&PW.cv);
+    plat_mutex_unlock(&PW.m);
+}
+
+uint64_t gfx_vsync_tick_ns(void) {
+    static uint64_t told;
+    static unsigned seen = ~0u;
+    static int on;
+    unsigned v = cfg_version();
+    if (v != seen) seen = v, on = fg_pacing("MKW_VSYNC_LOCK");
+    // the tick is 1/MKW_LOGIC_HZ s (60 by default); locked, k display refreshes when the display runs at k times it
+    double hz = vk_present_refresh_hz(), n = (double)frame_logic_hz();
+    if (on && hz > 40.0) {
+        double k = floor(hz / n + 0.5);
+        if (k >= 1.0 && fabs(hz / k - n) < 0.3 * n / 60.0) {
+            uint64_t t = (uint64_t)(1e9 * k / hz + 0.5);
+            if (told != t) told = t, rt_log("gfx: vsync tick %.4f ms, locked to the display's %.3f Hz", t / 1e6, hz);
+            return t;
+        }
+    }
+    if (told) told = 0, rt_log("gfx: vsync tick back to %d Hz", frame_logic_hz());
+    return VSYNC_NS / (uint64_t)frame_logic_hz();
+}
+
 // ---- swapchain and present state (g_pl)
 static PlatRMutex g_pl;
 static VkSwapchainKHR g_sc;
@@ -114,7 +360,7 @@ static VkExtent2D g_sc_ext;
 // window (#140, ROG Ally on Windows at 1280x720 with a 1920x1080 panel: AMD's driver gave a 1920x1080 surface for the
 // 1280x720 window and Windows showed its top-left 1280x720, so the picture fitted to 1920x1080 was cut off).
 static VkExtent2D g_sc_vis;
-static int g_scaler;                        // the last present: 0 the game image 1:1, 1 scaled by the blit, 2 by FSR
+static int g_scaler;                        // the last present: 0 the game image 1:1, 1 scaled by the blit, 2 by FSR, 3 by the nearest blit
 static uint32_t g_sc_n;
 static VkImage g_sc_img[MAX_IMAGES];
 static VkImageView g_sc_view[MAX_IMAGES];   // colour attachment views for the menu overlay
@@ -131,15 +377,17 @@ static uint8_t *g_cap_ptr;
 static VkDeviceSize g_cap_size;
 static int g_cap_w, g_cap_h, g_cap_valid;
 // The swapchain images whose blit was submitted and whose present waits, oldest first: vk_present_flip presents the
-// oldest. More than one only with frame generation (vk_present_blit_ahead).
+// oldest. More than one only with vk_present_blit_ahead (frame generation, MKW_PRESENT_READY).
 static uint32_t g_flip_q[MAX_IMAGES];
+static VkQueue g_flip_on[MAX_IMAGES];   // the queue each waiting present's blit went to: it is presented there
 static int g_flip_n;
-static float g_aspect;           // gfx_aspect_set: the ultrawide output's aspect (PW_ASPECT), 0 at 16:9
+static VkQueue g_blit_q;   // vk_present_queue: the queue the next blits go to (frame generation's), 0 the game's
+static float g_aspect;           // gfx_aspect_set: the ultrawide output's aspect (MKW_ASPECT), 0 at 16:9
 void gfx_aspect_set(float a) { g_aspect = a; }
 static int g_frames = 2;         // slots in use (create_swapchain): 2, FRAMES with frame generation
 static int g_ahead = 1;          // presents that may wait at once: the swapchain's images past its minimum
 
-// ---- PW_FLIGHT thumbnails (flight.c; g_pl): each present also blits the swapchain image down into slot frame % g_th_n
+// ---- MKW_FLIGHT thumbnails (flight.c; g_pl): each present also blits the swapchain image down into slot frame % g_th_n
 // of a host-visible ring. A slot's tag names the frame it holds complete; recording a new frame clears the tag first,
 // and the tag is set once the fence of that present has signalled.
 #define TH_BYTES ((VkDeviceSize)FLIGHT_THUMB_W * FLIGHT_THUMB_H * 4)
@@ -170,7 +418,7 @@ static void vsync_main(void *arg) {
     plat_thread_priority(PLAT_PRIO_HIGHEST);
     uint64_t n = 0, due = kern_now_ns();
     for (;;) {
-        due += VSYNC_NS / VSYNC_HZ / (uint64_t)turbo_speed();
+        due += gfx_vsync_tick_ns() / (uint64_t)turbo_speed();
         uint64_t now = kern_now_ns();
         if (now > due + 100000000ull) {                  // the process stalled: restart the schedule, no catch-up burst
             due = now;
@@ -228,16 +476,16 @@ int gfx_window_focused(void) { return g_focused; }
 unsigned gfx_window_focus_messages(void) { return (unsigned)g_focus_msgs; }
 
 // Present path (g_pl held): a settings change (cfg_version) reaches the window thread, which applies a changed size or
-// fullscreen; a changed PW_VK_PRESENT, or frame generation turned on or off (its spare images), rebuilds the
+// fullscreen; a changed MKW_VK_PRESENT, or frame generation turned on or off (its spare images), rebuilds the
 // swapchain at this present.
 static void window_settings_live(void) {
     static unsigned seen;
     static int started, fg;
-    static char present[16];   // the PW_VK_PRESENT the swapchain was made with
+    static char present[16];   // the MKW_VK_PRESENT the swapchain was made with
     unsigned v = cfg_version();
     if (started && v == seen) return;
     seen = v;
-    const char *e = cfg_value("PW_VK_PRESENT");
+    const char *e = cfg_value("MKW_VK_PRESENT");
     if (!started || strncmp(e, present, sizeof present - 1) || fg != vk_fg_wanted()) {
         snprintf(present, sizeof present, "%s", e);
         fg = vk_fg_wanted();
@@ -248,12 +496,19 @@ static void window_settings_live(void) {
 }
 
 // ---- swapchain
-static const char *g_present_got = "";   // the PW_VK_PRESENT value of the mode the swapchain got; "" before one
+static const char *g_present_got = "";   // the MKW_VK_PRESENT value of the mode the swapchain got; "" before one
 
 static VkPresentModeKHR pick_present_mode(VkPhysicalDevice pd) {
-    const char *e = cfg_value("PW_VK_PRESENT");
+    const char *e = cfg_value("MKW_VK_PRESENT");
     VkPresentModeKHR want = !strcmp(e, "mailbox") ? VK_PRESENT_MODE_MAILBOX_KHR
                           : !strcmp(e, "immediate") ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
+    // With frame generation, mailbox becomes FIFO: its frames go out one a refresh on the vblank clock, and mailbox
+    // threw away a made or a game frame whenever the next one overtook it before the vblank (571 of 5341 presents,
+    // vb-dg; FIFO 35, those in moments Windows composed the window: fifo-vb1, 15/11/2026, 4K HDR10 at 119.88 Hz).
+    // MKW_FG_MAILBOX=1 keeps mailbox.
+    if (want == VK_PRESENT_MODE_MAILBOX_KHR && vk_fg_wanted() &&
+        !(cfg_get("MKW_FG_MAILBOX") && !strcmp(cfg_get("MKW_FG_MAILBOX"), "1")))
+        want = VK_PRESENT_MODE_FIFO_KHR;
     uint32_t n = 0;
     vkGetPhysicalDeviceSurfacePresentModesKHR(pd, g_surface, &n, NULL);
     VkPresentModeKHR m[16];
@@ -262,7 +517,7 @@ static VkPresentModeKHR pick_present_mode(VkPhysicalDevice pd) {
     VkPresentModeKHR got = VK_PRESENT_MODE_FIFO_KHR;
     for (uint32_t i = 0; i < n; i++) if (m[i] == want) got = want;
     // Mailbox missing (several AMD drivers): relaxed FIFO, where a frame that misses its vblank is shown at once (a
-    // tear) instead of waiting for the next one, which halves a 60 fps game near its budget.
+    // tear) instead of waiting for the next one, which halves a 60 fps game near its budget (NX2navi's idea).
     for (uint32_t i = 0; got != want && want == VK_PRESENT_MODE_MAILBOX_KHR && i < n; i++)
         if (m[i] == VK_PRESENT_MODE_FIFO_RELAXED_KHR) got = m[i];
     const char *name = got == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox" : got == VK_PRESENT_MODE_IMMEDIATE_KHR ? "immediate" : "fifo";
@@ -270,31 +525,73 @@ static VkPresentModeKHR pick_present_mode(VkPhysicalDevice pd) {
     static int logged = -1;   // the mode last logged: a change from the menu shows in the log
     if ((int)got != logged) {
         logged = (int)got;
-        rt_log("gfx: present mode %s%s (PW_VK_PRESENT=%s)", name, got == VK_PRESENT_MODE_FIFO_RELAXED_KHR ? " relaxed" : "", e);
+        rt_log("gfx: present mode %s%s (MKW_VK_PRESENT=%s)", name, got == VK_PRESENT_MODE_FIFO_RELAXED_KHR ? " relaxed" : "", e);
+        if (got != want) {   // why not the one asked for: frame generation, or the surface does not offer it
+            char offered[128] = "";
+            for (uint32_t i = 0; i < n; i++)
+                snprintf(offered + strlen(offered), sizeof offered - strlen(offered), " %d", (int)m[i]);
+            rt_log("gfx: present mode: asked for %s, frame generation %s, the surface offers VkPresentModeKHR%s",
+                   e, vk_fg_wanted() ? "wanted" : "off", offered);
+        }
     }
     return got;
 }
 
 const char *gfx_window_present_mode(void) { return __atomic_load_n(&g_present_got, __ATOMIC_ACQUIRE); }
 
-// Queues the oldest present a blit left waiting (g_pl held). Returns its present id (PW_LATENCY), else 0.
-static uint64_t flip_one_locked(void) {
+// The swapchain's lock for the Reflex calls that name it (vk_reflex_frame.c): acquire and present hold it
+void gfx_swapchain_lock(void) { plat_rmutex_lock(&g_pl); }
+void gfx_swapchain_unlock(void) { plat_rmutex_unlock(&g_pl); }
+
+// Queues the oldest present a blit left waiting (g_pl held), with present_id as its VkPresentIdKHR (Reflex's frame id,
+// or the vblank phase's measure; 0 none). MKW_LATENCY (vk_latency.c, a diagnosis) numbers every present itself while
+// it measures: present ids must grow on a swapchain, so its own replace ours then. Returns the id presented with, or 0.
+static uint64_t flip_one_locked_id(uint64_t present_id) {
     if (!g_flip_n) return 0;
     uint32_t idx = g_flip_q[0];
+    VkQueue q = g_flip_on[0] ? g_flip_on[0] : vk_ctx()->gfx_queue;
     g_flip_n--;
     memmove(g_flip_q, g_flip_q + 1, (size_t)g_flip_n * sizeof *g_flip_q);
+    memmove(g_flip_on, g_flip_on + 1, (size_t)g_flip_n * sizeof *g_flip_on);
     if (!g_sc) return 0;
-    uint64_t id = vk_lat_next_id();
-    VkPresentIdKHR pid = {.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .swapchainCount = 1, .pPresentIds = &id};
-    VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = id ? &pid : NULL,
-                           .waitSemaphoreCount = 1, .pWaitSemaphores = &g_render_done[idx], .swapchainCount = 1,
-                           .pSwapchains = &g_sc, .pImageIndices = &idx};
+    uint64_t lat_id = vk_lat_next_id();
+    if (lat_id) present_id = lat_id;
+    VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1,
+                           .pWaitSemaphores = &g_render_done[idx], .swapchainCount = 1, .pSwapchains = &g_sc,
+                           .pImageIndices = &idx};
+    VkPresentIdKHR pid = {.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .swapchainCount = 1, .pPresentIds = &present_id};
+    if (present_id && vk_ctx()->has_present_id) pi.pNext = &pid;   // Reflex (vk_reflex_frame.c), MKW_LATENCY
+    uint64_t l0 = kern_now_ns();
     vk_queue_lock();
-    VkResult r = vkQueuePresentKHR(vk_ctx()->gfx_queue, &pi);
+    uint64_t begin = kern_now_ns();
+    VkResult r = vkQueuePresentKHR(q, &pi);
+    uint64_t end = kern_now_ns();
     vk_queue_unlock();
+    // The source-group trace in vk_backend.c cannot reveal uneven spacing between generated frames. These are host
+    // queue-call timestamps, including every generated flip; display/scanout timing still requires a presentation trace.
+    if (rt_trace & RT_TRACE_PRESENT) {
+        static uint64_t last;
+        rt_log("flip: start_ns %llu interval %.3f ms, queue %.3f ms, id %llu, result %d",
+               (unsigned long long)begin, last ? (double)(begin - last) / 1e6 : 0., (double)(end - begin) / 1e6,
+               (unsigned long long)present_id, (int)r);
+        last = begin;
+    }
+    {   // MKW_TRACE=present: the time each present waited for the queue lock and spent in vkQueuePresentKHR (holding it)
+        static double lw, pr, pm;
+        static unsigned n;
+        lw += (begin - l0) / 1e6, pr += (end - begin) / 1e6, n++;
+        if ((end - begin) / 1e6 > pm) pm = (end - begin) / 1e6;
+        if (n == 1200) {
+            if (rt_trace & RT_TRACE_PRESENT)
+                rt_log("present: vkQueuePresentKHR %.3f ms mean, %.3f max; queue lock waited %.3f ms mean", pr / n, pm, lw / n);
+            lw = pr = pm = 0, n = 0;
+        }
+    }
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
-    return id;
+    if (!lat_id && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR)) pw_note(present_id, begin, g_sc);
+    return present_id;
 }
+static uint64_t flip_one_locked(void) { return flip_one_locked_id(0); }
 
 // Queues every waiting present (g_pl held). A swapchain rebuild and the next blit (not an ahead one) flush them first;
 // the device release drops them.
@@ -322,12 +619,17 @@ static int create_swapchain(void) {
     VkExtent2D ext = caps.currentExtent.width != UINT32_MAX ? caps.currentExtent
                                                             : (VkExtent2D){(uint32_t)cw, (uint32_t)ch};
     if (!ext.width || !ext.height) return 0;
+    // The whole list: NVIDIA's lists each format with each colour space, more than 64 with VK_EXT_swapchain_colorspace,
+    // and HDR10's pairs come late; cut at 64 they were never seen (#1240, labwc with an RTX 5060 Ti: "the display
+    // offers no HDR10 format" while vulkaninfo listed HDR10 for its own surface).
     uint32_t nf = 0;
     vkGetPhysicalDeviceSurfaceFormatsKHR(c->phys, g_surface, &nf, NULL);
-    VkSurfaceFormatKHR fmts[64];
-    if (nf > 64) nf = 64;
-    vkGetPhysicalDeviceSurfaceFormatsKHR(c->phys, g_surface, &nf, fmts);
-    if (!nf) return 0;
+    VkSurfaceFormatKHR *fmts = nf ? malloc(nf * sizeof *fmts) : NULL;
+    if (fmts) vkGetPhysicalDeviceSurfaceFormatsKHR(c->phys, g_surface, &nf, fmts);
+    if (!fmts || !nf) {
+        free(fmts);
+        return 0;
+    }
     // UNORM: the blit writes the bytes the game wrote (no sRGB encode); in HDR10 the game's own PQ picture.
     VkSurfaceFormatKHR sf = fmts[0];
     int found = gfx_hdr_pick(fmts, nf, &sf);
@@ -335,8 +637,11 @@ static int create_swapchain(void) {
         if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; found = 1; }
     for (uint32_t i = 0; i < nf && !found; i++)
         if (fmts[i].format == VK_FORMAT_R8G8B8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { sf = fmts[i]; found = 1; }
-    // one image past the minimum; with frame generation one for each frame of a game frame, all acquired at once
-    uint32_t count = caps.minImageCount + (vk_fg_wanted() ? VK_FG_MAX : 1);
+    free(fmts);
+    // one image past the minimum; more for the presents that wait at once (present_spare_images)
+    VkPresentModeKHR mode = pick_present_mode(c->phys);
+    int held = mode == VK_PRESENT_MODE_IMMEDIATE_KHR && rt_knob("PRESENT_READY", "1");
+    uint32_t count = caps.minImageCount + present_spare_images(vk_fg_wanted() ? VK_FG_MAX : 0, held);
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
     if (count > 8) count = 8;
     g_ahead = count > caps.minImageCount ? (int)(count - caps.minImageCount) : 1;
@@ -357,9 +662,11 @@ static int create_swapchain(void) {
         .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,   // every surface supports it (the menu overlay draws into it)
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, .preTransform = caps.currentTransform,
-        .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = pick_present_mode(c->phys), .clipped = VK_TRUE,
+        .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = mode, .clipped = VK_TRUE,
         .oldSwapchain = old};
-    vk_lat_swapchain(1, VK_NULL_HANDLE);   // PW_LATENCY: no present wait on the swapchain this retires
+    VkSwapchainLatencyCreateInfoNV lat;
+    ci.pNext = vk_rfx_swapchain_pnext(&lat, ci.pNext);   // Reflex's low-latency mode allowed (vk_reflex_frame.c)
+    vk_lat_swapchain(1, VK_NULL_HANDLE);   // MKW_LATENCY: no present wait on the swapchain this retires
     VkResult r = vkCreateSwapchainKHR(c->device, &ci, NULL, &g_sc);
     vk_lat_swapchain(0, r == VK_SUCCESS ? g_sc : old);
     if (r != VK_SUCCESS) {
@@ -373,7 +680,8 @@ static int create_swapchain(void) {
         if (g_sc_view[i]) vkDestroyImageView(c->device, g_sc_view[i], NULL);
         g_sc_view[i] = VK_NULL_HANDLE;
     }
-    if (old) vkDestroySwapchainKHR(c->device, old, NULL);
+    if (old) pw_hold(1), vk_rfx_swapchain_destroying(old), vkDestroySwapchainKHR(c->device, old, NULL), pw_hold(0);
+    vk_rfx_swapchain_created(g_sc);
     gfx_hdr_metadata(g_sc);
     g_sc_fmt = sf.format;
     g_sc_hdr = sf.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
@@ -387,10 +695,12 @@ static int create_swapchain(void) {
                    ext.height, cw, ch);
     }
     g_sc_n = MAX_IMAGES;
-    vkGetSwapchainImagesKHR(c->device, g_sc, &g_sc_n, g_sc_img);
+    VkResult gr = vkGetSwapchainImagesKHR(c->device, g_sc, &g_sc_n, g_sc_img);
+    if (gr != VK_SUCCESS && gr != VK_INCOMPLETE) rt_fatal("gfx: vkGetSwapchainImagesKHR failed (%d)", (int)gr);
     VkSemaphoreCreateInfo semi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     for (uint32_t i = 0; i < g_sc_n; i++) {
-        vkCreateSemaphore(c->device, &semi, NULL, &g_render_done[i]);
+        if (vkCreateSemaphore(c->device, &semi, NULL, &g_render_done[i]) != VK_SUCCESS)
+            rt_fatal("gfx: no render-done semaphore for swapchain image %u", i);
         VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = g_sc_img[i],
                                     .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = sf.format,
                                     .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
@@ -407,7 +717,8 @@ static void sync_barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, Vk
     VkImageMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = s0, .srcAccessMask = a0,
                                .dstStageMask = s1, .dstAccessMask = a1, .oldLayout = from, .newLayout = to,
                                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                               .image = img, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+                               .image = img,   // (every layer: the eyes' pictures have one each)
+                               .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS}};
     VkDependencyInfo d = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b};
     vkCmdPipelineBarrier2(cb, &d);
 }
@@ -519,6 +830,49 @@ static void record_thumb(VkCommandBuffer cb, VkImage dst, unsigned fence_slot) {
     g_th_frame = 0;
 }
 
+static VkPresentApart g_apart;   // the present thread's; image NULL: the headset gets the window's picture
+void vk_present_apart(const VkPresentApart *a) { g_apart = a ? *a : (VkPresentApart){0}; }
+
+// The window's image as it is shown into the VR headset's, texel for texel. OpenXR gives and takes its images in
+// COLOR_ATTACHMENT_OPTIMAL (XR_KHR_vulkan_enable).
+// own: from is a picture for each of its layers in GENERAL, as vk_stereo_pic.c and vk_stereo_hud.c keep them; 2: in linear light,
+// which a blit encodes for the headset's sRGB image.
+static void record_vr(VkCommandBuffer cb, VkImage from, int own, const GfxEyes *eyes, const VrPicture *vp) {
+    if (own)
+        sync_barrier(cb, from, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                     VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+    VkImageMemoryBarrier2 b = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT, .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = vp->image,
+        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, vp->layers}};
+    VkDependencyInfo d = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b};
+    vkCmdPipelineBarrier2(cb, &d);
+    if (own == 2) {
+        const VkOffset3D end = {(int32_t)vp->w, (int32_t)vp->h, 1};
+        const VkImageSubresourceLayers all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, vp->layers};
+        const VkImageBlit bl = {.srcSubresource = all, .srcOffsets = {{0, 0, 0}, end}, .dstSubresource = all, .dstOffsets = {{0, 0, 0}, end}};
+        vkCmdBlitImage(cb, from, VK_IMAGE_LAYOUT_GENERAL, vp->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_NEAREST);
+    } else {
+        VkImageCopy r[2];
+        for (uint32_t e = 0; e < vp->layers; e++)
+            r[e] = (VkImageCopy){.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, own ? e : 0, 1},
+                                 .srcOffset = {eyes->area[e][0], eyes->area[e][1], 0},
+                                 .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, e, 1}, .extent = {vp->w, vp->h, 1}};
+        vkCmdCopyImage(cb, from, own ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vp->image,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, vp->layers, r);
+    }
+    if (own)   // the next frame that draws into them waits for the copy
+        sync_barrier(cb, from, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
+                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
+    b.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT, b.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    b.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    b.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, b.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    vkCmdPipelineBarrier2(cb, &d);
+}
+
 int vk_thumbs_read(uint64_t frame, uint8_t *rgba) {
     int ok = 0;
     plat_rmutex_lock(&g_pl);
@@ -573,11 +927,11 @@ void vk_present_screen_shot(const char *path) {
     __atomic_store_n(&g_screen_on, 1, __ATOMIC_RELEASE);
 }
 
-// The captured swapchain image as a PNG (the menu's test hook), RGBA with opaque alpha.
-static void save_capture(const char *path) {
+// The captured swapchain image as RGBA with opaque alpha (sRGB also on an HDR display); the caller frees it.
+static uint8_t *capture_rgba(void) {
     size_t n = (size_t)g_cap_w * (size_t)g_cap_h * 4;
     uint8_t *px = malloc(n);
-    if (!px) return;
+    if (!px) return NULL;
     int bgra = g_sc_fmt == VK_FORMAT_B8G8R8A8_UNORM || g_sc_fmt == VK_FORMAT_B8G8R8A8_SRGB;
     if (g_sc_hdr) gfx_hdr_to_srgb8(g_cap_ptr, px, n / 4, g_sc_fmt == VK_FORMAT_A2R10G10B10_UNORM_PACK32);
     else for (size_t i = 0; i < n; i += 4) {
@@ -586,17 +940,31 @@ static void save_capture(const char *path) {
         px[i + 2] = g_cap_ptr[i + (bgra ? 0 : 2)];
         px[i + 3] = 255;
     }
+    return px;
+}
+
+// The captured swapchain image as a PNG (the menu's test hook).
+static void save_capture(const char *path) {
+    uint8_t *px = capture_rgba();
+    if (!px) return;
     rt_write_png(path, px, (uint32_t)g_cap_w, (uint32_t)g_cap_h);
     free(px);
+    // MKW_SCREEN_RAW=1: the swapchain's own words too (<path>.raw, 32 bits a pixel; HDR10 PQ when in HDR), to measure
+    // the nits of a picture the PNG clips at paper white
+    if (g_sc_hdr && cfg_get("MKW_SCREEN_RAW") && *cfg_get("MKW_SCREEN_RAW") == '1') {
+        char raw[600];
+        snprintf(raw, sizeof raw, "%s.raw", path);
+        plat_file_write(raw, g_cap_ptr, (size_t)g_cap_w * (size_t)g_cap_h * 4);
+    }
     rt_log("gfx: swapchain shot %s (%dx%d)", path, g_cap_w, g_cap_h);
 }
 
 // The rectangle {x, y, w, h} of a dw x dh swapchain image the cw x ch picture goes into: the whole image with
-// PW_PICTURE_FIT=stretch, else the largest one of the picture's own aspect ratio, centred (a 16:9 picture on the Steam
+// MKW_PICTURE_FIT=stretch, else the largest one of the picture's own aspect ratio, centred (a 16:9 picture on the Steam
 // Deck's 1280x800 screen gets bars of 40 rows above and below; a wider window, bars at the sides).
 void gfx_fit_rect(int cw, int ch, int dw, int dh, int out[4]) {
     out[0] = out[1] = 0, out[2] = dw, out[3] = dh;
-    if (cw <= 0 || ch <= 0 || !strcmp(cfg_value("PW_PICTURE_FIT"), "stretch")) return;
+    if (cw <= 0 || ch <= 0 || !strcmp(cfg_value("MKW_PICTURE_FIT"), "stretch")) return;
     if ((int64_t)dw * ch > (int64_t)dh * cw) out[2] = (int)(((int64_t)dh * cw + ch / 2) / ch);   // window wider: pillarbox
     else out[3] = (int)(((int64_t)dw * ch + cw / 2) / cw);                                        // taller: letterbox
     out[2] += out[2] & 1, out[3] += out[3] & 1;   // even sizes keep the bars equal
@@ -605,42 +973,143 @@ void gfx_fit_rect(int cw, int ch, int dw, int dh, int out[4]) {
     out[0] = (dw - out[2]) / 2, out[1] = (dh - out[3]) / 2;
 }
 
+// The game's 16:9 canvas inside a picture of pw x ph placed at to {x, y, w, h}: the whole picture when it is 16:9, its
+// middle 16:9 when MKW_ASPECT makes it wider or taller (host_ui_proj fits the 2D layouts there, patches.c), so a touch
+// lands on the 2D it is over
+void gfx_canvas_rect(int pw, int ph, const int to[4], int out[4]) {
+    memcpy(out, to, 4 * sizeof *out);
+    if (pw <= 0 || ph <= 0) return;
+    if ((int64_t)pw * 9 > (int64_t)ph * 16) {   // wider: the middle part of the width
+        int w = (int)((int64_t)to[2] * ph * 16 / ((int64_t)pw * 9));
+        out[0] = to[0] + (to[2] - w) / 2, out[2] = w;
+    } else if ((int64_t)pw * 9 < (int64_t)ph * 16) {   // taller: the middle band
+        int h = (int)((int64_t)to[3] * pw * 9 / ((int64_t)ph * 16));
+        out[1] = to[1] + (to[3] - h) / 2, out[3] = h;
+    }
+}
+
+// The last present's canvas rectangle in the window, normalized, each of x, y, w, h in 16 bits (gfx_picture_rect); 0
+// before the first present
+static uint64_t g_pic_rect;
+
+static void picture_rect_publish(const int to[4], int dw, int dh) {
+    if (dw <= 0 || dh <= 0) return;
+    uint64_t v = 0;
+    for (int i = 0; i < 4; i++) {
+        int64_t q = (int64_t)to[i] * 65535 / (i & 1 ? dh : dw);
+        v |= (uint64_t)(q < 0 ? 0 : q > 65535 ? 65535 : q) << (16 * i);
+    }
+    __atomic_store_n(&g_pic_rect, v, __ATOMIC_RELAXED);
+}
+
+void gfx_picture_rect(float out[4]) {
+    uint64_t v = __atomic_load_n(&g_pic_rect, __ATOMIC_RELAXED);
+    for (int i = 0; i < 4; i++) out[i] = v ? (float)((v >> (16 * i)) & 0xffff) / 65535.0f : (i < 2 ? 0.0f : 1.0f);
+}
+
+typedef struct { MenuPrewarmPhase phase; uint32_t done, total; } PrewarmView;
+
+static MenuPrewarmPhase menu_prewarm_phase(int phase) {
+    return phase == VK_PREWARM_PAIRS   ? MENU_PREWARM_PAIRS
+         : phase == VK_PREWARM_KEYS    ? MENU_PREWARM_KEYS
+         : phase == VK_PREWARM_LOADING ? MENU_PREWARM_LOADING
+                                       : MENU_PREWARM_IDLE;
+}
+
+// Last real game frame's crop and aspect-fitted width, reused by independent menu redraws (MKW_MENU_FPS=30|60)
+// so MenuTarget.picture matches the game's canvas without reading a live game texture.
+static int g_last_cw, g_last_ch, g_last_fit_w;
+
+// Stereoscopic 3D: how the last present laid the eyes out, for the mouse (gfx_window_to_eye). mode | width << 8 | height << 32
+static uint64_t g_eyes_at;
+
+void gfx_window_to_eye(float *x, float *y) {
+    uint64_t v = __atomic_load_n(&g_eyes_at, __ATOMIC_RELAXED);
+    int mode = (int)(v & 0xff), w = (int)(v >> 8 & 0xffffff), h = (int)(v >> 32);
+    if (!mode || w <= 0 || h <= 0) return;
+    GfxEyes e;
+    gfx_eyes_layout(mode, w, h, 0, &e);
+    float nx = *x / (float)w, ny = *y / (float)h;
+    gfx_eyes_point(mode, &nx, &ny);
+    *x = nx * (float)e.vw, *y = ny * (float)e.vh;
+}
+
+void gfx_window_point(float *x, float *y) {
+    gfx_eyes_point((int)(__atomic_load_n(&g_eyes_at, __ATOMIC_RELAXED) & 0xff), x, y);
+}
+
+int gfx_window_split(void) {
+    return (__atomic_load_n(&g_eyes_at, __ATOMIC_RELAXED) & 0xff) != EYES_ONE;
+}
+
+static int g_movie;   // the next pictures hold a full-screen movie (the present thread only)
+void vk_present_movie(int on) { g_movie = on; }
+
+// A full-screen movie (the cups') on an ultrawide output (MKW_ASPECT): its middle 16:9 between black bars, as the
+// console shows it; the 2D keeps the movie there (patches.c host_ui_proj). Only the frames that hold the movie: by the
+// time since its last frame, the scene that fades in after it was cut too, and widened with a jump (#1093).
+// 1: the columns {cx, cw} of a picture of ch lines were cut to it.
+static int movie_cut(int *cx, int *cw, int ch) {
+    if (g_aspect <= 0 || !g_movie || ch * 16 / 9 >= *cw) return 0;
+    *cx += (*cw - ch * 16 / 9) / 2, *cw = ch * 16 / 9;
+    return 1;
+}
+
+// layers: 2 when src holds the two eyes' pictures, one a layer (vk_stereo_pic.c); in 3D any other goes to both.
 // defer: 0 present now, 1 leave the present waiting for vk_present_flip, 2 the same without queueing the presents
-// already waiting first (vk_present_blit_ahead)
-static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4], int defer) {
+// already waiting first (vk_present_blit_ahead). prewarm: non-NULL draws the boot prewarm progress card instead of the
+// in-game menu overlay (#1166). menu_only: 1 draws the native overlay without a new game image (MKW_MENU_FPS).
+static int present_image(VkImage src, int layers, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4],
+                         int defer, const PrewarmView *prewarm, int menu_only) {
+    int ok = 0;
     int general = layout == VK_IMAGE_LAYOUT_GENERAL;
     gfx_window_start();
     VkCtx *c = vk_ctx();
     plat_rmutex_lock(&g_pl);
     if (defer != 2 || g_flip_n >= g_ahead) flip_locked();   // (no more acquired images than the swapchain spares)
-    if (gfx_hdr_cfg_changed()) plat_xchg32(&g_dirty, 1);   // PW_HDR switched in the menu: HDR10 or SDR from now on
+    if (gfx_hdr_cfg_changed()) plat_xchg32(&g_dirty, 1);   // MKW_HDR switched in the menu: HDR10 or SDR from now on
     if (!g_sc || plat_cas32(&g_dirty, 0, 0)) {
         if (!wsys_minimized() && !create_swapchain() && !g_sc) goto out;
     }
     if (wsys_minimized() || !g_sc) goto out;
-    if (!g_capture && turbo_drop_present(kern_now_ns())) goto out;   // turbo: the window shows at most 60 a second
+    if (menu_only && (g_sc_hdr || g_flip_n || g_last_cw <= 0 || g_last_ch <= 0 || !menu_fps_active())) goto out;
+    if (!menu_only && !g_capture && turbo_drop_present(kern_now_ns())) goto out;   // turbo: the window shows at most 60 a second
 
     unsigned slot = g_frame % g_frames;
     if (vkWaitForFences(c->device, 1, &g_fence[slot], VK_TRUE, 5000000000ull) != VK_SUCCESS) {
         rt_log("gfx: present fence wait timed out");
         goto out;
     }
+    // The blits change queue (frame generation's own, vk_present_queue) while a plugin's overlay has textures: an
+    // upload recorded into one present is sampled by the next, and two queues keep no order between them, so the
+    // presents in flight end first. Every slot's fence is signalled or submitted here (a reset is always submitted).
+    static VkQueue last_q;
+    VkQueue this_q = g_blit_q ? g_blit_q : c->gfx_queue;
+    if (last_q && last_q != this_q && plugins_overlay_gpu())
+        vkWaitForFences(c->device, (uint32_t)g_frames, g_fence, VK_TRUE, 5000000000ull);
+    last_q = this_q;
     uint32_t idx = 0;
-    VkResult r = vkAcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
+    uint64_t a0 = kern_now_ns();
+    VkResult r = vkAcquireNextImageKHR(c->device, g_sc, gfx_acquire_wait(g_capture), g_acquire[slot], VK_NULL_HANDLE, &idx);
+    {
+        static double as, am;
+        static unsigned an;
+        double t = (kern_now_ns() - a0) / 1e6;
+        as += t, an++;
+        if (t > am) am = t;
+        if (an == 1200) {
+            if (rt_trace & RT_TRACE_PRESENT) rt_log("present: vkAcquireNextImageKHR %.3f ms mean, %.3f max", as / an, am);
+            as = am = 0, an = 0;
+        }
+    }
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         plat_xchg32(&g_dirty, 1);
         if (!create_swapchain()) goto out;
+        a0 = kern_now_ns();
         r = vkAcquireNextImageKHR(c->device, g_sc, 1000000000ull, g_acquire[slot], VK_NULL_HANDLE, &idx);
     }
-    static int acquire_fails;   // in a row: a timeout or a failure that keeps coming means the swapchain went bad
-    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {             // lost, not ready: skip the frame
-        if (++acquire_fails == 3) {
-            rt_log("gfx: three acquires failed in a row (%d): making the swapchain again", (int)r);
-            plat_xchg32(&g_dirty, 1);
-        }
-        goto out;
-    }
-    acquire_fails = 0;
+    if (gfx_acquire_done((int)r, a0, kern_now_ns())) plat_xchg32(&g_dirty, 1);
+    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) goto out;   // lost, not ready: skip the frame
     if (r == VK_SUBOPTIMAL_KHR) plat_xchg32(&g_dirty, 1);
     vkResetFences(c->device, 1, &g_fence[slot]);
     if (g_th_pending[slot]) {   // that fence has signalled: the thumbnail its submission wrote is complete
@@ -654,23 +1123,42 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     if (cy < 0) cy = 0;
     if (cx + cw > w) cw = w - cx;
     if (cy + ch > h) ch = h - cy;
-    // A full-screen movie (the cups') on an ultrawide output (PW_ASPECT): its middle 16:9 between black bars, as the
-    // console shows it; the 2D keeps the movie there (patches.c host_ui_proj)
-    int movie = g_aspect && ov_movie_playing() && ch * 16 / 9 < cw;
-    if (movie) cx += (cw - ch * 16 / 9) / 2, cw = ch * 16 / 9;
-    // The picture's shape is PW_ASPECT's, not the crop's: 1.8.0 draws the tall Window's picture (a camera of 1.600 in
+    int movie = movie_cut(&cx, &cw, ch);
+    // The picture's shape is MKW_ASPECT's, not the crop's: 1.8.0 draws the tall Window's picture (a camera of 1.600 in
     // a 16:9 buffer) at 2560x1440 and crops to it, where 1.0.0 scales it to the whole 1280x800 output itself
     int fit_w = g_aspect && !movie ? (int)(ch * g_aspect + 0.5f) : cw;
+    if (src) {
+        g_last_cw = cw, g_last_ch = ch, g_last_fit_w = fit_w;
+    } else if (menu_only) {
+        cw = g_last_cw, ch = g_last_ch, fit_w = g_last_fit_w;
+    }
     window_settings_live();
+    int mode = vk_st_mode();
+    GfxEyes eyes;
+    gfx_eyes_layout(mode, (int)g_sc_vis.width, (int)g_sc_vis.height, cfg_bool("MKW_STEREO_SWAP"), &eyes);
+    __atomic_store_n(&g_eyes_at, eyes.n < 2 ? 0 : (uint64_t)mode | (uint64_t)g_sc_vis.width << 8 | (uint64_t)g_sc_vis.height << 32,
+                     __ATOMIC_RELAXED);
+    int to[4];   // where the picture goes in the window (in 3D the window an eye sees): {x, y, w, h}
+    gfx_fit_rect(fit_w, ch, eyes.vw, eyes.vh, to);
+    int canvas[4];
+    gfx_canvas_rect(fit_w, ch, to, canvas);
+    picture_rect_publish(canvas, eyes.vw, eyes.vh);
+    int at[2][4];   // and in the swapchain image, for each eye
+    for (int e = 0; e < 2; e++) gfx_eyes_rect(&eyes, e, to, at[e]);
     // The menu overlay: laid out before recording (its first frame starts the ImGui back end and uploads the font)
     const char *menu_shot = NULL;
     MenuTarget mt = {c->instance, c->phys, c->device, c->gfx_family, c->gfx_queue,
-                     g_sc_hdr ? VK_FORMAT_R8G8B8A8_UNORM : g_sc_fmt, g_sc_ext.width,
-                     g_sc_ext.height, cw, ch, g_scaler};
-    int overlay = src && g_sc_view[idx] &&
-                  menu_overlay_frame(__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), &mt, &menu_shot);
-    if (!menu_shot && __atomic_exchange_n(&g_screen_on, 0, __ATOMIC_ACQ_REL)) menu_shot = g_screen_path;
-    int cap = src && (g_capture || menu_shot) && ensure_capture_buffer();
+                     g_sc_hdr ? VK_FORMAT_R8G8B8A8_UNORM : g_sc_fmt,
+                     eyes.n > 1 ? (uint32_t)eyes.vw : g_sc_ext.width,
+                     eyes.n > 1 ? (uint32_t)eyes.vh : g_sc_ext.height, cw, ch, g_scaler, {to[0], to[1], to[2], to[3]}, g_sc_hdr, c->vma, menu_only};
+    int overlay = 0;
+    if (prewarm)
+        overlay = g_sc_view[idx] && menu_prewarm_frame(&mt, prewarm->phase, prewarm->done, prewarm->total);
+    else if ((src || menu_only) && g_sc_view[idx])
+        overlay = menu_overlay_frame(__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), &mt, &menu_shot);
+    if (src && !menu_shot && __atomic_exchange_n(&g_screen_on, 0, __ATOMIC_ACQ_REL)) menu_shot = g_screen_path;
+    int plugin_shot = plugins_frame_wanted();   // MkwPluginApi.frame_capture: this frame, as the player sees it
+    int cap = src && (g_capture || menu_shot || plugin_shot) && ensure_capture_buffer();
     int thumb = src && g_th_n && ensure_thumbs();
 
     VkCommandBuffer cb = g_cb[slot];
@@ -678,6 +1166,9 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     vkBeginCommandBuffer(cb, &bi);
+    // The plugins' overlay textures (plugin/plugin_overlay.cpp): pixels staged since the last present go into their
+    // images here, before the overlay's pass samples them; with none pending, two loads
+    plugins_overlay_record(cb, g_frame, (uint32_t)g_frames);
     VkImage dst = g_sc_img[idx];
     // #43 and #50 (RADV) hung on this thread's submission with every earlier mark finished: this one says whether the
     // GPU reached it and got through the swapchain image's transition and clear
@@ -685,9 +1176,8 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     sync_barrier(cb, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
                  VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
     const int rect[4] = {cx, cy, cw, ch};
-    int to[4];   // where the picture goes in the swapchain image: {x, y, w, h}
-    gfx_fit_rect(fit_w, ch, (int)g_sc_vis.width, (int)g_sc_vis.height, to);
-    if (!src || to[2] != (int)g_sc_ext.width || to[3] != (int)g_sc_ext.height) {   // black bars, or all black
+    if (!src || to[2] != eyes.vw || to[3] != eyes.vh || g_sc_vis.width != g_sc_ext.width || g_sc_vis.height != g_sc_ext.height ||
+        (eyes.n > 1 && (g_sc_vis.width | g_sc_vis.height) & 1)) {   // black bars, or all black
         VkClearColorValue black = {.float32 = {0, 0, 0, 1}};
         VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCmdClearColorImage(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
@@ -696,19 +1186,29 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
                      VK_ACCESS_2_TRANSFER_WRITE_BIT);
     }
     vk_crumb_end(cb, VK_CRUMB_OP, prep);
-    // FSR (PW_UPSCALER) when the picture's rectangle is larger than the crop; else the bilinear blit
+    // FSR (MKW_UPSCALER) when the picture's rectangle is larger than the crop; else the blit, bilinear or nearest
     uint32_t crumb = src ? vk_crumb_op(cb, "present scaling", (uint32_t)to[2], (uint32_t)to[3]) : 0;
-    int fsr = src && general && vk_fsr_record(cb, slot, src, fmt, w, h, rect, dst, to[0], to[1], (uint32_t)to[2], (uint32_t)to[3]);
-    g_scaler = fsr ? 2 : cw != to[2] || ch != to[3];
+    int fsr = 0;
+    for (int e = 0; src && general && e < eyes.n; e++) {
+        const int *a = at[e];
+        if (!vk_fsr_record(cb, slot, src, layers > 1 ? (uint32_t)e : 0, fmt, w, h, rect, dst, a[0], a[1], (uint32_t)a[2],
+                           (uint32_t)a[3])) break;
+        fsr = 1;
+    }
+    const VkFilter filter = vk_blit_filter(cw, ch, at[0][2], at[0][3]);
+    g_scaler = fsr ? 2 : cw == at[0][2] && ch == at[0][3] ? 0 : filter == VK_FILTER_NEAREST ? 3 : 1;
     if (src && !fsr) {
         if (general)   // a GENERAL source (vk_texture.c images): earlier submissions' writes become visible to the blit here
             sync_barrier(cb, src, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                          VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-        VkImageBlit region = {
-            .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .srcOffsets = {{cx, cy, 0}, {cx + cw, cy + ch, 1}},
-            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffsets = {{to[0], to[1], 0}, {to[0] + to[2], to[1] + to[3], 1}}};
+        VkImageBlit region[2];
+        for (int e = 0; e < eyes.n; e++)
+            region[e] = (VkImageBlit){
+                .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, layers > 1 ? (uint32_t)e : 0, 1},
+                .srcOffsets = {{cx, cy, 0}, {cx + cw, cy + ch, 1}}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                .dstOffsets = {{at[e][0], at[e][1], 0}, {at[e][0] + at[e][2], at[e][1] + at[e][3], 1}}};
         vkCmdBlitImage(cb, src, general ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst,
-                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_LINEAR);
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32_t)eyes.n, region, filter);
         if (general)   // later submissions that write the source wait for the blit's read
             sync_barrier(cb, src, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
                          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0);
@@ -719,6 +1219,31 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     VkImageLayout last = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     VkPipelineStageFlags2 last_stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
     VkAccessFlags2 last_write = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    // A plugin's overlay shows the game's own picture in a box (MkwPluginApi.overlay_picture): the picture as it is
+    // now in the swapchain image, before anything is drawn over it, blitted (scaled down) into the image this frame's
+    // layout named. Only while such a drawing is shown, and never on an HDR10 swapchain (its picture is PQ).
+    VkImage pic = VK_NULL_HANDLE;
+    uint32_t pic_w = 0, pic_h = 0;
+    if (src && plugins_overlay_picture_take(&pic, &pic_w, &pic_h)) {
+        sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, last_stage, last_write,
+                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        // (its last contents go: every pixel is written; earlier presents sampled it before this one in queue order)
+        sync_barrier(cb, pic, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                     VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        VkImageBlit pic_region = {
+            .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .srcOffsets = {{at[0][0], at[0][1], 0}, {at[0][0] + at[0][2], at[0][1] + at[0][3], 1}},   // (3D: the left eye's)
+            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffsets = {{0, 0, 0}, {(int)pic_w, (int)pic_h, 1}}};
+        vkCmdBlitImage(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, pic, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                       &pic_region, VK_FILTER_LINEAR);
+        sync_barrier(cb, pic, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        last = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        last_stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        last_write = 0;
+    }
     // On an HDR10 swapchain the menu draws into an RGBA8 image cleared to 0, then goes onto the PQ picture at paper
     // white (vk_hdr_ui.c): its sRGB bytes straight into a PQ image would put its white at 10 000 nits
     VkImageView menu_view = overlay && g_sc_hdr ? vk_hdr_ui_target(cb, g_sc_ext.width, g_sc_ext.height) : VK_NULL_HANDLE;
@@ -735,7 +1260,8 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
         VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, g_sc_ext}, .layerCount = 1,
                               .colorAttachmentCount = 1, .pColorAttachments = &ca};
         vkCmdBeginRendering(cb, &ri);
-        menu_overlay_draw(cb);
+        if (eyes.n < 2) menu_overlay_draw(cb);
+        else for (int e = 0; e < 2; e++) menu_overlay_draw_in(cb, eyes.area[e], (int)g_sc_ext.width, (int)g_sc_ext.height);
         vkCmdEndRendering(cb);
         if (menu_view) vk_hdr_ui_compose(cb, g_sc_view[idx], g_sc_fmt, g_sc_ext.width, g_sc_ext.height);
         last = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -761,6 +1287,31 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
         last_write = 0;
         record_thumb(cb, dst, slot);
     }
+    // The VR headset's screen (runtime/vr): the finished picture, menu included, each eye's own in 3D
+    VrPicture vp;
+    int around = layers > 1 && eyes.n < 2 && !menu_is_open();   // VK_ST_VR: straight from the eyes' own pictures
+    int apart = around && g_apart.scene.image != VK_NULL_HANDLE;
+    VrPicture hp;
+    int panel = apart && !g_blit_q && vr_hud_begin(g_apart.hud.w, g_apart.hud.h, (float)w / (float)h, &hp);
+    if (panel) record_vr(cb, g_apart.hud.image, 2, NULL, &hp);
+    int vr = g_blit_q ? 0
+             : apart ? vr_picture_begin(VK_FORMAT_R8G8B8A8_UNORM, g_apart.scene.w, g_apart.scene.h, 2, (float)w / (float)h, &vp)
+             : around ? vr_picture_begin(fmt, (uint32_t)w, (uint32_t)h, 2, (float)w / (float)h, &vp)
+                      : vr_picture_begin(g_sc_fmt, (uint32_t)eyes.area[0][2], (uint32_t)eyes.area[0][3], (uint32_t)eyes.n,
+                                         (float)eyes.vw / (float)eyes.vh, &vp);
+    if (vr && apart) {
+        record_vr(cb, g_apart.scene.image, 2, NULL, &vp);
+    } else if (vr && around) {
+        const GfxEyes whole = {2, w, h, {{0, 0, w, h}, {0, 0, w, h}}};
+        record_vr(cb, src, 1, &whole, &vp);
+    } else if (vr) {
+        sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, last_stage, last_write,
+                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        last = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        last_stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        last_write = 0;
+        record_vr(cb, dst, 0, &eyes, &vp);
+    }
     vk_crumb_end(cb, VK_CRUMB_OP, tail);
     sync_barrier(cb, dst, last, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, last_stage, last_write, VK_PIPELINE_STAGE_2_NONE, 0);
     vkEndCommandBuffer(cb);
@@ -773,25 +1324,30 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = 1, .pWaitSemaphoreInfos = &wait,
                         .commandBufferInfoCount = 1, .pCommandBufferInfos = &cbi, .signalSemaphoreInfoCount = 1,
                         .pSignalSemaphoreInfos = &sig};
+    VkQueue bq = g_blit_q ? g_blit_q : c->gfx_queue;
     vk_queue_lock();
-    r = vkQueueSubmit2(c->gfx_queue, 1, &si, g_fence[slot]);
+    r = vkQueueSubmit2(bq, 1, &si, g_fence[slot]);
     vk_queue_unlock();
     if (r == VK_SUCCESS) {
+        ok = 1;
+        g_flip_on[g_flip_n] = bq;
         g_flip_q[g_flip_n++] = idx;   // (at most g_ahead: flushed above)
         if (!defer) flip_locked();
     } else {
         // The fence was reset and the acquire semaphore is signaled: without a batch that waits on the one and
-        // signals the other, this slot's next fence wait times out every time and the picture stays frozen.
-        // The image acquired goes unpresented, so the swapchain is made again.
+        // signals the other, this slot's next fence wait times out every time and the picture stays frozen
+        // (NX2navi's idea). The image acquired goes unpresented, so the swapchain is made again.
         rt_log("gfx: present submit failed (%d)", (int)r);
         VkSubmitInfo2 empty = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = 1,
                                .pWaitSemaphoreInfos = &wait};
         vk_queue_lock();
-        VkResult re = vkQueueSubmit2(c->gfx_queue, 1, &empty, g_fence[slot]);
+        VkResult re = vkQueueSubmit2(bq, 1, &empty, g_fence[slot]);
         vk_queue_unlock();
         if (re != VK_SUCCESS) rt_log("gfx: the empty batch after it failed too (%d)", (int)re);
         plat_xchg32(&g_dirty, 1);
     }
+    if (panel) vr_hud_end();
+    if (vr) vr_picture_end();   // after the submission: OpenXR takes the image as the queue leaves it
     g_frame++;
     if (cap) {
         vkWaitForFences(c->device, 1, &g_fence[slot], VK_TRUE, 5000000000ull);
@@ -800,36 +1356,72 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
         g_cap_h = (int)g_sc_ext.height;
         g_cap_valid = 1;
         if (menu_shot) save_capture(menu_shot);
+        if (plugin_shot) {
+            uint8_t *px = capture_rgba();
+            if (px) plugins_frame_captured(px, g_cap_w, g_cap_h);
+            free(px);
+        }
     }
 out:
     plat_rmutex_unlock(&g_pl);
+    return ok;
+}
+
+// The window at boot while vk_pipeline_prewarm runs long: black with the prewarm progress overlay (#1166).
+// Not with MKW_GPU=null.
+void gfx_window_prewarm(int phase, uint32_t done, uint32_t total) {
+    const char *gpu = cfg_get("MKW_GPU");
+    if (gpu && !strcmp(gpu, "null")) return;
+    menu_prewarm_set_active(1);
+    PrewarmView pv = {menu_prewarm_phase(phase), done, total};
+    present_image(VK_NULL_HANDLE, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_FORMAT_UNDEFINED, 0, 0, NULL, 0, &pv, 0);
 }
 
 // The window at boot, black until the game's first image: a first frame that waits for its pipelines left players with
-// no window at all, only mkw.exe in the Task Manager (issue #36). Not with PW_GPU=null.
+// no window at all, only mkw.exe in the Task Manager (issue #36). Not with MKW_GPU=null.
 void gfx_window_early(void) {
-    const char *gpu = cfg_get("PW_GPU");
+    menu_prewarm_set_active(0);
+    const char *gpu = cfg_get("MKW_GPU");
     if (gpu && !strcmp(gpu, "null")) return;
-    present_image(VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED, VK_FORMAT_UNDEFINED, 0, 0, NULL, 0);
+    present_image(VK_NULL_HANDLE, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_FORMAT_UNDEFINED, 0, 0, NULL, 0, NULL, 0);
 }
 
 void vk_present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4]) {
-    present_image(src, layout, fmt, w, h, crop, 0);
+    present_image(src, 1, layout, fmt, w, h, crop, 0, NULL, 0);
 }
 
 void vk_present_blit(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4]) {
-    present_image(src, layout, fmt, w, h, crop, 1);
+    present_image(src, 1, layout, fmt, w, h, crop, 1, NULL, 0);
+}
+
+void vk_present_blit_eyes(VkImage src, VkFormat fmt, int w, int h, int ahead) {
+    present_image(src, 2, VK_IMAGE_LAYOUT_GENERAL, fmt, w, h, NULL, ahead ? 2 : 1, NULL, 0);
 }
 
 void vk_present_blit_ahead(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4]) {
-    present_image(src, layout, fmt, w, h, crop, 2);
+    present_image(src, 1, layout, fmt, w, h, crop, 2, NULL, 0);
+}
+
+int vk_present_menu_redraw(void) {
+    return present_image(VK_NULL_HANDLE, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_FORMAT_UNDEFINED, 0, 0, NULL, 0, NULL, 1);
 }
 
 int vk_present_ahead_max(void) { return __atomic_load_n(&g_ahead, __ATOMIC_RELAXED); }
 
+// The queue of the blits that follow (the present thread; VK_NULL_HANDLE: the game's). Frame generation's blits read
+// only its own images, written on its queue: they go there, and their presents too, behind no game work.
+void vk_present_queue(VkQueue q) { g_blit_q = q; }
+
 uint64_t vk_present_flip(void) {
     plat_rmutex_lock(&g_pl);
     uint64_t id = flip_one_locked();
+    plat_rmutex_unlock(&g_pl);
+    return id;
+}
+
+uint64_t vk_present_flip_id(uint64_t present_id) {
+    plat_rmutex_lock(&g_pl);
+    uint64_t id = flip_one_locked_id(present_id);
     plat_rmutex_unlock(&g_pl);
     return id;
 }
@@ -868,10 +1460,12 @@ void gfx_window_release_vk(void) {
         }
         if (g_pool) vkDestroyCommandPool(c->device, g_pool, NULL);
         vk_lat_swapchain(1, VK_NULL_HANDLE);
-        if (g_sc) vkDestroySwapchainKHR(c->device, g_sc, NULL);
+        // (hold released after: left on, the present-wait thread slept through every later swapchain; PR 462 review)
+        if (g_sc) pw_hold(1), vk_rfx_swapchain_destroying(g_sc), vkDestroySwapchainKHR(c->device, g_sc, NULL), pw_hold(0);
         vk_lat_swapchain(0, VK_NULL_HANDLE);
         if (g_surface) vkDestroySurfaceKHR(c->instance, g_surface, NULL);
         g_sc = VK_NULL_HANDLE; g_surface = VK_NULL_HANDLE; g_pool = VK_NULL_HANDLE; g_sc_n = 0;
+        g_last_cw = g_last_ch = g_last_fit_w = 0;
         g_started = 0;     // the window and its thread stay; the next gfx_window_start makes a new surface
     }
     plat_rmutex_unlock(&g_pl);
@@ -880,7 +1474,7 @@ void gfx_window_release_vk(void) {
 void gfx_window_start(void) {
     plat_rmutex_lock(&g_start_lock);
     if (!g_started) {
-        if (!vk_init()) rt_fatal("gfx: no usable Vulkan device (see the vk: lines above)");
+        if (!vk_init()) rt_fatal("gfx: %s", gfx_window_failed() ? gfx_window_failed() : "no usable Vulkan device (see the vk: lines above)");
         VkCtx *c = vk_ctx();
         static int opened;
         if (!opened && !(opened = wsys_open())) rt_fatal("gfx: window creation failed");
@@ -889,15 +1483,16 @@ void gfx_window_start(void) {
 
         VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
                                        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = c->gfx_family};
-        vkCreateCommandPool(c->device, &pci, NULL, &g_pool);
+        if (vkCreateCommandPool(c->device, &pci, NULL, &g_pool) != VK_SUCCESS) rt_fatal("gfx: no command pool for the frames");
         VkCommandBufferAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_pool,
                                           .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = FRAMES};
-        vkAllocateCommandBuffers(c->device, &ai, g_cb);
+        if (vkAllocateCommandBuffers(c->device, &ai, g_cb) != VK_SUCCESS) rt_fatal("gfx: no command buffers for the frames");
         VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT};
         VkSemaphoreCreateInfo semi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         for (int i = 0; i < FRAMES; i++) {
-            vkCreateFence(c->device, &fi, NULL, &g_fence[i]);
-            vkCreateSemaphore(c->device, &semi, NULL, &g_acquire[i]);
+            if (vkCreateFence(c->device, &fi, NULL, &g_fence[i]) != VK_SUCCESS) rt_fatal("gfx: no fence for frame %d", i);
+            if (vkCreateSemaphore(c->device, &semi, NULL, &g_acquire[i]) != VK_SUCCESS)
+                rt_fatal("gfx: no acquire semaphore for frame %d", i);
         }
         g_frame = 0;
         g_started = 1;

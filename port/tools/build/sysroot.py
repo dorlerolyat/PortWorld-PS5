@@ -2,13 +2,15 @@
 
 Why: the runtime built against the build machine's own glibc needs that glibc or newer (Arch on 09/11/2026: 2.43, which
 Ubuntu 24.04's 2.39 lacks). Built with the system clang against this sysroot (glibc 2.31, SDL3 3.4, Opus, libvpx 6)
-through build.py --sysroot, it runs on SteamOS and on any distribution at least as new as Debian 11. A pinned
-snapshot (MIT).
+through build.py --sysroot, it runs on SteamOS and on any distribution at least as new as Debian 11. Same approach and
+the same pinned snapshot as totk-pc-recomp's tools/make_release_linux.py (MIT).
 
 Besides the sniper files, it adds under build/sysroot/usr/local what the SDK lacks, built with that same clang: zstd
 1.5.7 as a static library (the SDK has no zstd headers), the xxHash 0.8.3 header, and SDL 3.4.18 in place of the SDK's,
 which links X11, Wayland, PulseAudio, ALSA and libdecor directly (the Steam Runtime brings them, a desktop not always):
-ours loads them at run time, as SDL does by default, and needs only glibc. Every download pinned by sha256.
+ours loads them at run time, as SDL does by default, and needs only glibc. Khronos' Vulkan-Headers 1.4.368 go there too:
+the SDK's are 1.4.309, older than extensions the runtime names (VK_KHR_unified_image_layouts, 1.4.317). Every download
+pinned by sha256; a sysroot made before a pin changed is made again (STAMP names the sniper and the Vulkan headers).
 
 AArch64 (--arch aarch64, into build/sysroot-aarch64): Valve publishes no sniper for it, so the same glibc 2.31 comes
 from Debian 11 (bullseye) arm64: the packages of ARM_SEEDS and the libraries and headers they depend on, from the pinned
@@ -80,7 +82,8 @@ SDL_NEEDED = {
 MEMBERS = ["usr/include", "usr/lib/x86_64-linux-gnu", "usr/lib/gcc/x86_64-linux-gnu", "lib/x86_64-linux-gnu", "lib64",
            "usr/share/pkgconfig", "usr/share/wayland-protocols", "usr/bin/wayland-scanner", "usr/share/doc/libopus0",
            "usr/share/doc/libvpx6"]  # fmt: skip
-STAMP = SYSROOT / f".sniper-{SNIPER}"
+VK_HEADERS = PINS["vulkan-headers"][0].rsplit("/", 1)[1].removesuffix(".tar.gz")
+STAMP = SYSROOT / f".sniper-{SNIPER}-vk-{VK_HEADERS}"
 
 
 TRIPLE = "x86_64-linux-gnu"
@@ -90,7 +93,7 @@ def use_arch(arch: str) -> None:
     """The sysroot the functions below work on (release.py reads SYSROOT and TRIPLE after this too)."""
     global SYSROOT, TRIPLE, STAMP
     SYSROOT, TRIPLE, _ = ARCHES[arch]
-    STAMP = SYSROOT / (f".sniper-{SNIPER}" if arch == "x86_64" else f".bullseye-{DEB_SNAPSHOT}")
+    STAMP = SYSROOT / ((f".sniper-{SNIPER}" if arch == "x86_64" else f".bullseye-{DEB_SNAPSHOT}") + f"-vk-{VK_HEADERS}")
 
 
 def cc() -> str:
@@ -100,18 +103,17 @@ def cc() -> str:
 def unpack_sniper() -> None:
     tarball = fetch(*PINS["sniper"])
     shutil.rmtree(SYSROOT, ignore_errors=True)
-    SYSROOT.mkdir(parents=True, exist_ok=True)  # (ps5) the build container mounts a volume here: the mount point stays
+    SYSROOT.mkdir(parents=True)
     # the system tar extracts only the members, the rest of the 1.2 GB stays packed
-    # (ps5) owner, modes and directory modes left out: in the Mac's build container the sysroot sits on a host volume where the
-    # container's root is not root, and the SDK's read-only directories stopped tar from writing into them (Permission denied)
-    subprocess.run(["tar", "-xzf", str(tarball), "-C", str(SYSROOT), "--no-same-owner", "--no-same-permissions",
-                    "--delay-directory-restore", "--wildcards", "--no-wildcards-match-slash", *MEMBERS], check=True)  # fmt: skip
+    subprocess.run(["tar", "-xzf", str(tarball), "-C", str(SYSROOT), "--wildcards", "--no-wildcards-match-slash",
+                    *MEMBERS], check=True)  # fmt: skip
     # the SDK points some links at /lib and /usr/lib, which outside its container are this machine's
     for p in SYSROOT.rglob("*"):
         if p.is_symlink() and os.readlink(p).startswith("/"):
             target = SYSROOT / os.readlink(p).lstrip("/")
             p.unlink()
             p.symlink_to(os.path.relpath(target, p.parent))
+    vulkan_headers()
 
 
 def add_deps() -> None:
@@ -144,13 +146,25 @@ def build_sdl3() -> None:
     subprocess.run(["tar", "-xzf", str(fetch(*PINS["sdl3"])), "-C", str(DL)], check=True)
     local = SYSROOT / "usr/local"
     # The SDK's wayland-scanner: a newer one writes calls its libwayland 1.18 lacks (wl_proxy_marshal_flags), which
-    # Debian 11's lacks too. It runs here with the SDK's libraries (libxml2), never its glibc (lib/, not usr/lib/).
+    # Debian 11's lacks too. x86_64: the SDK's scanner, run by the SDK's own loader with its libraries, its glibc 2.31
+    # included. From 0.1.9 (the AArch64 sysroot added lib/ to its LD_LIBRARY_PATH) to 0.1.13 it ran under this
+    # machine's loader with the SDK's libc.so.6, which aborts at start ("Inconsistency detected by ld.so:
+    # dl-call-libc-early-init.c"); SDL's configure then dropped its Wayland backend without an error and those
+    # releases drew through Xwayland even on Wayland sessions (#620). aarch64: bullseye's amd64 scanner, its packages
+    # installed without libc6 (host/), on this machine's glibc.
     scanner = local / "bin/wayland-scanner"
     scanner.parent.mkdir(parents=True, exist_ok=True)
-    host = SYSROOT / "host" if TRIPLE != "x86_64-linux-gnu" else SYSROOT  # aarch64: bullseye's amd64 scanner
-    scanner.write_text(f'#!/bin/sh\nLD_LIBRARY_PATH="{host}/usr/lib/x86_64-linux-gnu:{host}/lib/x86_64-linux-gnu" '
-                       f'exec "{host}/usr/bin/wayland-scanner" "$@"\n')  # fmt: skip
+    if TRIPLE == "x86_64-linux-gnu":
+        libs = f"{SYSROOT}/lib/x86_64-linux-gnu:{SYSROOT}/usr/lib/x86_64-linux-gnu"
+        scanner.write_text(f'#!/bin/sh\nexec "{SYSROOT}/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2" --library-path '
+                           f'"{libs}" "{SYSROOT}/usr/bin/wayland-scanner" "$@"\n')  # fmt: skip
+    else:
+        host = SYSROOT / "host"
+        scanner.write_text(f'#!/bin/sh\nLD_LIBRARY_PATH="{host}/usr/lib/x86_64-linux-gnu:{host}/lib/x86_64-linux-gnu" '
+                           f'exec "{host}/usr/bin/wayland-scanner" "$@"\n')  # fmt: skip
     scanner.chmod(0o755)
+    # A scanner that does not run is not an error to SDL's configure: it only leaves Wayland out.
+    subprocess.run([str(scanner), "--version"], check=True, capture_output=True)
     pc = [SYSROOT / f"usr/lib/{TRIPLE}/pkgconfig", SYSROOT / "usr/share/pkgconfig"]
     env = dict(os.environ, PKG_CONFIG_SYSROOT_DIR=str(SYSROOT), PKG_CONFIG_PATH="",
                PKG_CONFIG_LIBDIR=os.pathsep.join(map(str, pc)))  # fmt: skip
@@ -179,6 +193,11 @@ def build_sdl3() -> None:
     extra = {line.split("[", 1)[1].rstrip("]") for line in dyn.splitlines() if "(NEEDED)" in line} - SDL_NEEDED
     if extra:
         sys.exit(f"{lib} links {' '.join(sorted(extra))}: their SDL_*_SHARED options are off")
+    # The video backends it loads at run time: SDL_WAYLAND and SDL_X11 stay ON in the cache when configure drops one.
+    body = lib.read_bytes()
+    lost = [so for so in ("libwayland-client.so.0", "libX11.so.6") if so.encode() not in body]
+    if lost:
+        sys.exit(f"{lib} does not load {' '.join(lost)}: SDL's configure left that video backend out")
 
 
 # ---- AArch64: Debian 11 packages
@@ -276,6 +295,12 @@ def unpack_bullseye() -> None:
             target = base / os.readlink(p).lstrip("/")
             p.unlink()
             p.symlink_to(os.path.relpath(target, p.parent))
+    vulkan_headers()
+    vulkan_stub()
+
+
+def vulkan_headers() -> None:
+    """Khronos' Vulkan-Headers into usr/local/include, which clang reads before the system's usr/include."""
     inc = SYSROOT / "usr/local/include"
     inc.mkdir(parents=True, exist_ok=True)
     tmp = DL / "vulkan-headers"
@@ -287,7 +312,6 @@ def unpack_bullseye() -> None:
     for d in ("vulkan", "vk_video"):
         shutil.copytree(top / "include" / d, inc / d, dirs_exist_ok=True)
     shutil.rmtree(tmp)
-    vulkan_stub()
 
 
 def vulkan_stub() -> None:

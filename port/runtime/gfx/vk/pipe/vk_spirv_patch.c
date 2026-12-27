@@ -11,10 +11,14 @@ uint32_t *spirv_rebind(const uint32_t *w, uint64_t n, uint32_t off) {
     uint32_t *o = malloc(n * 4);
     if (!o) return NULL;
     memcpy(o, w, n * 4);
+    uint32_t glob[16];   // the global set's variables keep their bindings (SM86_BINDLESS=2)
+    int ng = gfx_spirv_global_ids(w, n, glob, 16);
     for (uint64_t i = 5; i < n;) {
         uint32_t op = o[i] & 0xffff, len = o[i] >> 16;
         if (!len || i + len > n) break;
-        if (op == SPV_OP_DECORATE && len >= 4 && o[i + 2] == SPV_DEC_BINDING && o[i + 3] >= 1) o[i + 3] += off;
+        int own = 1;
+        for (int k = 0; k < ng; k++) own &= glob[k] != o[i + 1];
+        if (op == SPV_OP_DECORATE && len >= 4 && o[i + 2] == SPV_DEC_BINDING && o[i + 3] >= 1 && own) o[i + 3] += off;
         i += len;
     }
     return o;
@@ -28,15 +32,15 @@ uint32_t *spirv_set(const uint32_t *w, uint64_t n, uint32_t set) {
     for (uint64_t i = 5; i < n;) {
         uint32_t op = o[i] & 0xffff, len = o[i] >> 16;
         if (!len || i + len > n) break;
-        if (op == SPV_OP_DECORATE && len >= 4 && o[i + 2] == SPV_DEC_DESCRIPTOR_SET) o[i + 3] = set;
+        if (op == SPV_OP_DECORATE && len >= 4 && o[i + 2] == SPV_DEC_DESCRIPTOR_SET && o[i + 3] != GFX_SPV_GLOBAL_SET) o[i + 3] = set;
         i += len;
     }
     return o;
 }
 
 // Dual-source blending (docs/maxwell.md 5.6): SRC1 blend factors read the fragment shader's colour output 1,
-// which Vulkan takes from Location 0, Index 1. The Output variable at Location 1 moves there, as the translator declares it
-// with DualSourceBlendEnable; the pipeline is keyed by GKey.dsb, so only pipelines
+// which Vulkan takes from Location 0, Index 1. The Output variable at Location 1 moves there, as Ryujinx declares it
+// with DualSourceBlendEnable (CodeGen/Spirv/Declarations.cs); the pipeline is keyed by GKey.dsb, so only pipelines
 // that blend with SRC1 get this module. NULL when the module has no Output at Location 1.
 uint32_t *spirv_dual_source(const uint32_t *w, uint64_t n, uint64_t *out_n) {
     uint32_t outs[64];
@@ -157,10 +161,10 @@ uint32_t *spirv_add_outputs(const uint32_t *w, uint64_t n, uint32_t missing, con
 }
 
 // Two fixes for what the translator declares but a shader does not use (NULL: nothing to change):
-//  - the fragment shader interlock capability and extension, which the translator adds to every fragment shader when
-//    the host reports interlock support and vk_device.c does not enable; kept when the shader interlocks;
+//  - the fragment shader interlock capability and extension, which Ryujinx adds to every fragment shader when the host
+//    reports interlock support (SpirvGenerator.cs) and vk_device.c does not enable; kept when the shader interlocks;
 //  - the CullDistance[1] member of gl_PerVertex next to ClipDistance[8] (Declarations.cs CreatePerVertexStructType):
-//    9 distances exceed maxCombinedClipAndCullDistances (8 on the RX 9070). The translator never accesses CullDistance; the
+//    9 distances exceed maxCombinedClipAndCullDistances (8 on the RX 9070). Ryujinx never accesses CullDistance; the
 //    member goes when it is the struct's last and no access chain selects it.
 uint32_t *spirv_fixup(const uint32_t *w, uint64_t n, uint64_t *out_n) {
     enum { OP_EXTENSION = 10, OP_CAPABILITY = 17, OP_MEMBER_NAME = 6, OP_EXECUTION_MODE = 16, OP_TYPE_ARRAY = 28,

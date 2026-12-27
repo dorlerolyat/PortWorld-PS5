@@ -4,8 +4,8 @@
 // are. In Vulkan a float image over a UINT/SINT view is undefined (VUID format-07753): AMD and NVIDIA return the
 // bits, Intel Arc drew the race black (issue #64). spirv_int_images retypes the variables of the bindings in umask
 // (uint) and smask (int) to images of that type, bitcasts every read result back to the float vector the shader
-// expects and every written texel to the integer vector. Another translator types them at translation from
-// the bound descriptor (idea only).
+// expects and every written texel to the integer vector. eden-nx2 types them at translation from the bound
+// descriptor (idea only, GPL-3.0: texture_pass.cpp is_integer, emit_spirv_image.cpp's bitcasts).
 
 #include <stdlib.h>
 #include <string.h>
@@ -88,7 +88,7 @@ uint32_t *spirv_int_images(const uint32_t *w, uint64_t n, uint64_t umask, uint64
         memcpy(out, w, (size_t)n * 4);
         free(binding), free(pointee), free(si_img), free(img_at), free(newt), free(kind);
         *out_n = n;
-        uint32_t *fit = realloc(out, (size_t)n * 4);   // kept for the process's life: only its words (mkw-recomp e24822e)
+        uint32_t *fit = realloc(out, (size_t)n * 4);   // kept for the process's life: only its words
         return fit ? fit : out;
     }
     for (uint64_t i = 5; i < fn_at;) {

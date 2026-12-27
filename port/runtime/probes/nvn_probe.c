@@ -1,16 +1,17 @@
 // mkw --probe-nvn: the NVN front end and the null back end, called the way the
 // game calls them: through the real nvnp_* procs with a synthetic Cpu (AAPCS64 arguments in x0..x7 and v0..v7), on the
-// guest main thread, on the null back end whatever PW_GPU says. Checks, in order:
-//   - pool, buffer, texture, sampler, sync and event objects against the expected semantics, the
-//     texture storage sizes against original-SDK goldens;
+// guest main thread, on the null back end whatever MKW_GPU says. Checks, in order:
+//   - pool, buffer, texture, sampler, sync and event objects against MacNativeGames' semantics (hle_nvn.c), the
+//     texture storage sizes against the original-SDK goldens of MNG tests/texture_auto_layout/probe.c;
 //   - every op kind recorded through the CommandBuffer procs and parsed back with nvn_op_first/next/payload, and
 //     CallCommands inlining a recording;
 //   - the null back end's CPU-visible side effects (event write and add, counter report, buffer copy, uniform update,
 //     in stream order across handles) landing in guest memory at submit, and not before;
 //   - the proc table: every name of nvn_procs.inc resolves to its own synthetic address, an unknown name to NULL;
-//   - named fatal stubs stop with their name, each in a child process (this executable again, PW_PROBE_NVN_CHILD).
+//   - named fatal stubs stop with their name, each in a child process (this executable again, MKW_PROBE_NVN_CHILD).
 // The 40 layout goldens themselves are run by --probe-nvn-tex against nvn_tex.c; here four of them go through the procs.
-// The golden metadata (no game bytes): Copyright (c) 2026 jhaizhou. MIT License.
+// Ported in part from MacNativeGames games/totk/tests/texture_auto_layout/probe.c @ b75be8cf (MIT, Copyright (c) 2026
+// jhaizhou; origin d2r-mobile): the golden metadata, which holds no game bytes.
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,12 +22,13 @@
 #include "nvn_api.h"
 #include "platform/platform.h"
 
-#define CHILD_ENV "PW_PROBE_NVN_CHILD"
+#define CHILD_ENV "MKW_PROBE_NVN_CHILD"
 
 #define NVN_PROC(n) void nvnp_##n(Cpu *c);
 #include "nvn_procs.inc"
 #undef NVN_PROC
 void nvnp_nvnCommandBufferDrawMeshTasks(Cpu *c);   // NVN2 (nvn2_procs.inc)
+void nvnp_nvnCommandBufferPushGraphicsConstants(Cpu *c);   // NVN2
 
 typedef struct { const char *name; void (*fn)(Cpu *); } ProcRow;
 static const ProcRow procs[] = {
@@ -461,6 +463,7 @@ static uint64_t record_all(void) {
     REC(OP_CLEAR_BUF, CALL(nvnCommandBufferClearBuffer, U(c), 0xc200, 0x40, 0xdeadbeef));
     REC(OP_CLEAR_BUF, CALL(nvnCommandBufferReportValue, U(c), 0x1234, 0xc300));
     REC(OP_DRAW_MESH, CALL(nvnCommandBufferDrawMeshTasks, U(c), 3, 5));
+    REC(OP_PUSH_CONST, CALL(nvnCommandBufferPushGraphicsConstants, U(c), 4, 0x10, 8, U(ub_data)));
     static const int thresholds[4] = {1, 2, 3, 4};
     CALL(nvnCommandBufferSetColorReductionEnable, U(c), 1);   // hints: nothing recorded
     CALL(nvnCommandBufferSetColorReductionThresholds, U(c), 0, U(thresholds));
@@ -697,6 +700,12 @@ static void parse_all(uint64_t h) {
             CHECK(p->first == 3 && p->count == 5, "DRAW_MESH payload {%d, %d}", p->first, p->count);
             break;
         }
+        case OP_PUSH_CONST: {
+            const p_push_const *p = a;
+            CHECK(p->stage == 4 && p->offset == 0x10 && p->size == 8 && p->data[0] == 1 && p->data[7] == 8,
+                  "PUSH_CONST payload {stage %d, offset %#x, size %d}", p->stage, p->offset, p->size);
+            break;
+        }
         default: CHECK(0, "unexpected op %s", nvn_op_name(o->op)); break;
         }
     }
@@ -705,8 +714,8 @@ static void parse_all(uint64_t h) {
     CHECK(bytes == nvn_handle_bytes(h), "the copy holds %llu bytes, the walk %llu", (unsigned long long)nvn_handle_bytes(h),
           (unsigned long long)bytes);
     int missing = 0;
-    for (uint32_t k = OP_SIGNAL_EVENT; k < OP_COUNT_; k++)   // (OP_QUEUE: only in nvn_qorder.c's streams)
-        if (!kinds[k] && k != OP_QUEUE) missing++, printf("  op kind not recorded: %s\n", nvn_op_name(k));
+    for (uint32_t k = OP_SIGNAL_EVENT; k < OP_COUNT_; k++)   // (OP_QUEUE: only in nvn_qorder.c's streams, OP_STEREO: vk_stereo.c's)
+        if (!kinds[k] && k != OP_QUEUE && k != OP_STEREO) missing++, printf("  op kind not recorded: %s\n", nvn_op_name(k));
     CHECK(!missing, "%d op kinds were not recorded", missing);
     n_ops = OP_COUNT_ - OP_SIGNAL_EVENT - 1;
 }
@@ -824,11 +833,15 @@ OBJ(NVNcommandBuffer, cmdB);
 OBJ(NVNevent, evE);
 OBJ(NVNevent, evF);
 static int order_submit(const void *q, uint64_t h) {   // 1 held (filled once its episode closes)
-    void *fe, *slot;
+    void *fe = NULL, *slot;
     nvn_submit_prepare(&h, 1);
     if (!nvn_qorder_submit(q, &h, 1, &fe)) return gfx_backend()->submit(&h, 1), 0;
-    gfx_backend()->submit_held(&slot);
-    nvn_qorder_attach(fe, slot);
+    if (fe) {
+        gfx_backend()->submit_held(&slot);
+        nvn_qorder_attach(fe, slot);
+    } else {
+        gfx_backend()->submit(NULL, 0);
+    }
     return 1;
 }
 
@@ -836,7 +849,7 @@ static void probe_queue_order(void) {
     enum { OFF_E = 0x600, OFF_F = 0x640, OFF_Z = 0x700, OFF_R1 = 0x710, OFF_R2 = 0x720, OFF_C = 0x730 };
     static const uint8_t bb[8] = {0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb}, cc[8] = {0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc};
     uint64_t base = U(pmem);
-    plat_setenv("PW_QUEUE_WAITS", "1");   // (the default; read on first use, which is here)
+    plat_setenv("MKW_QUEUE_WAITS", "1");   // (the default; read on first use, which is here)
     memset(pmem + OFF_E, 0, 0x140);
     CALL(nvnEventBuilderSetStorage, U(&evb), U(&pool), OFF_E);
     CHECK((uint8_t)CALL(nvnEventInitialize, U(&evE), U(&evb)) == 1, "EventInitialize E");
@@ -951,7 +964,7 @@ static void probe_children(void) {
 int probe_nvn(void) {
     const char *child = getenv(CHILD_ENV);
     if (child && *child) return run_as_child(child);
-    // The probe checks the null back end whatever PW_GPU says; the choice is made once, at the first object call.
+    // The probe checks the null back end whatever MKW_GPU says; the choice is made once, at the first object call.
     ((RtConfig *)rt_config())->gpu = "null";
     nvn_procs_register();
     hostfn_seal();

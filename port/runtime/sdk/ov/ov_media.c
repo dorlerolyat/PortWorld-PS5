@@ -1,4 +1,5 @@
-// Copyright (c) 2026 MacNativeGames contributors. MIT License.
+// Adapted from MacNativeGames games/totk/runtime/opus_codec.c @ b75be8cf (MIT, Copyright (c) 2026 MacNativeGames
+// contributors).
 // The hardware Opus decoder (nn::codec), decoded with libopus on the host. The software keyboard (nn::swkbd) is
 // in swkbd.c.
 #include <stdint.h>
@@ -7,10 +8,11 @@
 
 #include <opus/opus.h>
 
+#include "audio_tags.h"
 #include "host.h"
 #include "platform/platform.h"
 
-#define CODEC_R_INVALID 0x1fcd1u   // "invalid argument" result for nn::codec
+#define CODEC_R_INVALID 0x1fcd1u   // MacNativeGames' "invalid argument" result for nn::codec
 #define OPUS_WORK_SIZE 0x9000u     // what the game is told to reserve: libopus stereo decoder state (about 26 KiB) plus 4 KiB
 
 // One record per initialised decoder object (the guest's HardwareOpusDecoderType). The registry lock only guards the
@@ -150,6 +152,7 @@ static void ov_decode(Cpu *c) {
     size_t capacity = out_size / (sizeof(int16_t) * (size_t)d->channels);
     if (capacity > INT_MAX) { release(d); ret_x(c, CODEC_R_INVALID); return; }
     int got = opus_decode(d->dec, in + 8, (opus_int32)n, out, (int)capacity, 0);
+    int ch = d->channels;
     opus_uint32 final = 0;
     if (got >= 0) opus_decoder_ctl(d->dec, OPUS_GET_FINAL_RANGE(&final));
     release(d);
@@ -158,10 +161,16 @@ static void ov_decode(Cpu *c) {
         ret_x(c, CODEC_R_INVALID);
         return;
     }
+    // Jukebox (227 BGM_JukeBox_*) and movie (Dm_*) tracks are Opus: carry the compressed buffer's category onto the
+    // decoded PCM so it follows MKW_MUSIC_VOLUME instead of falling through to untagged/effects (#1258, #1303).
+    if (got > 0) audio_tag_copy((uintptr_t)out, (uintptr_t)in, (uint64_t)got * (uint64_t)ch * sizeof(int16_t));
     if (n && range && final != range && !plat_xchg32(&warned, 1))
         rt_log("nn::codec: Opus final range %#x != stream %#x (logged once)", (unsigned)final, (unsigned)range);
     *consumed = 8 + n;
     *samples = got;
+    // the game's memory written on the host (MKW_PAGE_MARKS): the samples and both counts
+    mem_mark((uint64_t)(uintptr_t)out, (uint64_t)got * d->channels * sizeof(int16_t));
+    mem_mark((uint64_t)(uintptr_t)consumed, sizeof *consumed), mem_mark((uint64_t)(uintptr_t)samples, sizeof *samples);
     ret_x(c, 0);
 }
 

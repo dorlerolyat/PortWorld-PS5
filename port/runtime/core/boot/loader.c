@@ -1,4 +1,6 @@
-// Copyright (c) 2026 Peiikai; Copyright (c) 2026 MacNativeGames contributors. MIT License.
+// Adapted from LAS Recomp runtime/loader.c @ da35b83 (MIT, Copyright (c) 2026 Peiikai) and MacNativeGames
+// games/totk/runtime/loader.c and scripts/prepare_runtime.py @ b75be8c (MIT, Copyright (c) 2026 MacNativeGames
+// contributors).
 // NSO loading at the fixed layout bases, dynamic linking with host overrides, the nnMain identity check, sealing,
 // and --probe-loader.
 //
@@ -362,8 +364,10 @@ static Res resolve(Mod *m, uint32_t si, int jump) {
         r = (Res){hostfn_register_observer(name, f, guest), RES_OBSERVER};
         mark_used(1, name);
     } else if ((f = hostfn_override(name))) {
-        // the game's own definition kept as its original: a plugin's override calls it (call_original, rt_original)
-        r = (Res){guest ? hostfn_register_observer(name, f, guest) : hostfn_register(name, f), RES_OVERRIDE};
+        // its original (a plugin's call_original, rt_original): the runtime's own replacement under a plugin's
+        // override, else the game's own definition
+        uint64_t orig = hostfn_override_original(name, f, guest);
+        r = (Res){orig ? hostfn_register_observer(name, f, orig) : hostfn_register(name, f), RES_OVERRIDE};
         mark_used(0, name);
     } else if (guest) {
         r = (Res){guest, RES_GUEST};
@@ -468,7 +472,7 @@ static void verify_identity(void) {
 
 // .text and .rodata read-only: guest code never executes from guest memory, and nothing may write them.
 static void seal(Mod *m) {
-#ifdef __PROSPERO__   // (ps5) the console protects 16 KiB pages: sealed up to the last one wholly below .data
+#ifdef __PROSPERO__   // (ps5) 16 KiB host pages: seal up to the last one wholly below .data
     if (!plat_mem_protect(m->pub.base, m->pub.data_off & ~0x3fffull, PLAT_PROT_READ))
 #else
     if (!plat_mem_protect(m->pub.base, m->pub.data_off, PLAT_PROT_READ))

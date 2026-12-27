@@ -1,4 +1,5 @@
-// Copyright (c) 2026 MacNativeGames contributors. MIT License.
+// From MacNativeGames games/totk/runtime/romfs_path.h @ b75be8cf (MIT, Copyright (c) 2026 MacNativeGames
+// contributors).
 // RomFS path validation shared by the runtime (romfs.c) and its probe (fs_host.c probe_fs).
 #pragma once
 #include <stddef.h>

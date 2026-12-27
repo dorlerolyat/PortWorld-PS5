@@ -7,21 +7,28 @@
 // every call, so ending, submitting and the command pool stay on the submitting thread.
 //
 // Every vkCmd* the runtime calls through vk.h goes through the rc_* wrappers below (the macros at the end); the
-// extension commands called through function pointers have rec_* wrappers of their own. PW_VK_RECORDER=0 makes every
+// extension commands called through function pointers have rec_* wrappers of their own. MKW_VK_RECORDER=0 makes every
 // call at once (the same calls in the same order), =ab switches it with the A/B blocks (rt_ab), per submission part.
 //
-// The design follows earlier recorder threads (record.c,
+// The design follows Savage Wind Recomp's and LAS Recomp's recorder threads (LAS Recomp runtime/nvn/vulkan/record.c,
 // MIT, Copyright (c) 2026 Peiikai): the driver's work behind the commands depends on nothing the replay decides next.
 #pragma once
 
 void rec_begin(VkCommandBuffer cb);   // the submitting thread, sub_lock held
 void rec_end(void);                   // waits for the recorder; no-op when rec_begin did not start it
 void rec_drain(void);                 // waits until the recorder made every call queued so far
-void rec_stats_log(void);             // PW_TRACE=perf: packets, bytes, drains and waits since the last call
+// The submitting thread records directly for a section whose extension or driver calls must stay on this thread.
+// suspend drains the part first and returns the state resume must restore; it does not end the replay part.
+int rec_suspend(void);
+void rec_resume(int saved);
+struct PlatThread *vk_rec_thread(void);   // the thread "vk recorder" once started, else NULL (vk_place.c places it)
+void rec_stats_log(void);             // MKW_TRACE=perf: packets, bytes, drains and waits since the last call
 
 // Extension commands called through device function pointers.
 void rec_push_tpl(PFN_vkCmdPushDescriptorSetWithTemplateKHR fn, VkCommandBuffer cb, VkDescriptorUpdateTemplate tpl,
                   VkPipelineLayout layout, uint32_t set, const void *data, uint32_t bytes);   // data: bytes read by tpl
+void rec_update_tpl(PFN_vkUpdateDescriptorSetWithTemplate fn, VkCommandBuffer cb, VkDevice dev, VkDescriptorSet set,
+                    VkDescriptorUpdateTemplate tpl, const void *data, uint32_t bytes);   // a set write, in ring order
 void rec_push(PFN_vkCmdPushDescriptorSetKHR fn, VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout layout,
               uint32_t set, uint32_t n, const VkWriteDescriptorSet *w);
 void rec_vertex_input(PFN_vkCmdSetVertexInputEXT fn, VkCommandBuffer cb, uint32_t nb,

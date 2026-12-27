@@ -1,16 +1,17 @@
-// Copyright (c) 2026 MacNativeGames contributors. MIT License.
+// Adapted from MacNativeGames games/totk/runtime/services.c (lines 208-302), applet_host.c, account.c, time_host.c and
+// shared_font.c @ b75be8cf (MIT, Copyright (c) 2026 MacNativeGames contributors).
 // System service overrides: nn::oe, applet, am, prepo, nfp, err, aoc, pctl, diag,
 // account, time and pl, and the six observers. Nothing here talks to a Horizon service; each call is answered by the
 // host. Stub rule: queries and initialisation succeed with neutral values, data paths stop with a named fatal.
 //
 // Environment:
-//   PW_LANG=<Switch language code>   the game's language as given ("ja", "en-GB", "zh-Hant", ...)
-//   PW_LOCALE=<BCP 47 tag>           else the language for this locale ("pt-BR"), else the Windows user locale;
+//   MKW_LANG=<Switch language code>   the game's language as given ("ja", "en-GB", "zh-Hant", ...)
+//   MKW_LOCALE=<BCP 47 tag>           else the language for this locale ("pt-BR"), else the Windows user locale;
 //                                      a language the game does not ship becomes en-US
-//   PW_OPERATION_MODE=docked|handheld   operation and performance mode reported to the game (default docked)
-//   PW_ASSUME_FOCUS=1                GetCurrentFocusState always reports in focus, whatever the window says; the
+//   MKW_OPERATION_MODE=docked|handheld   operation and performance mode reported to the game (default docked)
+//   MKW_ASSUME_FOCUS=1                GetCurrentFocusState always reports in focus, whatever the window says; the
 //                                      window opens without taking focus (gfx_window_sdl.c), for scripted runs
-//   PW_SHARED_FONTS=<dir>            nn::pl shared fonts (tools/extract_fonts.py output), default
+//   MKW_SHARED_FONTS=<dir>            nn::pl shared fonts (tools/extract_fonts.py output), default
 //                                      <romfs>/../../firmware/shared-fonts
 #include <ctype.h>
 #include <stdio.h>
@@ -27,7 +28,7 @@
 #include "platform/platform.h"
 
 #define NFP_R_DEVICE_NOT_FOUND 0x8073u     // nfp: no NFC reader on the host
-#define ACCOUNT_R_INVALID 0x7c67u          // result for an unknown user handle or uid
+#define ACCOUNT_R_INVALID 0x7c67u          // MacNativeGames' result for an unknown user handle or uid
 #define TIME_R_INVALID 0x74u
 #define TIME_R_SOURCE_MISMATCH 0x18074u
 
@@ -38,15 +39,15 @@ static void need(int ok, const char *what) {
 static const char *caller(Cpu *c, char *buf, int n) { return ldr_describe(c->x[30] - 4, buf, n); }
 
 // ==== nn::oe (services.c)
-// PW_OPERATION_MODE, read once: 1 handheld (OperationMode 0, PerformanceMode Normal 0), 0 docked (1, Boost 1).
+// MKW_OPERATION_MODE, read once: 1 handheld (OperationMode 0, PerformanceMode Normal 0), 0 docked (1, Boost 1).
 int ov_handheld(void) {
     static volatile int32_t v = -1;
     int32_t h = v;
     if (h < 0) {
-        const char *e = cfg_value("PW_OPERATION_MODE");
+        const char *e = cfg_value("MKW_OPERATION_MODE");
         if (!strcmp(e, "docked")) h = 0;
         else if (!strcmp(e, "handheld")) h = 1;
-        else rt_fatal("PW_OPERATION_MODE must be docked or handheld, not '%s'", e);
+        else rt_fatal("MKW_OPERATION_MODE must be docked or handheld, not '%s'", e);
         if (plat_cas32(&v, h, -1) == -1)
             rt_log("oe: operation mode reported to the game: %s", h ? "handheld (performance normal)"
                                                                   : "docked (performance boost)");
@@ -83,8 +84,11 @@ static const char *switch_language(const char *tag) {
     if (!strcmp(lang, "es")) return *region && strcmp(region, "ES") ? "es-419" : "es";
     // Spain's other languages, which the game does not ship: its Spanish (the menu has their own rows)
     if (!strcmp(lang, "ca") || !strcmp(lang, "gl") || !strcmp(lang, "eu")) return "es";
-    // Turkish, which the game does not ship either: its British English, the texts rebuilt over it (discussion #593)
-    if (!strcmp(lang, "tr")) return "en-GB";
+    // Turkish, Vietnamese, Ukrainian, Indonesian, Arabic and Hindi, which the game does not ship either: its British
+    // English, the texts rebuilt over it (discussion #593, #873)
+    if (!strcmp(lang, "tr") || !strcmp(lang, "vi") || !strcmp(lang, "uk") || !strcmp(lang, "id") ||
+        !strcmp(lang, "ar") || !strcmp(lang, "hi"))
+        return "en-GB";
     // Languages later updates added (Polish 1.5.0, Thai 1.7.0): only when this copy of the game has their texts
     if ((!strcmp(lang, "pl") || !strcmp(lang, "th")) && romfs_has_language(lang)) return !strcmp(lang, "pl") ? "pl" : "th";
     if (!strcmp(lang, "zh"))
@@ -98,7 +102,9 @@ static const char *switch_language(const char *tag) {
 
 // Languages the game does not ship whose texts we rebuild over one it does (tools/i18n/game_texts.py): the game is told
 // the base, and romfs.c serves the rebuilt archives from <exe dir>/lang/<code>/ (ov_text_language).
-static const struct { const char *code, *base; } kRebuilt[] = {{"ca", "es"}, {"gl", "es"}, {"eu", "es"}, {"tr", "en-GB"}};
+static const struct { const char *code, *base; } kRebuilt[] = {{"ca", "es"}, {"gl", "es"}, {"eu", "es"}, {"tr", "en-GB"},
+                                                                {"vi", "en-GB"}, {"uk", "en-GB"},
+                                                                {"id", "en-GB"}, {"ar", "en-GB"}, {"hi", "en-GB"}};
 
 static const char *rebuilt_base(const char *code) {
     for (size_t i = 0; i < sizeof kRebuilt / sizeof *kRebuilt; i++)
@@ -106,23 +112,23 @@ static const char *rebuilt_base(const char *code) {
     return NULL;
 }
 
-// The locale tag PW_LANG falls back to: a menu language chosen in Settings > Menu > Language that the game ships (or
-// rebuilds), so a player who picks Thai there gets the game in Thai too (discussion #193); else PW_LOCALE, else the
+// The locale tag MKW_LANG falls back to: a menu language chosen in Settings > Menu > Language that the game ships (or
+// rebuilds), so a player who picks Thai there gets the game in Thai too (discussion #193); else MKW_LOCALE, else the
 // system's user locale. The menu's "en" keeps an English locale's region (en-GB).
 static const char *locale_tag(char *buf, size_t cap) {
-    const char *tag = cfg_get("PW_LOCALE");
+    const char *tag = cfg_get("MKW_LOCALE");
     if (!tag || !*tag) {
         snprintf(buf, cap, "%s", *plat_user_locale() ? plat_user_locale() : "en-US");
         tag = buf;
     }
-    const char *menu = cfg_get("PW_MENU_LANG");
+    const char *menu = cfg_get("MKW_MENU_LANG");
     if (!menu || !*menu || (!strcmp(menu, "en") && !strncmp(tag, "en", 2))) return tag;
     if (strcmp(menu, "en") && !strcmp(switch_language(menu), "en-US")) return tag;   // uk; pl, th before 1.5/1.7
     return menu;
 }
 
 const char *ov_text_language(void) {
-    const char *code = cfg_get("PW_LANG");
+    const char *code = cfg_get("MKW_LANG");
     if (code && *code) return rebuilt_base(code) ? code : NULL;
     char sys[85], lang[3] = "";
     const char *tag = locale_tag(sys, sizeof sys);
@@ -133,16 +139,23 @@ const char *ov_text_language(void) {
     return NULL;
 }
 
-// The game's language as a Switch language code (PW_LANG, else PW_LOCALE, else the Windows user locale).
+// The game's language as a Switch language code (MKW_LANG, else MKW_LOCALE, else the Windows user locale).
 const char *ov_language(void) {
     static const char *const codes[] = {"ja", "en-US", "fr", "de", "it", "es", "zh-CN", "ko", "nl", "pt", "ru",
                                         "zh-TW", "en-GB", "fr-CA", "es-419", "zh-Hans", "zh-Hant", "pt-BR", "pl", "th"};
-    const char *code = cfg_get("PW_LANG");   // no fixed default: PW_LOCALE or the Windows user locale decides when unset
+    const char *code = cfg_get("MKW_LANG");   // no fixed default: MKW_LOCALE or the Windows user locale decides when unset
     if (code && *code && rebuilt_base(code)) return rebuilt_base(code);
     if (code && *code) {
-        for (size_t i = 0; i < sizeof codes / sizeof *codes; i++)
-            if (!strcmp(code, codes[i])) return codes[i];
-        rt_fatal("PW_LANG '%s' is not a Switch language code", code);
+        for (size_t i = 0; i < sizeof codes / sizeof *codes; i++) {
+            if (strcmp(code, codes[i])) continue;
+            // The start screen named the two Chinese languages by region (zh-CN, zh-TW) and the game has no text set
+            // for either: the console hands it the script, so the game's lookup found nothing and showed Japanese,
+            // its own default, instead of Chinese. Old mkw.ini files keep working, read as the script they name.
+            if (!strcmp(code, "zh-CN")) return "zh-Hans";
+            if (!strcmp(code, "zh-TW")) return "zh-Hant";
+            return codes[i];
+        }
+        rt_fatal("MKW_LANG '%s' is not a Switch language code", code);
     }
     char sys[85];
     return switch_language(locale_tag(sys, sizeof sys));
@@ -155,7 +168,7 @@ static void ov_desired_language(Cpu *c) {
     static int logged;
     if (!logged) {
         logged = 1;
-        const char *set = cfg_get("PW_LANG");
+        const char *set = cfg_get("MKW_LANG");
         char sys[85];
         if (set && *set) rt_log("oe: game language %s (Settings > Game > Language: %s)", code, set);
         else rt_log("oe: game language %s (automatic, from %s)", code, locale_tag(sys, sizeof sys));
@@ -179,10 +192,12 @@ static void ov_performance_mode(Cpu *c) { ret_x(c, ov_handheld() ? 0 : 1); }
 
 // void SetFocusHandlingMode(FocusHandlingMode mode): the nnMain checkpoint of --boot
 static volatile int32_t focus_mode;
+static void hold_apply(void);
 static void ov_focus_mode(Cpu *c) {
     int64_t mode = (int32_t)arg_x(c, 0);
     if (mode < 0 || mode > 3) rt_fatal("nn::oe::SetFocusHandlingMode: unknown mode %lld", (long long)mode);
     plat_xchg32(&focus_mode, (int32_t)mode);
+    hold_apply();   // a plugin's hold suspends the game or not by this mode
     if (rt_config()->boot) {
         rt_boot_event("checkpoint", c, "SetFocusHandlingMode");
     } else {
@@ -192,18 +207,39 @@ static void ov_focus_mode(Cpu *c) {
 }
 
 // FocusState GetCurrentFocusState(): 1 in focus, 2 out of focus (nn::oe::FocusState). In focus until the window
-// reports otherwise through oe_set_focus, which also pushes OE_MSG_FOCUS_STATE_CHANGED; PW_ASSUME_FOCUS=1 (unattended
+// reports otherwise through oe_set_focus, which also pushes OE_MSG_FOCUS_STATE_CHANGED; MKW_ASSUME_FOCUS=1 (unattended
 // runs) pins it to 1.
 // The console accepts no HOME press while its startup logo shows, so a game never hears of a focus change before
 // FinishStartupLogo; MKW handles one with a manager it makes later (main+0x26380c4 reads main+0x33e54b0, null
 // then): a window that lost the focus during the boot ended the run reading 0xd8 (issues #83 #89 #92, 11/11/2026).
 // Until the logo is done the game sees 1 and no message; the change waiting is told at FinishStartupLogo.
-static volatile int32_t focus_state = 1, focus_window = 1, logo_done;
+// A plugin's overlay over the game (MkwPluginApi.focus_set, oe_hold_focus), and the pause key (core/hacks/pause.c,
+// added to it in gfx_present.c), is the console's HOME menu to the game:
+// out of focus while it is held, whatever the window says and also with MKW_ASSUME_FOCUS, which is about the window.
+// The console also suspends the application then, unless the game asked to be only notified (FocusHandlingMode 1,
+// Notify; 0, 2 and 3 suspend). MKW sets the mode itself, frame by frame: 2 (SuspendAndNotify) normally, 1 while it
+// uses the network (1.8.0 main+0x36ac10 with the predicate main+0x36adb0), so a race against the computer stops
+// behind HOME and an online one runs on. A hold that allows it does the same with freeze.c: the game thread waits in
+// its present, by the mode the game has at that moment and at each change of it.
+static volatile int32_t focus_state = 1, focus_window = 1, focus_hold, logo_done;   // focus_hold: 1 held, 2 and may suspend
+static volatile int32_t hold_suspended;
+static PlatMutex hold_lock = PLAT_MUTEX_INIT;
+static void hold_apply(void) {
+    if (!focus_hold && !hold_suspended) return;   // the common case, each SetFocusHandlingMode of the game
+    plat_mutex_lock(&hold_lock);
+    int want = focus_hold == 2 && focus_mode != 1 && __atomic_load_n(&logo_done, __ATOMIC_ACQUIRE);
+    if (plat_xchg32(&hold_suspended, want) != want) {
+        rt_log("oe: the game is %s (a hold; focus handling mode %d)", want ? "suspended" : "resumed",
+               (int)focus_mode);
+        freeze_set(want, 0);
+    }
+    plat_mutex_unlock(&hold_lock);
+}
 static int assume_focus(void) {
     static volatile int32_t v = -1;
     int32_t a = v;
     if (a < 0) {
-        const char *e = cfg_get("PW_ASSUME_FOCUS");
+        const char *e = cfg_get("MKW_ASSUME_FOCUS");
         a = e && atoi(e) ? 1 : 0;
         plat_xchg32(&v, a);
     }
@@ -211,10 +247,26 @@ static int assume_focus(void) {
 }
 void oe_set_focus(int in_focus) {
     plat_xchg32(&focus_window, in_focus || assume_focus() ? 1 : 2);
-    if (!__atomic_load_n(&logo_done, __ATOMIC_ACQUIRE)) return;
+    if (!__atomic_load_n(&logo_done, __ATOMIC_ACQUIRE) || focus_hold) return;   // held: told when the hold ends
     plat_xchg32(&focus_state, focus_window);
     oe_push_message(OE_MSG_FOCUS_STATE_CHANGED);
 }
+// out 1: the game is out of focus until out 0, then what the window says again; the message goes only with a change.
+// suspend 1: and suspended meanwhile when its focus handling mode says so (hold_apply). 1 when it is suspended now.
+int oe_hold_focus(int out, int suspend) {
+    int32_t hold = out ? (suspend ? 2 : 1) : 0;
+    int32_t was = plat_xchg32(&focus_hold, hold);
+    if ((was != 0) != (hold != 0) && __atomic_load_n(&logo_done, __ATOMIC_ACQUIRE)) {
+        int32_t want = hold ? 2 : focus_window;
+        if (plat_xchg32(&focus_state, want) != want) oe_push_message(OE_MSG_FOCUS_STATE_CHANGED);
+    }
+    hold_apply();
+    if (!was && hold && !hold_suspended)
+        rt_log("oe: the game runs on out of focus (a hold; focus handling mode %d%s)", (int)focus_mode,
+               hold == 2 ? focus_mode == 1 ? ": notified only" : "" : ", no suspension asked");
+    return hold_suspended;
+}
+int oe_suspended(void) { return __atomic_load_n(&hold_suspended, __ATOMIC_ACQUIRE); }
 static void ov_focus_state(Cpu *c) { ret_x(c, (uint64_t)focus_state); }
 
 static volatile int32_t notify_resume, notify_operation, notify_performance;
@@ -254,7 +306,11 @@ static void ov_finish_logo(Cpu *c) {
     (void)c;
     rt_log("oe: the game finished its startup logo");
     plat_xchg32(&logo_done, 1);
-    if (focus_window != 1) oe_set_focus(0);   // the focus lost meanwhile, told now
+    if (focus_hold) {   // a plugin's hold from before the logo's end, told now
+        plat_xchg32(&focus_state, 2);
+        oe_push_message(OE_MSG_FOCUS_STATE_CHANGED);
+        hold_apply();
+    } else if (focus_window != 1) oe_set_focus(0);   // the focus lost meanwhile, told now
 }
 
 
@@ -314,8 +370,11 @@ static void ov_show_error_variant(Cpu *c) {
 static void ov_random_bytes(Cpu *c) {
     void *out = (void *)(uintptr_t)arg_x(c, 0);
     size_t n = (size_t)arg_x(c, 1);
-    mem_commit_range((uint64_t)(uintptr_t)out, n);   // BCryptGenRandom writes it (Windows' lazy commit, memory.c)
+    // Linux's getrandom writes it from the kernel: a frozen page would fail it (EFAULT) into the fatal below. Windows'
+    // BCryptGenRandom writes from user mode, but still needs the lazy commit (memory.c).
+    mem_io_begin((uint64_t)(uintptr_t)out, n);
     if (n && (!out || !plat_random(out, n))) rt_fatal("crypto: no %zu random bytes from the system", n);
+    mem_io_end((uint64_t)(uintptr_t)out, n);
 }
 
 // ==== SDK-internal initialisation (services.c)
@@ -366,6 +425,32 @@ static void make_dirs(const char *dir) {
     if (!plat_dir_exists(dir)) rt_fatal("account: cannot create %s", dir);
 }
 
+// The newest <dir>/save/<32 hex digits> folder (fs_host.c names the committed save after the Uid, hi first): a save
+// with no account.uid beside it, as a restore of RecompLauncher's backups leaves (it keeps profile/save only, #1096),
+// keeps its Uid instead of a new account that would hide it. 1 when found.
+typedef struct { Uid uid; int64_t mtime; int found; } SaveUid;
+
+static int hex64(const char *s, uint64_t *out) {
+    uint64_t v = 0;
+    for (int i = 0; i < 16; i++) {
+        char c = s[i];
+        int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+        if (d < 0) return 0;
+        v = v << 4 | (uint64_t)d;
+    }
+    *out = v;
+    return 1;
+}
+
+static int newest_save_uid(const PlatDirEntry *e, void *ctx) {
+    SaveUid *best = ctx;
+    Uid u;
+    if (e->dir && !e->link && strlen(e->name) == 32 && hex64(e->name, &u.hi) && hex64(e->name + 16, &u.lo) &&
+        (u.lo || u.hi) && (!best->found || e->mtime > best->mtime))
+        best->uid = u, best->mtime = e->mtime, best->found = 1;
+    return 1;
+}
+
 // Holding account_lock.
 static void load_uid(void) {
     if (local.lo || local.hi) return;
@@ -375,10 +460,17 @@ static void load_uid(void) {
     need(snprintf(path, sizeof path, "%s/account.uid", dir) < (int)sizeof path, "account: path too long");
     int64_t size = plat_file_size(path);
     if (size <= 0) {
-        do need(plat_random(&local, sizeof local), "account: random uid");
-        while (!local.lo && !local.hi);
+        char saves[1100];
+        SaveUid found = {0};
+        if (snprintf(saves, sizeof saves, "%s/save", dir) < (int)sizeof saves)
+            plat_dir_list(saves, newest_save_uid, &found);
+        local = found.uid;
+        while (!local.lo && !local.hi) need(plat_random(&local, sizeof local), "account: random uid");
         need(plat_file_write_atomic(path, &local, sizeof local), "account: persist the local account identity");
-        rt_log("account: new local account in %s", path);
+        if (found.found)
+            rt_log("account: no account.uid; the account of the newest save in %s/%016llx%016llx kept in %s", saves,
+                   (unsigned long long)local.hi, (unsigned long long)local.lo, path);
+        else rt_log("account: new local account in %s", path);
     } else {
         uint64_t got = 0;
         uint8_t *b = plat_file_read(path, &got);
@@ -639,7 +731,7 @@ static void ov_time_ready(Cpu *c) { ret_x(c, (uint64_t)time_ready); }
 static void ov_current_time(Cpu *c) {
     int64_t *out = arg_p(c, 0);
     if (!out) { ret_x(c, TIME_R_INVALID); return; }
-    if (!seed_time(out)) *out = posix_now();   // core/hacks/seed.c: a fixed date with PW_SEED
+    if (!seed_time(out)) *out = posix_now();   // core/hacks/seed.c: a fixed date with MKW_SEED
     ret_x(c, 0);
 }
 
@@ -710,7 +802,7 @@ static void ov_user_difference(Cpu *c) {
 // them from the user's firmware. Each type is read on first use into guest-visible memory as the BFTTF file the pl
 // shared memory holds; Address is 8 bytes past the file start (after the BFTTF header) and Size the decoded font size,
 // as in MNG. The load state is always Loaded: the game spins until it is, so missing files stop with a named fatal at
-// Address/Size instead of a hang. PW_SHARED_FONTS=<dir> overrides <romfs>/../../firmware/shared-fonts.
+// Address/Size instead of a hang. MKW_SHARED_FONTS=<dir> overrides <romfs>/../../firmware/shared-fonts.
 #define SHARED_FONT_TYPES 6
 #define BFTTF_MAGIC 0x7f9a0218u
 static const char *const font_files[SHARED_FONT_TYPES] = {
@@ -719,7 +811,7 @@ static const char *const font_files[SHARED_FONT_TYPES] = {
 static struct { PlatMutex lock; const uint8_t *file[SHARED_FONT_TYPES]; uint64_t size[SHARED_FONT_TYPES]; } fonts;
 
 const char *ov_shared_font_dir(char *buf, size_t n) {
-    const char *e = cfg_get("PW_SHARED_FONTS");
+    const char *e = cfg_get("MKW_SHARED_FONTS");
     if (e && *e) snprintf(buf, n, "%s", e);
     else {
         char exe[PLAT_PATH_MAX], probe[PLAT_PATH_MAX + 40];   // shared-fonts next to mkw (tools/package_build.py), else the repo's
@@ -761,7 +853,7 @@ static const uint8_t *font_data(Cpu *c, const char *fn, int64_t t) {
         FILE *f = fopen(path, "rb");
         if (!f)
             rt_fatal("nn::pl::%s(%lld) from %s: no shared font %s (needed for Chinese and Korean text); run "
-                     "tools/extract_fonts.py --firmware <firmware NCA dir> or set PW_SHARED_FONTS", fn, (long long)t,
+                     "tools/extract_fonts.py --firmware <firmware NCA dir> or set MKW_SHARED_FONTS", fn, (long long)t,
                      caller(c, lr, sizeof lr), path);
         plat_fseek64(f, 0, SEEK_END);
         int64_t len = plat_ftell64(f);

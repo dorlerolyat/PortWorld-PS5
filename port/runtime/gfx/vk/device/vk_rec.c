@@ -4,7 +4,8 @@
 // it is. A packet never wraps: one that does not fit before the end is preceded by a pad. The producer publishes head
 // after each packet; the recorder makes the calls and advances tail, which the producer waits on when the ring is
 // full and in rec_drain. While a part is recorded the recorder spins on head; idle, it sleeps on an event.
-// Design after Copyright (c) 2026 Peiikai, MIT License; the code is ours.
+// Design: Savage Wind Recomp #189 and LAS Recomp runtime/nvn/vulkan/record.c (https://github.com/peiikai/LASRecomp
+// @ a4b53a3, MIT, Copyright (c) 2026 Peiikai); the code is ours.
 #define VK_REC_IMPL
 #include <stdlib.h>
 #include <string.h>
@@ -25,7 +26,7 @@ static uint64_t put_h;                 // producer: words written (published up 
 VkCommandBuffer rec_cb;
 int rec_live;
 static PlatThread *rec_thread;
-static uint64_t last_pk;               // producer: the header word of the last packet (PW_REC_DIFF)
+static uint64_t last_pk;               // producer: the header word of the last packet (MKW_REC_DIFF)
 uint32_t lz[256];
 int nlz;
 static int rec_prio;                   // the submitting thread's priority, which the recorder takes
@@ -43,10 +44,10 @@ static const char *const r_names[] = {
     "SetFrontFace", "SetPrimitiveRestartEnable", "SetPrimitiveTopology", "SetRasterizerDiscardEnable",
     "SetScissorWithCount", "SetStencilCompareMask", "SetStencilOp", "SetStencilReference", "SetStencilTestEnable",
     "SetStencilWriteMask", "SetViewportWithCount", "WriteTimestamp", "WriteTimestamp2", "PushTpl", "Push",
-    "VertexInput", "Bool", "PolygonMode", "DrawMesh", "BlendEnable", "BlendEquation", "WriteMask", "Marker", "Checkpoint",
+    "VertexInput", "Bool", "PolygonMode", "DrawMesh", "BlendEnable", "BlendEquation", "WriteMask", "Marker", "Checkpoint", "UpdTpl",
 };
-_Static_assert(sizeof r_names / sizeof *r_names == R_Checkpoint + 1, "r_names follows the R_ enum");
-const char *rec_op_name(uint32_t op) { return op <= R_Checkpoint ? r_names[op] : "?"; }
+_Static_assert(sizeof r_names / sizeof *r_names == R_UpdTpl + 1, "r_names follows the R_ enum");
+const char *rec_op_name(uint32_t op) { return op <= R_UpdTpl ? r_names[op] : "?"; }
 
 static uint64_t now_ns(void) { return plat_now_ns(); }
 
@@ -126,7 +127,7 @@ void *rec_put(uint32_t op, size_t bytes) {
     }
     wait_space(n);
     ring[pos] = (uint64_t)op | n << 32;
-    // Zeroed: struct padding would carry old ring bytes, and equal calls must give equal packets (PW_REUSE compares
+    // Zeroed: struct padding would carry old ring bytes, and equal calls must give equal packets (MKW_REUSE compares
     // and hashes them; check found 283 hits differing only there, ru4).
     memset(&ring[pos + 1], 0, 8 * (n - 1));
     last_pk = pos;
@@ -159,6 +160,17 @@ void rec_drain(void) {
     RS_.drains++, RS_.drain_ns += now_ns() - t0;
 }
 
+int rec_suspend(void) {
+    int saved = rec_live;
+    rec_drain();
+    rec_live = 0;
+    return saved;
+}
+
+void rec_resume(int saved) { rec_live = saved; }
+
+PlatThread *vk_rec_thread(void) { return __atomic_load_n(&rec_thread, __ATOMIC_ACQUIRE); }
+
 void rec_begin(VkCommandBuffer cb) {
     static int mode = -1;
     if (mode < 0) {
@@ -172,7 +184,7 @@ void rec_begin(VkCommandBuffer cb) {
                 mode = 0;
             } else {
                 rt_log("vk_rec: the replay's Vulkan commands are made by a recorder thread%s",
-                       mode == 2 ? " in the B blocks (PW_AB)" : "");
+                       mode == 2 ? " in the B blocks (MKW_AB)" : "");
             }
         }
     }
@@ -180,15 +192,14 @@ void rec_begin(VkCommandBuffer cb) {
     RS_.parts++;
     if (!RT_KNOB_ON(mode)) return;
     RS_.parts_on++;
-    __atomic_store_n(&rec_cb, cb, __ATOMIC_RELEASE);   // the recorder is idle: rec_end drained it
-    __atomic_store_n(&rec_live, 1, __ATOMIC_RELEASE);
+    rec_cb = cb;   // the recorder is idle: rec_end drained it
+    rec_live = 1;
     if (rec_slots_on) rec_slots_reset();
 }
 
 void rec_end(void) {
-    if (!__atomic_load_n(&rec_live, __ATOMIC_ACQUIRE)) return;
-    rec_drain();
-    __atomic_store_n(&rec_live, 0, __ATOMIC_RELEASE);
+    if (!rec_live) return;
+    rec_suspend();
 }
 
 void rec_stats_log(void) {
@@ -232,7 +243,7 @@ FIXED(BeginQuery, (VkCommandBuffer cb, VkQueryPool p, uint32_t q, VkQueryControl
 #define PACK_BindIndexBuffer *a = (A_BindIndexBuffer){b, o, t}
 FIXED(BindIndexBuffer, (VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkIndexType t), (cb, b, o, t), VkBuffer b;
       VkDeviceSize o; VkIndexType t)
-// Not FIXED: PW_GPU_GUARD notes the bind on both paths (vk_guard.c).
+// Not FIXED: MKW_GPU_GUARD notes the bind on both paths (vk_guard.c).
 void rc_vkCmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) {
     if (vk_guard_on()) vk_guard_bound_pipe(cb, bp, p);
     if (!OWNED(cb)) { vkCmdBindPipeline(cb, bp, p); return; }
@@ -394,6 +405,7 @@ static void exec_packet(uint32_t op, void *p) {
     case R_DrawMesh: { A_DrawMesh *a = p; a->fn(cb, a->x, a->y, a->z); break; }
     case R_Marker: { A_Marker *a = p; a->fn(cb, a->stage, a->b, a->o, a->v); break; }
     case R_Checkpoint: { A_Checkpoint *a = p; a->fn(cb, a->m); break; }
+    case R_UpdTpl: { A_UpdTpl *a = p; a->fn(a->dev, a->set, a->tpl, a->data); break; }
     case R_BlendEnable: { A_Targets *a = p; ((PFN_vkCmdSetColorBlendEnableEXT)a->fn)(cb, a->first, a->n, a->v); break; }
     case R_BlendEquation: { A_Targets *a = p; ((PFN_vkCmdSetColorBlendEquationEXT)a->fn)(cb, a->first, a->n, a->v); break; }
     case R_WriteMask: { A_Targets *a = p; ((PFN_vkCmdSetColorWriteMaskEXT)a->fn)(cb, a->first, a->n, a->v); break; }

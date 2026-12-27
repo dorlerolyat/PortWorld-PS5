@@ -1,5 +1,5 @@
-// Descriptor sets kept across frames by their contents (PW_DRAW_CACHE) and the measurement that sized the idea
-// (PW_DRAW_CACHE_PROBE). The replay binds through vk_dcache_get from
+// Descriptor sets kept across frames by their contents (MKW_DRAW_CACHE) and the measurement that sized the idea
+// (MKW_DRAW_CACHE_PROBE). The replay binds through vk_dcache_get from
 // vk_exec_bind.c dc_bind, with the uniform buffers dynamic (vk_pipeline.c dyn_ubos).
 #include <stdlib.h>
 #include <string.h>
@@ -12,7 +12,7 @@
 
 #define MAX_DESC 1024   // as vk_exec_bind.c
 
-// PW_DRAW_CACHE_PROBE=1 (a measurement): how many draws find their descriptors already built in an earlier frame,
+// MKW_DRAW_CACHE_PROBE=1 (a measurement): how many draws find their descriptors already built in an earlier frame,
 // counted two ways: as they are (a set cache today) and with the uniform buffers' offsets left out (a cache whose
 // uniform buffers are dynamic: the game's per-object uniform blocks move every frame, recdiff.py). A table of key
 // hashes kept across frames; vk_exec_draw_probe_log prints the counts.
@@ -41,7 +41,7 @@ static uint64_t probe_hash(const VkPipeInfo *info, const VkDescSlot *d, uint32_t
 }
 
 void vk_dcache_probe(const VkPipeInfo *info, const VkDescSlot *d, uint32_t nd) {
-    if (PR.on < 0) PR.on = cfg_get("PW_DRAW_CACHE_PROBE") && atoi(cfg_get("PW_DRAW_CACHE_PROBE"));
+    if (PR.on < 0) PR.on = cfg_get("MKW_DRAW_CACHE_PROBE") && atoi(cfg_get("MKW_DRAW_CACHE_PROBE"));
     if (!PR.on) return;
     VkDescSlot tmp[MAX_DESC];
     memcpy(tmp, d, nd * sizeof *d);
@@ -55,7 +55,7 @@ void vk_dcache_probe(const VkPipeInfo *info, const VkDescSlot *d, uint32_t nd) {
     uint64_t h0 = probe_hash(info, d, nd), h1 = probe_hash(info, tmp, nd);
     plat_mutex_lock(&PR.lock);
     if (!PR.seen[0] && (!(PR.seen[0] = calloc(PROBE_SLOTS, 8)) || !(PR.seen[1] = calloc(PROBE_SLOTS, 8))))
-        rt_fatal("vk: out of memory (PW_DRAW_CACHE_PROBE)");
+        rt_fatal("vk: out of memory (MKW_DRAW_CACHE_PROBE)");
     PR.draws++;
     PR.hit[0] += (uint64_t)probe_put(PR.seen[0], h0);
     PR.hit[1] += (uint64_t)probe_put(PR.seen[1], h1);
@@ -70,9 +70,9 @@ void vk_exec_draw_probe_log(void) {
     PR.draws = PR.hit[0] = PR.hit[1] = 0;
 }
 
-// ---- PW_DRAW_CACHE: descriptor sets kept across frames by their contents
+// ---- MKW_DRAW_CACHE: descriptor sets kept across frames by their contents
 // A race frame binds what the last one bound but for its uniform blocks' addresses (recdiff.py): with uniform buffers
-// dynamic (vk_pipeline.c dyn_ubos) 96-98 % of the draws find their set made in an earlier frame (PW_DRAW_CACHE_PROBE,
+// dynamic (vk_pipeline.c dyn_ubos) 96-98 % of the draws find their set made in an earlier frame (MKW_DRAW_CACHE_PROBE,
 // build/cap/race), and the draw binds it with its offsets instead of writing and pushing its descriptors. Sets name
 // objects by handle, and a destroyed object's handle can return for a new one: when vk_destroy_gen moves, or the table
 // fills, the table empties and its pools are destroyed once the GPU is past the submission being recorded.
@@ -103,7 +103,7 @@ static void dc_retire(void *arg) {   // completion thread: the GPU is past every
     free(r);
 }
 
-static int dc_hfind(uint64_t h, int add) {   // DCH.lock held
+static int dc_hfind(uint64_t h, int add) {   // DCH.lock held (shared when !add, exclusive when add)
     for (uint32_t k = (uint32_t)((h * 0x9E3779B97F4A7C15ull) >> 46) & (DC_HSLOTS - 1);; k = (k + 1) & (DC_HSLOTS - 1)) {
         if (DCH.hset[k] == h) return 1;
         if (!DCH.hset[k]) {
@@ -116,9 +116,9 @@ static int dc_hfind(uint64_t h, int add) {   // DCH.lock held
 // vk_destroy_count.h: a handle a kept set names is being destroyed: the table empties before its next use.
 void vk_destroy_note(uint64_t h) {
     if (!h || !__atomic_load_n(&DCH.hset, __ATOMIC_ACQUIRE)) return;   // the cache off: no lock per destruction
-    plat_mutex_lock(&DCH.lock);
-    if (DCH.hset && dc_hfind(h, 0)) __atomic_add_fetch(&vk_destroy_gen, 1, __ATOMIC_RELAXED);
-    plat_mutex_unlock(&DCH.lock);
+    plat_mutex_lock_shared(&DCH.lock);
+    if (DCH.hset && dc_hfind(h, 0)) __atomic_add_fetch(&vk_destroy_gen, 1, __ATOMIC_RELEASE);
+    plat_mutex_unlock_shared(&DCH.lock);
 }
 
 static void dc_flush(uint64_t fence) {   // DCH.lock held
@@ -179,19 +179,35 @@ VkDescriptorSet vk_dcache_get(VkDescriptorSetLayout sl, const VkDescSlot *d, uin
     uint64_t h = (uint64_t)(uintptr_t)sl * 0x9E3779B97F4A7C15ull;
     for (uint32_t i = 0; i < n; i++)
         for (int j = 0; j < 3; j++) h = (h ^ d[i].w[j]) * 0xBF58476D1CE4E5B9ull, h ^= h >> 31;
+    // Shared-lock read fast path: 96-98 % of draws hit an existing set, so parallel chunk threads probe without
+    // serialising on DCH.lock unless a flush or insert is needed. vk_destroy_gen is read under the shared lock so any
+    // vk_destroy_note that finished before we acquired it is observed; only DCH.hits is mutated (atomically).
+    plat_mutex_lock_shared(&DCH.lock);
+    uint64_t gen = __atomic_load_n(&vk_destroy_gen, __ATOMIC_ACQUIRE);
+    if (DCH.tab && gen == DCH.gen && DCH.used < DC_SLOTS / 4 * 3 && DCH.hused + 2 * n < DC_HSLOTS / 4 * 3) {
+        uint32_t k = (uint32_t)(h >> 16) & (DC_SLOTS - 1);
+        for (; DCH.tab[k].set; k = (k + 1) & (DC_SLOTS - 1))
+            if (DCH.tab[k].h == h && DCH.tab[k].sl == sl && DCH.tab[k].n == n && !memcmp(DCH.tab[k].d, d, n * sizeof *d)) {
+                __atomic_fetch_add(&DCH.hits, 1, __ATOMIC_RELAXED);
+                VkDescriptorSet set = DCH.tab[k].set;
+                plat_mutex_unlock_shared(&DCH.lock);
+                return set;
+            }
+    }
+    plat_mutex_unlock_shared(&DCH.lock);
     plat_mutex_lock(&DCH.lock);
     if (!DCH.tab) {
         uint64_t *hs = calloc(DC_HSLOTS, sizeof *hs);
         if (!(DCH.tab = calloc(DC_SLOTS, sizeof *DCH.tab)) || !hs) rt_fatal("vk: out of memory (draw cache)");
         __atomic_store_n(&DCH.hset, hs, __ATOMIC_RELEASE);
     }
-    uint64_t gen = __atomic_load_n(&vk_destroy_gen, __ATOMIC_RELAXED);
+    gen = __atomic_load_n(&vk_destroy_gen, __ATOMIC_ACQUIRE);
     if (gen != DCH.gen || DCH.used >= DC_SLOTS / 4 * 3 || DCH.hused + 2 * n >= DC_HSLOTS / 4 * 3)
         dc_flush(fence), DCH.gen = gen;
     uint32_t k = (uint32_t)(h >> 16) & (DC_SLOTS - 1);
     for (; DCH.tab[k].set; k = (k + 1) & (DC_SLOTS - 1))
         if (DCH.tab[k].h == h && DCH.tab[k].sl == sl && DCH.tab[k].n == n && !memcmp(DCH.tab[k].d, d, n * sizeof *d)) {
-            DCH.hits++;
+            __atomic_fetch_add(&DCH.hits, 1, __ATOMIC_RELAXED);
             VkDescriptorSet set = DCH.tab[k].set;
             plat_mutex_unlock(&DCH.lock);
             return set;
@@ -212,10 +228,12 @@ VkDescriptorSet vk_dcache_get(VkDescriptorSetLayout sl, const VkDescSlot *d, uin
 
 void vk_exec_draw_cache_log(void) {
     plat_mutex_lock(&DCH.lock);
-    uint64_t n = DCH.hits + DCH.misses;
+    uint64_t hits = __atomic_load_n(&DCH.hits, __ATOMIC_RELAXED);
+    uint64_t n = hits + DCH.misses;
     if (n) rt_log("perf: draw cache: %llu sets bound, %.1f %% found, %llu made, emptied %llu times, %u kept",
-                  (unsigned long long)n, 100.0 * (double)DCH.hits / (double)n, (unsigned long long)DCH.misses,
+                  (unsigned long long)n, 100.0 * (double)hits / (double)n, (unsigned long long)DCH.misses,
                   (unsigned long long)DCH.flushes, DCH.used);
-    DCH.hits = DCH.misses = DCH.flushes = 0;
+    __atomic_store_n(&DCH.hits, 0, __ATOMIC_RELAXED);
+    DCH.misses = DCH.flushes = 0;
     plat_mutex_unlock(&DCH.lock);
 }

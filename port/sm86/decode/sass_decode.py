@@ -86,7 +86,7 @@ def constraint_failures(cls, word, use_starred=True, use_tables=True):
     return bad
 
 
-_ENUM_NAMES = {}  # (spec, type) -> {value: sorted names}: one pass over each table, not one per read
+_ENUM_NAMES = {}  # (spec, type) -> {value: sorted names}: one pass over each table, not one per read (mkw-recomp)
 
 
 def _enum_symbols(spec, type_name, value):
@@ -107,7 +107,7 @@ def _enum_symbols(spec, type_name, value):
 def _read_plan(spec, cls):
     """Per item of `cls`, what read_values needs, resolved once instead of per word: (item, (slot, runs) of each
     slot, value -> symbols map or None, its note for an unnamed value, the call table's decode rows or None, its
-    note). The decoder's hottest path: 58 % of a shader update's decoding (18/11/2026)."""
+    note). The decoder's hottest path: 58 % of a shader update's decoding (mkw-recomp, 18/11/2026)."""
     plan = []
     for item in cls.items:
         names = unnamed = rows = no_row = None

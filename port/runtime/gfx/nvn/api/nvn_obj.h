@@ -1,4 +1,4 @@
-// Copyright (c) 2026 jhaizhou. MIT License. Metal entry points dropped, layouts unchanged.
+// Ported from MacNativeGames games/totk/third_party/d2r_gfx/gfx/nvn/nvn_obj.h and the two types of nvn_tex.h @ b75be8cf (MIT, Copyright (c) 2026 jhaizhou; origin d2r-mobile); Metal entry points dropped, layouts unchanged.
 // NVN host-side object layout and command record format: shared by hle_nvn.c (interface layer, writes) and nvn_mtl.m (Metal replay layer, reads).
 // Objects are stored in place in the NVN object memory allocated by the game, with size not exceeding the reserved size in nvn.h (FITS static assertion).
 // State objects (Blend / Color / ... 4–0x18 bytes) are small structs the game copies by value; their layout is packed in place with bit-fields.
@@ -35,7 +35,7 @@ FITS(queue_builder_t, NVNqueueBuilder);
 typedef struct { uint32_t magic; NVNdevice *dev; uint64_t submits; } queue_t;                 FITS(queue_t, NVNqueue);
 
 typedef struct { NVNdevice *dev; void *mem; uint64_t size; uint32_t flags; } pool_builder_t;  FITS(pool_builder_t, NVNmemoryPoolBuilder);
-// game_mem/host/span: Host-owned VM storage for physical/virtual pools; host is NULL for game-backed pools.
+// game_mem/host/span: Host-owned VM storage for physical/virtual pools (MacNativeGames vpool); host is NULL for game-backed pools.
 typedef struct { uint32_t magic, flags; uint8_t *mem; uint64_t size; uint8_t *game_mem, *host; uint64_t span; } pool_t; FITS(pool_t, NVNmemoryPool);
 
 typedef struct { const pool_t *pool; int64_t off; int32_t n; } dpool_t;                       // Texture / sampler descriptor pool
@@ -53,7 +53,7 @@ typedef struct {
 } tex_t;                                                                                     FITS(tex_t, NVNtexture);
 // the game reserves 16 bytes for NVNtextureView on its stack (main+0x823398 SetDefaults at sp+0x30, its own
 // data at sp+0x40), so the view is packed into 16 bytes. swz = NVN view swizzle selectors. dsmode:
-// NVNtextureDepthStencilMode (packed the same way as the NVN layout).
+// NVNtextureDepthStencilMode (nxnative nvn_obj.h:42 packs it the same way).
 typedef struct {
     uint8_t set_levels : 1, set_layers : 1, set_format : 1, set_target : 1, set_swizzle : 1, set_dsmode : 1, dsmode : 2;
     uint8_t base_level, nlevels, target; uint16_t min_layer, nlayers; uint16_t format; uint8_t swz[4]; uint8_t pad1[2];
@@ -95,8 +95,10 @@ typedef struct {
     void *ctl; size_t ctl_size;          // control memory given by the game; recording copies live as long as it
     size_t game_size;                    // command memory the game added (accounting only; not used for storage)
     uintptr_t cmd_base;                  // pool storage address + offset of the command memory the game added
-    size_t cmd_used, ctl_used, rec_start;   // rec_start: cmd_used when the current recording began
-    size_t hw_used, last_rec, hw_start;            // command memory the real NVN driver would have consumed (what GetCommandMemoryUsed reports; the game sizes resource heaps from it), size of the last record           // usage reported to the game since the memory was added (main+0x711e4c submits only non-empty buffers)
+    size_t ctl_used;                     // control memory usage reported to the game since AddControlMemory
+    size_t hw_used, last_rec, hw_start;  // command memory the real NVN driver would have consumed (GetCommandMemoryUsed), size of the last record, hw_used at BeginRecording
+    uint32_t *def_offs;                  // byte offsets from seg of submit-time ops (deferred binds, indirect snaps, counters, events)
+    uint32_t def_n, def_cap;
 } cmd_t;                                                                                     FITS(cmd_t, NVNcommandBuffer);
 _Static_assert(__builtin_offsetof(cmd_t, guest_flags) == 0x10, "NVN inline dirty flag");
 _Static_assert(__builtin_offsetof(cmd_t, inline_cur) == 0x20 && __builtin_offsetof(cmd_t, inline_end) == 0x28, "NVN inline fast-path fields");
@@ -125,7 +127,9 @@ enum {
     OP_BIND_PROGRAM, OP_BIND_STATE, OP_BIND_VATTR, OP_BIND_VSTREAM, OP_BIND_VBUF,
     OP_BIND_UBO, OP_BIND_SSBO, OP_BIND_TEX, OP_BIND_SAMP,
     OP_STENCIL, OP_POLY_OFFSET, OP_DRAW, OP_DRAW_IDX, OP_DISPATCH, OP_BARRIER,
-    OP_SET_TEX_POOL, OP_SET_SAMP_POOL, OP_COPY_B2T, OP_COPY_STRIDE, OP_BLEND_COLOR, OP_COPY_T2B, OP_BIND_IMG, OP_COPY_T2T, OP_RESET_COUNTER, OP_CLEAR_TEX, OP_DEPTH_CLAMP, OP_RENDER_ENABLE, OP_RASTER_DISCARD, OP_RENDER_COND, OP_PRIM_RESTART, OP_DRAW_IDX_IND, OP_DISPATCH_IND, OP_CLEAR_BUF, OP_DRAW_MESH, OP_ALPHA_REF, OP_WAIT_EVENT, OP_QUEUE, OP_PUSH_CONST, OP_COUNT_
+    OP_SET_TEX_POOL, OP_SET_SAMP_POOL, OP_COPY_B2T, OP_COPY_STRIDE, OP_BLEND_COLOR, OP_COPY_T2B, OP_BIND_IMG, OP_COPY_T2T, OP_RESET_COUNTER, OP_CLEAR_TEX, OP_DEPTH_CLAMP, OP_RENDER_ENABLE, OP_RASTER_DISCARD, OP_RENDER_COND, OP_PRIM_RESTART, OP_DRAW_IDX_IND, OP_DISPATCH_IND, OP_CLEAR_BUF, OP_DRAW_MESH, OP_ALPHA_REF, OP_WAIT_EVENT, OP_QUEUE, OP_PUSH_CONST,
+    OP_STEREO,   // the back end's own (vk_stereo.c): the left eye's picture is drawn, the right one's follows
+    OP_COUNT_
 };
 // Payload (immediately follows op_hdr)
 typedef struct { int32_t n; const tex_t *color[8]; view_t cview[8]; uint8_t has_cview[8]; const tex_t *depth; view_t dview; uint8_t has_dview; } p_set_rt;

@@ -19,7 +19,7 @@ class MemOps:
         """(attr * w) * (1 / w) as attr: the console hands a perspective varying times w and the shader multiplies by
         the reciprocal of w (IPA.PASS a[0x7c], MUFU.RCP), two multiplies the driver cannot fold since w * (1 / w) is
         not 1 in floats; the varying is then the value Vulkan interpolated, as on the console up to rounding. The fold
-        comes from other translators (-8 % ACO instructions there)."""
+        of smo-recomp mx_translate.c fold_ipa_w and SavageWindRecomp glsl_fold_ipa_w (-8 % ACO instructions there)."""
         if not (i.has("Ra") and i.has("Rb")) or any(
             i.v(f"{r}@negate", 0) or i.v(f"{r}@absolute", 0) for r in ("Ra", "Rb")
         ):
@@ -31,7 +31,7 @@ class MemOps:
         return None
 
     def ipa(self, i: Insn) -> str:
-        """IPA as InstEmitAttribute (MIT) does it: a perspective input is the interpolated value times
+        """IPA as Ryujinx InstEmitAttribute.cs (MIT) does it: a perspective input is the interpolated value times
         gl_FragCoord.w (the hardware hands the shader value * w); MULTIPLY then multiplies by Rb."""
         if not i.has("attr"):
             return self.ipa_indexed(i)
@@ -45,9 +45,9 @@ class MemOps:
             persp = bool(self.sph and self.sph_perspective(attr))
             if persp:
                 v = f"({v} * gl_FragCoord.w)"
-        elif addr in (0x2E0, 0x2E4):  # PointCoord (AttributeMap)
+        elif addr in (0x2E0, 0x2E4):  # PointCoord (Ryujinx AttributeMap.cs)
             v = f"gl_PointCoord[{(addr - 0x2E0) >> 2}]"
-        elif addr == 0x3FC:  # FrontFacing, a bool: all ones when true
+        elif addr == 0x3FC:  # FrontFacing, a bool: all ones when true, as Ryujinx stores booleans
             v = "uintBitsToFloat(gl_FrontFacing ? 0xffffffffu : 0u)"
         else:
             raise Unsupported(f"IPA a[{addr:#x}] (system value)")
@@ -134,7 +134,7 @@ class MemOps:
     # ---- global memory as storage buffers
     def global_mem(self, i: Insn) -> str:
         """LDG/STG through a storage buffer's address, which the driver keeps in bank 0 (one slot per binding, as
-        GlobalMemoryToStorageBufferPass finds them on Maxwell): a 64-bit uniform base loaded from it, or a
+        Ryujinx's GlobalMemoryToStorageBufferPass finds them on Maxwell): a 64-bit uniform base loaded from it, or a
         register pair computed from it (reg_ssbo). The access becomes sb<offset>.d[] at its byte offset in the buffer:
         for a register base, Ra minus the buffer's address (the low words; buffers stay under 4 GiB). A register base the
         tracking lost goes through global_search."""
@@ -215,8 +215,8 @@ class MemOps:
         """LDG/STG of 32, 64 or 128 bits whose register base the linear tracking lost (a BRX or another path rewrote
         the register in program order: DrivePassShaderDefault 91, missing in 121 runs). The address is looked up at run
         time among the program's storage buffers (gld/gst, made by global_search_fns once they are all known): the
-        nearest base below it whose bound range holds it. The idea comes from another
-        translator's global memory functions (idea only)."""
+        nearest base below it whose bound range holds it. The idea is eden-nx2's global memory functions
+        (src/shader_recompiler/backend/spirv/spirv_emit_context.cpp:942-1000, GPL-3.0: idea only)."""
         words = {"32": 1, "64": 2, "128": 4}.get(i.sym("sz"))
         if words is None:
             raise Unsupported(f"{i.op}.{i.sym('sz')}: base not a traced storage buffer")
@@ -285,7 +285,7 @@ class MemOps:
     def track_ssbo(self, i: Insn) -> None:
         """reg_ssbo after i: a register written from a bank-0 word that is a storage buffer's address (LEA/IADD3 of
         an index with it, LDC.64 of it), or from a register already holding one, keeps that buffer; any other write
-        drops it. Straight-line approximation of the reference search, enough for the address arithmetic ptxas emits."""
+        drops it. Straight-line approximation of Ryujinx's search, enough for the address arithmetic ptxas emits."""
         if i.has("URd") and i.op != "ULDC":   # ULDC keeps uldc's record
             # uniform: a register derived from a ULDC.64 base (ur_ssbo) or from one derived already (ur_derived).
             # Any other write ends both: a base kept after `UIADD3 UR4, UR4, 0x100` lost the offset of the accesses
@@ -426,7 +426,7 @@ class MemOps:
                 out.append(f"{w} = {reg(n + k if n != RZ else RZ)};")
         return multi_load(out) if i.op == "LDL" else " ".join(out)
 
-    # Attribute addresses (AttributeConsts, MIT): 0x70 position, 0x80 + 16 i generic i, 0x6c point size,
+    # Attribute addresses (Ryujinx AttributeConsts.cs, MIT): 0x70 position, 0x80 + 16 i generic i, 0x6c point size,
     # 0x2c0 clip distances, 0x2f8 instance id, 0x2fc vertex id.
     def attr_word(self, addr: int, out: bool) -> str:
         if 0x70 <= addr < 0x80:
@@ -440,15 +440,15 @@ class MemOps:
         if addr == 0x6C and out:
             return "gl_PointSize"
         if addr == 0x5C and out:
-            # Not in Maxwell's map; other translators meet it as "reserved attribute 23". Hypothesis: Ampere's
+            # Not in Maxwell's map (Ryujinx); eden-nx2 meets it as "reserved attribute 23". Hypothesis: Ampere's
             # per-primitive shading rate, which goes with MKW's VRS calls; VRS is off, so the write is dropped.
             return ""
         if 0x2C0 <= addr < 0x2E0 and out:
             self.clip = max(getattr(self, "clip", 0), ((addr - 0x2C0) >> 2) + 1)
             return f"gl_ClipDistance[{(addr - 0x2C0) >> 2}]"
         if addr == 0x2F8 and not out:
-            # Maxwell's InstanceId does not include the draw's base instance; Vulkan's InstanceIndex does (an
-            # idea: index minus base). The HUD's text VS indexes its glyph
+            # Maxwell's InstanceId does not include the draw's base instance; Vulkan's InstanceIndex does (eden-nx2
+            # emit_spirv_context_get_set.cpp:346-352, an idea: index minus base). The HUD's text VS indexes its glyph
             # records with it and read past them on draws with a base instance.
             return "intBitsToFloat(gl_InstanceIndex - gl_BaseInstance)"
         if addr == 0x2FC and not out:

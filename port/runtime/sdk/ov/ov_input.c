@@ -1,12 +1,13 @@
-// Copyright (c) 2026 MacNativeGames contributors. MIT License.
+// Adapted from MacNativeGames games/totk/runtime/input.c and hid_feedback.c @ b75be8cf (MIT, Copyright (c) 2026
+// MacNativeGames contributors).
 // nn::hid overrides: one connected controller per player (input_player_mask), player 1 fed by input_poll (gamepad and
-// keyboard, input/input_sdl.c; nothing pressed with PW_INPUT=none), the others by input_poll_player (one gamepad
+// keyboard, input/input_sdl.c; nothing pressed with MKW_INPUT=none), the others by input_poll_player (one gamepad
 // each). Docked (default) player N is a full-key controller with id N - 1 (style bit 0); with
-// PW_OPERATION_MODE=handheld player 1 is the handheld controller (id 0x20, style bit 1) and no other is connected,
+// MKW_OPERATION_MODE=handheld player 1 is the handheld controller (id 0x20, style bit 1) and no other is connected,
 // until the controller applet hands out two or more players: then, as on the console when controllers are detached,
 // every player is full-key with ids from 0. Mouse and keyboard report no input. Each controller has two vibration
-// devices (left, right) played on its gamepad's motors (PW_RUMBLE=0: none); player 1's six-axis sensor is fed by its
-// gamepad's gyro and accelerometer or a DSU server's (input/dsu.c) (PW_MOTION=0, live: reads at rest), the others read
+// devices (left, right) played on its gamepad's motors (MKW_RUMBLE=0: none); player 1's six-axis sensor is fed by its
+// gamepad's gyro and accelerometer or a DSU server's (input/dsu.c) (MKW_MOTION=0, live: reads at rest), the others read
 // at rest. State layouts follow libnx HID.
 #include <math.h>
 #include <stdint.h>
@@ -16,6 +17,8 @@
 #include "cfg.h"
 #include "host.h"
 #include "input.h"
+#include "wheel.h"
+#include "renhdrum_host.h"
 #include "ov.h"
 #include "platform/platform.h"
 #include "ui/menu/menu.h"
@@ -35,7 +38,7 @@ static PlatMutex lock = PLAT_MUTEX_INIT;
 static uint32_t styles = STYLE_FULL_KEY;
 static uint32_t supported = ~0u, disconnected;   // id bits: SetSupportedNpadIdType, DisconnectNpad
 static int enabled, multi;                      // multi: the applet handed out two or more players
-static int8_t assigned[8] = {0, 1, 2, 3, 4, 5, 6, 7};   // the player whose controller each id reads (SwapNpadAssignment)
+static int8_t assigned[8] = {0, 1, 2, 3, 4, 5, 6, 7};   // the player each id reads (ov_swap_assignment)
 static int64_t sample;
 
 // Player 1 on the handheld controller: handheld mode, until the applet hands out more than one player. Under lock.
@@ -137,10 +140,17 @@ static void ov_swap_assignment(Cpu *c) {
     uint32_t a = *need_id(c, 0, "SwapNpadAssignment"), b = *need_id(c, 1, "SwapNpadAssignment");
     if (a >= 8 || b >= 8) return;   // the handheld id has a single controller
     plat_mutex_lock(&lock);
-    int8_t t = assigned[a];
-    assigned[a] = assigned[b], assigned[b] = t;
+    int8_t pa = assigned[a], pb = assigned[b];
+    int several = multi;
     plat_mutex_unlock(&lock);
-    rt_log("hid: controller ids %u and %u swapped controllers", a, b);
+    // The players trade gamepads, so that player 1's stays the one the host looks at; else the ids trade players
+    int traded = input_pads_trade(pa, pb, several);
+    if (!traded) {
+        plat_mutex_lock(&lock);
+        assigned[a] = pb, assigned[b] = pa;
+        plat_mutex_unlock(&lock);
+    }
+    rt_log("hid: controller ids %u and %u swapped controllers%s", a, b, traded ? "" : " (the players keep their gamepads)");
 }
 
 // void DisconnectNpad(const NpadIdType &id) (handheld mode disconnects player 1's id 0): until the controller applet
@@ -181,7 +191,7 @@ static void ov_controller_support(Cpu *c) {
     ret_x(c, 0);
 }
 
-// ---- vibration and six-axis sensor
+// ---- vibration and six-axis sensor (MacNativeGames hid_feedback.c)
 // Handles are the SDK's (nn::hid::utility, sdk+0x4a6e00 and sdk+0x4a6ab0): byte 0 the style index (3 full-key,
 // 4 handheld), byte 1 the controller id, byte 2 the device (vibration 0 left / 1 right, six-axis 2). Every call under
 // the public functions goes through nn::hid::detail (sdk's PLT), answered here instead of by the hid service, including
@@ -206,7 +216,7 @@ static void once(volatile int32_t *flag, const char *fmt, uint32_t v) {
     if (!plat_xchg32(flag, 1)) rt_log(fmt, v);
 }
 
-// PW_RUMBLE_STRENGTH (percent, 0..300, default 130; 0 = off) and PW_RUMBLE_CURVE (exponent on the amplitude, 0.2..1.5,
+// MKW_RUMBLE_STRENGTH (percent, 0..300, default 130; 0 = off) and MKW_RUMBLE_CURVE (exponent on the amplitude, 0.2..1.5,
 // default 0.6). HD rumble is strong at low amplitude, an ERM motor hardly turns there, so weak values are lifted by the
 // curve (0.1 -> 0.25) and the strength scales the result (saturating at 65535; 0.66 and up reach full drive at 130 %).
 // Both are live settings (the menu): read again whenever cfg_version changes.
@@ -221,8 +231,8 @@ static void rumble_cfg(void) {
     unsigned v = cfg_version();
     if (v == rumble_cfg_seen) return;
     rumble_cfg_seen = v;
-    rumble_strength = cfg_float("PW_RUMBLE_STRENGTH", 0, 300) / 100;
-    rumble_curve = cfg_float("PW_RUMBLE_CURVE", 0.2f, 1.5f);
+    rumble_strength = cfg_float("MKW_RUMBLE_STRENGTH", 0, 300) / 100;
+    rumble_curve = cfg_float("MKW_RUMBLE_CURVE", 0.2f, 1.5f);
     int trig = input_rumble_triggers_enabled();
     if (!plat_xchg32(&rumble_cfg_logged, 1))
         rt_log("hid: rumble strength %.0f%%, curve %.2f, triggers %s", rumble_strength * 100, rumble_curve, trig ? "on" : "off");
@@ -248,7 +258,7 @@ static uint32_t handle_id(Cpu *c, const char *fn) {
 }
 
 // int GetVibrationDeviceHandles(VibrationDeviceHandle *out, int count, const NpadIdType &id, NpadStyleSet style):
-// utility::GetVibrationDeviceHandles' table, the first style bit in its order; none with PW_RUMBLE=0.
+// utility::GetVibrationDeviceHandles' table, the first style bit in its order; none with MKW_RUMBLE=0.
 static void ov_vibration_handles(Cpu *c) {
     uint32_t *out = arg_p(c, 0), style = (uint32_t)arg_x(c, 3);
     int max = (int)arg_x(c, 1);
@@ -258,7 +268,7 @@ static void ov_vibration_handles(Cpu *c) {
     static volatile int32_t asked;
     rumble_cfg();
     // strength 0 keeps the devices (silent), so the menu can turn rumble up again
-    if (env_zero("PW_RUMBLE")) { once(&asked, "hid: no vibration devices (PW_RUMBLE=%u)", 0); ret_x(c, 0); return; }
+    if (env_zero("MKW_RUMBLE")) { once(&asked, "hid: no vibration devices (MKW_RUMBLE=%u)", 0); ret_x(c, 0); return; }
     static const struct { uint8_t bit, n; uint32_t base; } t[] = {
         {0, 2, 0x3}, {1, 2, 0x4}, {2, 2, 0x5}, {3, 1, 0x6}, {4, 1, 0x10007}, {5, 1, 0x8}, {10, 1, 0xd}, {8, 2, 0x4},
         {30, 2, 0x21}, {29, 2, 0x20}};
@@ -273,7 +283,7 @@ static void ov_vibration_handles(Cpu *c) {
 }
 
 // int GetSixAxisSensorHandles(SixAxisSensorHandle *out, int count, const NpadIdType &id, NpadStyleSet style):
-// utility::GetSixAxisSensorHandle's order (one sensor per style, two for the Joy-Con pair). Also with PW_MOTION=0: the
+// utility::GetSixAxisSensorHandle's order (one sensor per style, two for the Joy-Con pair). Also with MKW_MOTION=0: the
 // sensor then reads at rest (six_fill), so the menu can turn motion on while the game runs.
 static void ov_six_axis_handles(Cpu *c) {
     uint32_t *out = arg_p(c, 0), style = (uint32_t)arg_x(c, 3);
@@ -331,22 +341,35 @@ static float light_share(float f) { return f > 160 ? (f < 320 ? log2f(f / 160) :
 // motor. A side the game has not updated for 250 ms is silent. Each send lasts 250 ms and is renewed every 50 ms while
 // the game streams, so the pad stops by itself when the game stops sending (pause, freeze). Under vib_lock.
 static void rumble_update(int player, uint64_t now) {
-    float heavy = 0, light = 0;
+    float heavy = 0, light = 0, heavy_hz = 160, light_hz = 320;
     rumble_cfg();
-    for (int s = player * 2; s < player * 2 + 2 && vib_allowed; s++) {
+    // RenHDrum plays player 1's gamepad from the raw values (renhdrum_send): the motors stay silent while it does
+    int motors = vib_allowed && !(player == 0 && renhdrum_claims());
+    for (int s = player * 2; s < player * 2 + 2 && motors; s++) {
         if (!vib_at[s] || now - vib_at[s] > RUMBLE_STALE_NS) continue;
         const VibrationValue *v = &vib_last[s];
         float al = clamp01(v->amp_low), ah = clamp01(v->amp_high), sl = light_share(v->freq_low), sh = light_share(v->freq_high);
         float h = sqrtf(al * (1 - sl) * al * (1 - sl) + ah * (1 - sh) * ah * (1 - sh));
         float l = sqrtf(al * sl * al * sl + ah * sh * ah * sh);
-        if (h > heavy) heavy = h;
-        if (l > light) light = l;
+        // each motor's frequency for a racing wheel's periodic effects (wheel_vibration): its stronger band's
+        if (h > heavy) heavy = h, heavy_hz = al * (1 - sl) >= ah * (1 - sh) ? v->freq_low : v->freq_high;
+        if (l > light) light = l, light_hz = al * sl >= ah * sh ? v->freq_low : v->freq_high;
     }
+    if (vib_allowed) wheel_vibration(player, clamp01(heavy), clamp01(light), heavy_hz, light_hz);
     uint16_t lo = motor(clamp01(heavy)), hi = motor(clamp01(light));
     int changed = lo != sent_low[player] || hi != sent_high[player], on = lo || hi;
     if (changed ? on && now - sent_at[player] < RUMBLE_MIN_GAP_NS : !on || now - sent_at[player] < RUMBLE_REFRESH_NS) return;
     input_rumble(player, lo, hi, on ? RUMBLE_MS : 0);
     sent_low[player] = lo, sent_high[player] = hi, sent_at[player] = now;
+}
+
+// Player 1's value (side 0 or 1) to RenHDrum (MKW_RENHDRUM=1, renhdrum_host.h), as the game sent it: its own intensity
+// setting shapes it, not MKW_RUMBLE_CURVE. Neutral while vibration is not permitted or MKW_RUMBLE_STRENGTH is 0. Under vib_lock.
+static void renhdrum_send(int side, const VibrationValue *v) {
+    rumble_cfg();
+    if (!vib_allowed || rumble_strength <= 0) v = &vib_neutral;
+    const float raw[4] = {v->amp_low, v->freq_low, v->amp_high, v->freq_high};
+    renhdrum_vibration(side, raw);
 }
 
 static void play(int side, const VibrationValue *v) {
@@ -365,6 +388,7 @@ static void play(int side, const VibrationValue *v) {
     plat_mutex_lock(&vib_lock);
     vib_last[side] = c;
     vib_at[side] = now;
+    if (side < 2) renhdrum_send(side, &c);
     rumble_update(side / 2, now);
     plat_mutex_unlock(&vib_lock);
 }
@@ -439,6 +463,7 @@ static void ov_vib_permit(Cpu *c) {
     int on = (arg_x(c, 0) & 0xff) != 0;
     plat_mutex_lock(&vib_lock);
     vib_allowed = on;
+    renhdrum_permit(on);
     uint64_t now = kern_now_ns();
     for (int p = 0; p < INPUT_MAX_PLAYERS; p++) rumble_update(p, now);
     plat_mutex_unlock(&vib_lock);
@@ -479,7 +504,7 @@ static void ov_six_stop(Cpu *c) {
 }
 
 // All max entries, newest first: the game reads all 16 it asks for and ignores the count (main+0x2a268e0). A short
-// history repeats its oldest sample. No motion (sensor not started, no gamepad, one without a gyro, PW_MOTION=0):
+// history repeats its oldest sample. No motion (sensor not started, no gamepad, one without a gyro, MKW_MOTION=0):
 // a controller lying still, not marked connected.
 static int six_fill(MotionState *s, int max, const uint32_t *h, const char *fn) {
     if (max <= 0) return 0;
@@ -492,6 +517,9 @@ static int six_fill(MotionState *s, int max, const uint32_t *h, const char *fn) 
         for (int i = 0; i < max; i++) s[i] = rest;
     } else
         for (int i = n; i < max; i++) s[i] = s[n - 1];
+    // The shake action (MKW_BIND_SHAKE): on top of a live sensor, or of the controller at rest (no gyro, motion off)
+    int64_t shake = p >= 0 ? input_shake_ns(p) : -1;
+    if (shake >= 0) motion_shake(s, max, shake, kern_now_ns());
     static volatile int32_t first_rest, first_live;
     if (!n && live) once(&first_rest, "hid: six-axis read with no motion samples: at rest (%u states)", (uint32_t)max);
     if (n) once(&first_live, "hid: first six-axis read with live motion (%u samples)", (uint32_t)n);

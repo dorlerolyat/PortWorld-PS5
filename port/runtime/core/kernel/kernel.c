@@ -1,12 +1,13 @@
-// Copyright (c) 2026 MacNativeGames contributors; Copyright (c) 2026 jhaizhou; Copyright (c) 2026 Peiikai.
-// MIT License.
+// Adapted from MacNativeGames games/totk/runtime/threads.c @ b75be8c (MIT, Copyright (c) 2026 MacNativeGames
+// contributors; itself from d2r-mobile dm/host/hle_thread.c), d2r-mobile dm/host/thread.c @ 53e7c5b (MIT, Copyright
+// (c) 2026 jhaizhou) and LAS Recomp runtime/kernel.c @ da35b83 (MIT, Copyright (c) 2026 Peiikai); the preemption of
+// virtual cores from MacNativeGames threads.c @ 33e8fa8 (MIT, as above).
 // Threads, synchronization, virtual cores and fibers of the Horizon kernel.
 //
 // One guest thread = one Windows thread with a 256 MiB reserved host stack (every guest BL is a host call) and its own
 // Cpu. The SDK's nn::os runs as lifted code; only the kernel under it is the host. Every wait hangs on one global lock
 // G with one condition variable per thread; wake order is the kernel's: lower priority value first, then first come.
 // Semantics follow the public Horizon kernel (KConditionVariable, KAddressArbiter, KSynchronization).
-#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,13 +15,15 @@
 #include "cfg.h"
 #include "kernel_int.h"
 #include "platform/platform.h"
+#include "prof.h"
 
 const char *const s_name[S_N] = {"off", "run", "core", "host", "sleep", "sync", "cv", "lock", "addr"};
 PlatMutex G = PLAT_MUTEX_INIT;
 HandleSlot g_h[MAX_H];
 _Thread_local RtThread *tcur;
 RtThread *g_all, *g_wait, *g_main;
-uint64_t g_next_id = 0x51, g_wseq, g_created;
+int g_wait_locks;
+uint64_t g_next_id = 0x51, g_wseq, g_created, g_svcs_exited;
 uint64_t g_main_stack;
 
 
@@ -30,13 +33,20 @@ int st_of(int kind) {
 }
 
 // ---- handles (caller holds G)
+int g_h_hint = 1;
 uint32_t h_new(int type, void *obj) {
-    for (int i = 1; i < MAX_H; i++)
+    int start = g_h_hint;
+    if (start < 1 || start >= MAX_H) start = 1;
+    for (int n = 0; n < MAX_H - 1; n++) {
+        int i = start + n;
+        if (i >= MAX_H) i -= MAX_H - 1;
         if (!g_h[i].type) {
             g_h[i].type = type;
             g_h[i].obj = obj;
+            g_h_hint = i + 1 < MAX_H ? i + 1 : 1;
             return 0x1000 + i;
         }
+    }
     rt_fatal("kernel: handle table full (%d handles)", MAX_H);
 }
 
@@ -79,12 +89,14 @@ RtThread *pick(int kind, uint64_t a) { return pick_in(g_wait, kind, a); }
 
 void wake_in(RtThread **list, RtThread *t, uint32_t res) {
     wait_unlink(list, t);
+    if (t->wkind == W_LOCK) g_wait_locks--;
     t->wkind = W_NONE;
     t->woke = 1;
     t->wres = res;
     t->waker = tcur ? tcur->handle : 0;
     if (rt_trace & RT_TRACE_SCHED) t->wake_at = kern_now_ns();
     if (g_crit_on) crit_add(CRIT_WAKE, t->handle, t->waker, 0, 0, t->wake_at);
+    simtrace("gwk", t->handle, t->waker, 0);   // MKW_SIMTRACE: the waker's thread wakes guest thread a
     plat_cond_signal(&t->cv);
 }
 
@@ -100,6 +112,7 @@ void wake_sync_waiters(void) {
 
 static void wait_enqueue(RtThread **list, RtThread *t, int kind, uint64_t seq) {
     t->wkind = kind;
+    if (kind == W_LOCK) g_wait_locks++;
     t->woke = 0;
     t->wseq = seq;
     t->next = *list;
@@ -107,26 +120,37 @@ static void wait_enqueue(RtThread **list, RtThread *t, int kind, uint64_t seq) {
 }
 
 // The wait re-checks the deadline against the clock, because it may also end early. The time left is rounded up to
-// whole ms (Windows' SleepConditionVariableSRW counts ms; the Linux path did the same), so a 100 us timeout
-// ends after 1 ms. PW_WAIT_NS=1 waits the exact time (Linux futex): three in-race A/B runs gave +3.8, -0.9 and
+// whole ms (Windows' SleepConditionVariableSRW counts ms; totk-pc-recomp did the same on Linux), so a 100 us timeout
+// ends after 1 ms. MKW_WAIT_NS=1 waits the exact time (Linux futex): three in-race A/B runs gave +3.8, -0.9 and
 // +1.0 ms per frame (waitns-ab1..3, 06/11/2026), and with the address queues +0.7 mean, -1.0 median (waitns-ab4): no
 // gain over the noise, so it stays off.
 static int g_wait_ns = -1;
 
 // Sleeps until woken or ns pass (ns < 0: no limit), holding m, which guards list (t is on it).
 static uint32_t wait_woken(RtThread *t, int64_t ns, PlatMutex *m, RtThread **list) {
-    uint64_t now = kern_now_ns();
-    int forever = ns < 0 || (uint64_t)ns > UINT64_MAX - now;
-    uint64_t deadline = forever ? 0 : now + (uint64_t)ns;
+    // Check ns < 0 before reading the clock: infinite waits never need a deadline.
+    int forever = ns < 0;
+    uint64_t deadline = 0;
+    if (!forever) {
+        uint64_t now = kern_now_ns();
+        if ((uint64_t)ns > UINT64_MAX - now) forever = 1;
+        else deadline = now + (uint64_t)ns;
+    }
+    if (!t->woke) {
+        simtrace("gwb", t->handle, 0, 0);   // MKW_SIMTRACE: guest thread a blocks on a guest object
+        if (rt_trace & RT_TRACE_SCHED) t->blk_at = kern_now_ns();
+    }
     while (!t->woke) {
         if (forever) {
             plat_cond_wait(&t->cv, m);
             continue;
         }
-        now = kern_now_ns();
+        uint64_t now = kern_now_ns();
         if (now >= deadline) {
             wait_unlink(list, t);
+            if (t->wkind == W_LOCK) g_wait_locks--;
             t->wkind = W_NONE;
+            simtrace("gwe", t->handle, 0, 1);   // MKW_SIMTRACE: c=1, the wait timed out
             return R_TIMEOUT;
         }
         if (g_wait_ns < 0) g_wait_ns = rt_knob("WAIT_NS", "0");
@@ -134,12 +158,19 @@ static uint32_t wait_woken(RtThread *t, int64_t ns, PlatMutex *m, RtThread **lis
         if (!RT_KNOB_ON(g_wait_ns)) left = (left + 999999) / 1000000 * 1000000;
         plat_cond_wait_ns(&t->cv, m, left);
     }
+    simtrace("gwe", t->handle, t->waker, 0);   // MKW_SIMTRACE: woken by guest thread b (after a gwk for a)
     if (t->wake_at) {
         uint64_t d = kern_now_ns() - t->wake_at;
         t->lw_ns += d;
         t->lw_n++;
         if (d > t->lw_max) t->lw_max = d;
-        t->wake_at = 0;
+        // how long the wait lasted until its signal: a short spin before sleeping (DKB 4230e4df's idea) would only
+        // save the wake of the waits signalled within it
+        if (t->blk_at && t->wake_at > t->blk_at) {
+            uint64_t w = t->wake_at - t->blk_at;
+            t->wd[w < 20000 ? 0 : w < 100000 ? 1 : w < 1000000 ? 2 : 3]++;
+        }
+        t->wake_at = t->blk_at = 0;
     }
     return t->wres;
 }
@@ -148,6 +179,7 @@ uint32_t block_inner(RtThread *t, int kind, int64_t ns) {   // holding G
     wait_enqueue(&g_wait, t, kind, ++g_wseq);
     if (ns == 0) {
         wait_unlink(&g_wait, t);
+        if (t->wkind == W_LOCK) g_wait_locks--;
         t->wkind = W_NONE;
         return R_TIMEOUT;
     }
@@ -156,10 +188,10 @@ uint32_t block_inner(RtThread *t, int kind, int64_t ns) {   // holding G
 
 // ---- address queues: WaitForAddress / SignalToAddress wait and wake under the lock of one of ADDR_QUEUES lists,
 // by address, instead of G and the single list g_wait that every other wait shares. They were the largest part of
-// the waits for G in a race (~470 ms per 1.6 s, PW_LOCK_PROF, waitns-ab2, 06/11/2026), and
+// the waits for G in a race (~470 ms per 1.6 s, MKW_LOCK_PROF, waitns-ab2, 06/11/2026), and
 // every priority lookup (eff_prio) walked them on g_wait. The address's value is still read and
 // changed only under its queue's lock, as before under G. G is taken only to give the virtual core up and back.
-// PW_ADDR_QUEUES=0 keeps them on G and g_wait as before; read once, since a run cannot switch with threads waiting.
+// MKW_ADDR_QUEUES=0 keeps them on G and g_wait as before; read once, since a run cannot switch with threads waiting.
 #define ADDR_QUEUES 256
 static struct { PlatMutex m; RtThread *head; } g_aq[ADDR_QUEUES];
 static int g_aq_on = -1;
@@ -172,10 +204,17 @@ AddrQueue addr_queue(uint64_t addr) {
     return (AddrQueue){&g_aq[i].m, &g_aq[i].head};
 }
 
-// WaitForAddress's wait, holding q.m (and returning holding it).
+// WaitForAddress's wait, holding q.m (and returning with q.m unlocked).
 uint32_t addr_block(RtThread *t, AddrQueue q, int64_t ns) {
-    if (q.m == &G) return block(t, W_ADDRESS, ns);
-    if (ns == 0) return R_TIMEOUT;
+    if (q.m == &G) {
+        uint32_t r = block(t, W_ADDRESS, ns);
+        plat_mutex_unlock(q.m);
+        return r;
+    }
+    if (ns == 0) {
+        plat_mutex_unlock(q.m);
+        return R_TIMEOUT;
+    }
     t->waker = 0;
     wait_enqueue(q.list, t, W_ADDRESS, __atomic_add_fetch(&g_aseq, 1, __ATOMIC_RELAXED));
     plat_mutex_unlock(q.m);
@@ -190,7 +229,6 @@ uint32_t addr_block(RtThread *t, AddrQueue q, int64_t ns) {
     lock();
     core_take(t);
     unlock();
-    plat_mutex_lock(q.m);
     return r;
 }
 
@@ -228,6 +266,7 @@ void lock_acquire_for(RtThread *t, uint64_t addr, uint32_t tag) {
     }
     acct(t, S_LOCK);
     t->wobj = v & ~WAITERS_BIT;
+    if (t->wkind != W_LOCK) g_wait_locks++;
     t->wkind = W_LOCK;
     t->waddr = addr;
     t->wtag = tag;
@@ -242,7 +281,7 @@ RtThread *thr_new(int prio, int core, uint64_t mask) {
     memset(c, 0, sizeof *c);
     plat_cond_init(&t->cv);
     t->prio = prio;
-    t->core = core;
+    t->core = t->ideal = core;
     t->mask = mask;
     t->cur_core = -1;
     // TLR (0x200) and the "current thread object" the SDK reads through TLR+0x1F8, in one guest-visible block.
@@ -266,6 +305,7 @@ void thr_link(RtThread *t) {   // holding G
 }
 
 void thr_free(RtThread *t) {   // holding G; t has exited and its handle is closed
+    g_svcs_exited += t->svcs;
     for (RtThread **p = &g_all; *p; p = &(*p)->all)
         if (*p == t) {
             *p = t->all;
@@ -294,12 +334,17 @@ static void thread_finish(RtThread *t) {
     unlock();
 }
 
-// ExitThread: back to the thread start with a non-unwinding longjmp; no SEH unwinding through lifted frames.
+// ExitThread: back to the thread start with a non-unwinding jump (plat_jmp.h); no SEH unwinding through lifted frames.
 // (__builtin_setjmp is not usable: on Win64 LLVM saves the frame address, which is not rbp when the frame register
 // is offset, and the landing code then reads its locals through the wrong base.)
-__attribute__((noreturn)) void exit_now(RtThread *t) { longjmp(t->exit_jmp, 1); }
+// The first few exits are logged: a Windows fast fail in ucrtbase's longjmp (0.1.17 and older) left nothing else.
+__attribute__((noreturn)) void exit_now(RtThread *t) {
+    static int logged;
+    if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 3) rt_log("kernel: a guest thread exits (longjmp to its start)");
+    plat_longjmp(t->exit_jmp, 1);
+}
 
-// The calling host thread, for ap_try (PW_ASYNC_PREEMPT) and dg_sample (PW_CORE_DIAG).
+// The calling host thread, for ap_try (MKW_ASYNC_PREEMPT) and dg_sample (MKW_CORE_DIAG).
 static PlatIntr *ap_open_self(void) {
     if (!cores_enabled() || (!g_ap_int && g_diag <= 0)) return NULL;
     PlatIntr *h = plat_intr_self();
@@ -319,7 +364,8 @@ void thread_main(void *p) {
     unlock();
     Cpu *c = t->cpu;
     c->sp = t->stack_top & ~15ull;
-    if (!setjmp(t->exit_jmp)) {
+    rt_fpcr_sync(c);   // the creator's FPCR (kernel_svc.c CreateThread) on this host thread
+    if (!plat_setjmp(t->exit_jmp)) {
         rt_call(c, t->entry, 1, t->arg);
         char d[128];
         rt_fatal("guest thread %#x: entry %s returned (Horizon threads end with ExitThread)", t->handle,
@@ -379,26 +425,56 @@ static void guest_main(void *p) {
     void (*fn)(Cpu *) = (void (*)(Cpu *))p;
     Cpu *c;
     kern_main_thread(&c);
-    if (!setjmp(tcur->exit_jmp)) fn(c);
+    if (!plat_setjmp(tcur->exit_jmp)) fn(c);
     thread_finish(tcur);
     return;
 }
 
+static PlatThread *guest_main_handle;
+PlatThread *kern_guest_main_thread(void) { return __atomic_load_n(&guest_main_handle, __ATOMIC_ACQUIRE); }
+
 void kern_run_on_guest_main(void (*fn)(Cpu *c)) {
     PlatThread *h = plat_thread_new_ex(guest_main, (void *)fn, "guest main", HOST_STACK);
     if (!h) rt_fatal("kernel: cannot start the guest main thread");
+    __atomic_store_n(&guest_main_handle, h, __ATOMIC_RELEASE);
     plat_thread_join(h);
+    __atomic_store_n(&guest_main_handle, NULL, __ATOMIC_RELEASE);
 }
 
 // The OS timer ends a wait late by up to PLAT_WAIT_LATE_NS (Windows' high-resolution waitable timer: 0.3-0.5 ms; the
 // SDK's 20 us polling sleeps, main thread and job workers, about 1.5 per frame each, took 460-515 us). Sleeps up to
 // twice that spin on the clock instead (1 ms on Windows, 120 us on Linux); the virtual core is already given up.
 #define SLEEP_SPIN_NS (2 * PLAT_WAIT_LATE_NS)
+// Each look at the clock offers the processor to a ready thread (MKW_SLEEP_YIELD, default 1 on Windows with
+// SLEEP_YIELD_CPUS processors or fewer, 0 elsewhere: it keeps it; "ab"): with 4 processors the game's threads kept 2.3 of them busy during the late frames, while the replay and the recording threads
+// waited for their turn. In-run A/B on Windows, a Ryzen 9 5900X held to 4 cores without SMT, stutters a minute from GO to
+// the goal: 94 -> 24 over 16 races on 0.1.26, 84 -> 15 over 8 on d5703ae4 (after 0.1.27), the 1% low 5-23 fps higher.
+// With 8 and 24 processors (0.1.26, 8 races each) 22 -> 26 and 17 -> 21 stutters, the 1% low 1-3 fps lower (24/12/2026):
+// off there; 5 to 7 and Linux were not measured.
+#define SLEEP_YIELD_CPUS 4
+static int spin_yields(void) {
+    static int mode = -1;
+    int m = __atomic_load_n(&mode, __ATOMIC_RELAXED);
+    if (m < 0) {
+#if defined(_WIN32)
+        m = rt_knob("SLEEP_YIELD", plat_cpu_count() <= SLEEP_YIELD_CPUS ? "1" : "0");
+#else
+        m = rt_knob("SLEEP_YIELD", "0");
+#endif
+        __atomic_store_n(&mode, m, __ATOMIC_RELAXED);
+    }
+    return RT_KNOB_ON(m);
+}
+
 void sleep_ns(RtThread *t, int64_t ns) {
     (void)t;
     if (ns <= SLEEP_SPIN_NS) {
         uint64_t end = kern_now_ns() + (uint64_t)ns;
-        while (kern_now_ns() < end) plat_pause();
+        int give = spin_yields();
+        while (kern_now_ns() < end) {
+            if (give) plat_yield();
+            else plat_pause();
+        }
         return;
     }
     plat_wait_ns((uint64_t)ns);

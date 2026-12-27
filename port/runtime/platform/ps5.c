@@ -282,13 +282,13 @@ PlatThread *plat_thread_new_ex(PlatThreadFn fn, void *arg, const char *name, siz
     // the top backed now. Without a lazy slot left, the platform's stack (direct memory, backed whole) as before.
     // If the whole size cannot be had, smaller ones down to 16 MiB, each step in the log (fifth console run,
     // 2026-11-18: a guest thread's 256 MiB lazy stack failed, then the platform's 256 MiB failed with EAGAIN).
-    // At most PW_PS5_STACK_MB (32 MiB): the sixth console run (2026-11-18) had 80 guest threads asking 256 MiB each,
+    // At most MKW_PS5_STACK_MB (32 MiB): the sixth console run (2026-11-18) had 80 guest threads asking 256 MiB each,
     // 113 reserved ranges of 92519 MiB in all, and from the 53rd thread on a fresh reservation could not be backed
     // (ps5_vrange_commit EINVAL 0x80020016) while other commits still worked: reservations past where the console maps
     // memory. These are backed as touched, so 32 MiB costs nothing more than 16.
     static size_t cap;
     if (!cap) {
-        const char *e = getenv("PW_PS5_STACK_MB");
+        const char *e = getenv("MKW_PS5_STACK_MB");
         cap = (size_t)(e && atoi(e) > 0 ? atoi(e) : 32) << 20;
     }
     size_t want = ((stack ? stack : PLAT_STACK_DEFAULT) + (size_t)0xffff) & ~(size_t)0xffff;

@@ -1,6 +1,6 @@
 // The game code's tables (gamelib.h) and what the runtime reads from them. build/mkw links them in; the player's build
 // loads them from mkwgame.so / mkwgame.dll in the selected game folder, which the start screen's setup builds from their own
-// game files (one entry point found by name, an id check).
+// game files (SavageWindRecomp runtime/gamelib.c, MIT: same idea, one entry point found by name, an id check).
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,7 +29,20 @@ static const RtGame *load_library(const char **why) {
     const RtGame *(*entry)(void) = lib ? (const RtGame *(*)(void))plat_lib_sym(lib, RT_GAME_ENTRY) : NULL;
     const RtGame *g = entry ? entry() : NULL;
     *why = !lib ? "the game code library does not load" : !g ? "the game code library has no tables" : check(g);
-    return *why ? NULL : g;
+#ifdef _WIN32
+    // what mkwgame.dll calls in this runtime (cpu.h RtImports), before any of its code runs: it imports nothing from
+    // mkw.exe, so the executable may be renamed (#1283)
+    RtImports *(*imports)(void) = !*why ? (RtImports *(*)(void))plat_lib_sym(lib, RT_GAME_IMPORTS_ENTRY) : NULL;
+    if (!*why && !imports) *why = "built for another version of the runtime";   // a library that imports mkw.exe
+    if (imports) *imports() = (RtImports)RT_IMPORTS_INIT;
+#endif
+    if (*why) return NULL;
+    // Read ahead, or each page of the 270 MB library comes from the disk the first time it is run, behind what a load
+    // reads: with nothing cached, game threads stood still for 100-500 ms at a time, five times a run. GTX 1050 Ti PC,
+    // SATA SSD, alternated: worst frame of the race load 702, 819 and 362 ms without it, 205 and 231 with it (25/12/2026).
+    plat_lib_read_ahead((const void *)(uintptr_t)entry);
+    plat_lib_read_ahead((const void *)(uintptr_t)load_library);
+    return g;
 }
 
 static const RtGame *found;
@@ -71,6 +84,14 @@ int rt_game_present(void) {
     int ok = id && size >= strlen(RT_GAME_ID) && !strncmp(id, RT_GAME_ID, strlen(RT_GAME_ID));
     free(id);
     return ok;
+}
+
+// How many code changes of mods (exefs/ .ips, .pchtxt) the game code was built with: hacks_lock reports them (plugin
+// API 7, MKW_HACK_CODE_MODS). Not fatal without tables, as rt_game is: a plugin may ask from mkw_plugin_init, before
+// the game code loads, and a run without tables stops at that load anyway.
+int rt_game_code_mods(void) {
+    const RtGame *g = game ? game : find(NULL);
+    return g ? g->nimage_patches : 0;
 }
 
 void rt_fnprof_set(int on) { *rt_game()->fnprof = on; }

@@ -1,5 +1,5 @@
-// Scripted and recorded input (input.c merges it): PW_INPUT_SCRIPT and PW_QUICK_RACE presses, PW_CTL injections and
-// PW_INPUT_RECORD. Split from input.c; every function here runs on the input thread or ctl.c's, under script_lock.
+// Scripted and recorded input (input.c merges it): MKW_INPUT_SCRIPT and MKW_QUICK_RACE presses, MKW_CTL injections and
+// MKW_INPUT_RECORD. Split from input.c; every function here runs on the input thread or ctl.c's, under script_lock.
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,11 +11,12 @@
 #include "input.h"
 #include "input_map.h"
 #include "input_script.h"
+#include "input_touch.h"
 #include "nvn_api.h"
 #include "vk.h"
 #include "platform/platform.h"
 
-// PW_INPUT_SCRIPT=<file>: lines "<frame> <button> [hold]" or "<frame> LSTICK|RSTICK <x> <y> [hold]", ORed into the real input.
+// MKW_INPUT_SCRIPT=<file>: lines "<frame> <button> [hold]" or "<frame> LSTICK|RSTICK <x> <y> [hold]", ORed into the real input.
 // <frame> and its hold are 60 Hz ticks of game time since the first present (frame_step_ticks: presents at 60 fps), so
 // the title menus get the presses at the same game time at any frame limit. A line "@<ms> ..." is timed instead: <ms>
 // and its hold are milliseconds of the world clock (frame_step_world_us, game time since the loaded save's first
@@ -23,16 +24,24 @@
 // applied once. In a script with timed lines (a recording) the untimed ones belong before the world clock: they stop
 // when it starts, as the load ends at another tick in each run.
 // at, hold: ticks, or microseconds of the world clock when timed.
-// A line "<node>+<ticks> ..." waits for a phase of the game instead (PW_SEQ_WATCH=1, seqwatch.c): it lands <ticks>
+// A line "<node>+<ticks> ..." waits for a phase of the game instead (MKW_SEQ_WATCH=1, seqwatch.c): it lands <ticks>
 // after the node's first start, so a press in a menu does not depend on how long the menus before it took (turbo, loads).
 // A line that starts with "p<N> " (N 1-8) presses for player N (input_poll_player); without it, for player 1.
+// "<frame> <button> <hold> <every>": held, but let go for the first PULSE_TICKS of every <every> ticks of <hold>
+// (untimed lines only): a new press every <every> ticks for screens that move on with one, while still held for the
+// kart's throttle (mem6c, 24/11/2026: A pressed 6 of 90 ticks left the GP's kart standing at the start).
+// "<frame> TOUCH <x> <y> [hold] [x2 y2]": a finger on the touch screen at panel pixels x, y (1920x1080, input_touch.h)
+// for the hold, then lifted (player 1's lines only); with x2 y2 it slides in a straight line to them over the hold (a
+// sticker dragged in the photo mode).
+// "<frame> MOUSE <dx> <dy>": that much mouse motion, once, for the photo mode's pointer (input_pointer_motion).
+#define PULSE_TICKS 6
+enum { SCRIPT_TOUCH = 3, SCRIPT_MOUSE };
 typedef struct {
-    uint64_t at, hold;
-    int bit, stick, timed, player;
-    int32_t x, y;
+    uint64_t at, hold, every;
+    int bit, stick, timed, player, touching;
+    int32_t x, y, x2, y2;   // x2, y2: where a dragging finger ends (x, y when it stays put)
     int logged;
     char text[48], node[40];   // node: the phase it waits for, "" when none or already started
-    int occ;                   // (fase 0i) the node's start it waits for: 1 the first (as before), n the n-th ("Node*n+")
 } ScriptEv;
 static const struct { const char *name; int bit; } script_buttons[] = {
     {"A", B_A}, {"B", B_B}, {"X", B_X}, {"Y", B_Y}, {"LCLICK", B_STICK_L}, {"RCLICK", B_STICK_R}, {"L", B_L}, {"R", B_R},
@@ -53,11 +62,8 @@ static int script_parse(char *line, int ln, ScriptEv *out) {
     char name[32], node[40] = "";
     double at;
     int off = 0, timed = line[0] == '@', skip = timed;
-    int occ = 1;
     if ((line[0] >= 'A' && line[0] <= 'Z') && sscanf(line, "%39[A-Za-z0-9_]+%n", node, &skip) == 1 && skip) timed = 0;
-    else if ((line[0] >= 'A' && line[0] <= 'Z') && sscanf(line, "%39[A-Za-z0-9_]*%d+%n", node, &occ, &skip) == 2 && skip && occ >= 1)
-        timed = 0;   // (fase 0i) "Node*n+ticks": ticks after the node's n-th start
-    else node[0] = 0, skip = timed, occ = 1;
+    else node[0] = 0, skip = timed;
     if (sscanf(line + skip, "%lf %31s%n", &at, name, &off) < 2 || at < 0) return 0;
     off += skip;
     double unit = timed ? 1000.0 : 1.0;   // ms to us, or presents
@@ -72,15 +78,36 @@ static int script_parse(char *line, int ln, ScriptEv *out) {
         e.stick = name[0] == 'L' ? 1 : 2; e.x = (int32_t)a; e.y = (int32_t)b;
         if (n >= 3 && c > 0) e.hold = (uint64_t)(c * unit + 0.5);
         snprintf(e.text, sizeof e.text, "%s%s %d %d", who, name, e.x, e.y);
+    } else if (!strcmp(name, "TOUCH")) {
+        long a2 = 0, b2 = 0;
+        int n = sscanf(line + off, "%ld %ld %lf %ld %ld", &a, &b, &c, &a2, &b2);
+        if (n < 5) a2 = a, b2 = b;
+        if (n < 2 || n == 4 || a < 0 || a >= TOUCH_PANEL_W || b < 0 || b >= TOUCH_PANEL_H || a2 < 0 ||
+            a2 >= TOUCH_PANEL_W || b2 < 0 || b2 >= TOUCH_PANEL_H) {
+            rt_log("input: script line %d: TOUCH needs x y [hold] [x2 y2] on the 1920x1080 panel", ln);
+            return -1;
+        }
+        e.stick = SCRIPT_TOUCH, e.x = (int32_t)a, e.y = (int32_t)b, e.x2 = (int32_t)a2, e.y2 = (int32_t)b2;
+        if (n >= 3 && c > 0) e.hold = (uint64_t)(c * unit + 0.5);
+        if (n == 5) snprintf(e.text, sizeof e.text, "%sTOUCH %d %d to %d %d", who, e.x, e.y, e.x2, e.y2);
+        else snprintf(e.text, sizeof e.text, "%sTOUCH %d %d", who, e.x, e.y);
+    } else if (!strcmp(name, "MOUSE")) {
+        if (sscanf(line + off, "%ld %ld", &a, &b) < 2) {
+            rt_log("input: script line %d: MOUSE needs dx dy", ln);
+            return -1;
+        }
+        e.stick = SCRIPT_MOUSE, e.x = (int32_t)a, e.y = (int32_t)b;
+        snprintf(e.text, sizeof e.text, "%sMOUSE %d %d", who, e.x, e.y);
     } else {
         for (size_t i = 0; i < sizeof script_buttons / sizeof *script_buttons; i++)
             if (!strcmp(name, script_buttons[i].name)) e.bit = script_buttons[i].bit;
         if (e.bit < 0) { rt_log("input: script line %d: unknown button %s", ln, name); return -1; }
-        if (sscanf(line + off, "%lf", &c) == 1 && c > 0) e.hold = (uint64_t)(c * unit + 0.5);
+        int n = sscanf(line + off, "%lf %ld", &c, &a);
+        if (n >= 1 && c > 0) e.hold = (uint64_t)(c * unit + 0.5);
+        if (n == 2 && a > PULSE_TICKS && !timed) e.every = (uint64_t)a;   // a press every <a> ticks while held
         snprintf(e.text, sizeof e.text, "%s%s", who, name);
     }
     snprintf(e.node, sizeof e.node, "%s", node);
-    e.occ = occ;
     *out = e;
     return 1;
 }
@@ -88,21 +115,12 @@ static int script_parse(char *line, int ln, ScriptEv *out) {
 static void script_load(void);
 
 // seqwatch.c: a phase started; the script lines waiting for it count their ticks from now.
-// (fase 0i) Each node's starts are counted, so a line "Node*n+ticks" lands after the n-th one (a second cup's menus).
-static struct { char name[40]; int n; } phase_seen[64];
-static int phase_nseen;
 void input_script_phase(const char *node) {
     plat_mutex_lock(&script_lock);
     if (!script_state) script_load();
     uint64_t now = frame_step_ticks() + 1;
-    int k = 0;
-    while (k < phase_nseen && strcmp(phase_seen[k].name, node)) k++;
-    if (k == phase_nseen && phase_nseen < 64) snprintf(phase_seen[phase_nseen++].name, sizeof phase_seen[0].name, "%s", node);
-    int count = k < 64 ? ++phase_seen[k].n : 1;
     for (int i = 0; i < script_n; i++)
-        if (script_ev[i].node[0] && !strcmp(script_ev[i].node, node) &&
-            (script_ev[i].occ ? script_ev[i].occ : 1) == count)   // 0: PW_QUICK_RACE's events, the first start
-            script_ev[i].at += now, script_ev[i].node[0] = 0;
+        if (script_ev[i].node[0] && !strcmp(script_ev[i].node, node)) script_ev[i].at += now, script_ev[i].node[0] = 0;
     plat_mutex_unlock(&script_lock);
 }
 
@@ -115,14 +133,18 @@ static void script_add(const ScriptEv *e) {
     script_ev[script_n++] = *e;
 }
 
-// PW_QUICK_RACE (Hacks tab): the menus pressed through by phase (seqwatch.c turns the watch on
-// for it). tt: a time trial, Mario, standard kart, the course the map offers (the title's; fixed with PW_SEED, tt6a/b),
+// MKW_QUICK_RACE (Hacks tab): the menus pressed through by phase (seqwatch.c turns the watch on
+// for it). tt: a time trial, Mario, standard kart, the course the map offers (the title's; fixed with MKW_SEED, tt6a/b),
 // alone (tt2: race 29,6 s after boot); gp: a Grand Prix, the first entry everywhere (the character, kart and cup the
 // menus offer: the save's last ones), against 23 rivals; free: free roam, the main menu's Plus (Tab on the keyboard).
+// tt, MenuTimeAttackPre: 1.9.0 gives some courses a second layout (Mario Bros. Circuit 2...), and the course select
+// then waits on MenuTimeAttackPre for the layout, the first one highlighted; without that A the run stayed there
+// (1.9.0, tt190: no ReadyRace in 240 s). Where there is no layout to pick (1.8.0), MenuTimeAttackMain starts 2 frames
+// after it, so this A and Main's overlap into one press: tt180-std and tt180-pre took the same menus to ReadyRace.
 static const char *const quick_tt[] = {
     "TitleWait+40 A 6",       "TitleMenuMain+40 A 6",     "TitleMenuMain+160 DOWN 6", "TitleMenuMain+190 DOWN 6",
     "TitleMenuMain+230 A 6",  "PartsSelectEx+60 A 6",     "PartsSelectEx+180 A 6",    "VSStageSelect+60 A 6",
-    "MenuTimeAttackMain+60 A 6", "SimpleConfirm+40 A 6",
+    "MenuTimeAttackPre+60 A 6", "MenuTimeAttackMain+60 A 6", "SimpleConfirm+40 A 6",
 };
 // gp: GrandprixListup takes the cup and then its start; a third A there lands on SimpleConfirm or later when the second
 // already went on. IntoRace2 starts the course's flyover, which A skips (a press, not a hold: four of them, 3 s apart). The race
@@ -133,8 +155,10 @@ static const char *const quick_gp[] = {
     "TitleWait+40 A 6",         "TitleMenuMain+40 A 6",     "TitleMenuMain+230 A 6",   "PartsSelectEx+60 A 6",
     "PartsSelectEx+180 A 6",    "GrandprixListup+60 A 6",   "GrandprixListup+150 A 6", "GrandprixListup+240 A 6",
     "SimpleConfirm+40 A 6",     "IntoRace2+120 A 6",        "IntoRace2+300 A 6",       "IntoRace2+480 A 6",
-    "IntoRace2+660 A 6",        "IntoRace2+800 A 4320000",
+    "IntoRace2+660 A 6",        "IntoRace2+800 A 4320000 90",
 };
+// The last line holds A and lets it go for 0.1 s every 1.5 s to the end: phase lines fire on a node's first start
+// only, and a held A never leaves the race results (mem6b, 24/11/2026: the cup sat on the first race's results until A was pressed by ctl).
 static const char *const quick_free[] = {"TitleWait+40 A 6", "TitleMenuMain+60 PLUS 6"};
 
 static void script_load_quick(const char *mode) {
@@ -149,19 +173,19 @@ static void script_load_quick(const char *mode) {
         snprintf(line, sizeof line, "%s", lines[i]);
         if (script_parse(line, i + 1, &e) > 0) script_add(&e);
     }
-    rt_log("input: PW_QUICK_RACE=%s, %d presses by phase", mode, script_n);
+    rt_log("input: MKW_QUICK_RACE=%s, %d presses by phase", mode, script_n);
 }
 
 static void script_load(void) {
     script_state = 1;
-    const char *path = cfg_get("PW_INPUT_SCRIPT"), *quick = cfg_value("PW_QUICK_RACE");
+    const char *path = cfg_get("MKW_INPUT_SCRIPT"), *quick = cfg_value("MKW_QUICK_RACE");
     if ((!path || !*path) && strcmp(quick, "off")) {
         script_load_quick(quick);
         return;
     }
     if (!path || !*path) return;
     FILE *f = fopen(path, "r");
-    if (!f) { rt_log("input: cannot open PW_INPUT_SCRIPT %s", path); return; }
+    if (!f) { rt_log("input: cannot open MKW_INPUT_SCRIPT %s", path); return; }
     char line[256];
     int ln = 0;
     ScriptEv e;
@@ -176,7 +200,7 @@ static void script_load(void) {
 
 static void script_apply_locked(uint64_t *b, int32_t sl[2], int32_t sr[2], int player);
 
-// PW_CTL (ctl.c): a line "<ticks from now> <button> [hold]" or "... LSTICK|RSTICK x y [hold]" applied from the next
+// MKW_CTL (ctl.c): a line "<ticks from now> <button> [hold]" or "... LSTICK|RSTICK x y [hold]" applied from the next
 // tick, beside the script's own events.
 int input_script_inject(const char *text) {
     char line[256];
@@ -198,26 +222,65 @@ void script_apply(uint64_t *b, int32_t sl[2], int32_t sr[2], int player) {
     plat_mutex_unlock(&script_lock);
 }
 
+// A TOUCH line: its finger down while now is in [at, at + hold), lifted once after (the finger id is its line's); a
+// dragging one moves every call, from x, y at the start to x2, y2 at the last step of the hold
+static void script_touch(ScriptEv *e, int i, uint64_t now, uint64_t fr) {
+    int on = now >= e->at && now < e->at + e->hold, drag = e->x2 != e->x || e->y2 != e->y;
+    if (on == e->touching && !(on && drag)) return;
+    e->touching = on;
+    float t = e->hold > 1 && on ? (float)(now - e->at) / (float)(e->hold - 1) : 0;
+    input_touch_event(0x5c000000u + (uint64_t)i, on, (float)e->x + t * (float)(e->x2 - e->x),
+                      (float)e->y + t * (float)(e->y2 - e->y));
+    if (on && !e->logged++) rt_log("input: script frame %llu: %s", (unsigned long long)fr, e->text);
+}
+
+// A MOUSE line: its motion added once at its frame, for whoever asks next
+static float mouse_x, mouse_y;   // script_lock
+static void script_mouse(ScriptEv *e, uint64_t now, uint64_t fr) {
+    if (now < e->at || e->logged) return;
+    e->logged = 1;
+    mouse_x += (float)e->x, mouse_y += (float)e->y;
+    rt_log("input: script frame %llu: %s", (unsigned long long)fr, e->text);
+}
+
+int script_mouse_take(float *dx, float *dy) {
+    plat_mutex_lock(&script_lock);
+    *dx = mouse_x, *dy = mouse_y;
+    mouse_x = mouse_y = 0;
+    plat_mutex_unlock(&script_lock);
+    return *dx || *dy;
+}
+
 static void script_apply_locked(uint64_t *b, int32_t sl[2], int32_t sr[2], int player) {
-    if (!script_n || seqwatch_hold()) return;   // PW_SEQ_HOLD: e.g. no presses during the cup movie
+    if (!script_n || seqwatch_hold()) return;   // MKW_SEQ_HOLD: e.g. no presses during the cup movie
+    if (hacks_locked()) return;   // a plugin's lock (core/hacks/lock.c): no scripted input, nor MKW_CTL's
     uint64_t fr = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), tick = frame_step_ticks();
     int64_t w = frame_step_world_us();
     for (int i = 0; i < script_n; i++) {
         ScriptEv *e = &script_ev[i];
         if (e->player != player || e->node[0] || (e->timed ? w < 0 : script_mixed && w >= 0)) continue;
         uint64_t now = e->timed ? (uint64_t)w : tick;
+        if (e->stick == SCRIPT_TOUCH) {
+            script_touch(e, i, now, fr);
+            continue;
+        }
+        if (e->stick == SCRIPT_MOUSE) {
+            script_mouse(e, now, fr);
+            continue;
+        }
         if (now < e->at || (now >= e->at + e->hold && (e->logged || !e->timed))) continue;
         if (!e->logged) {
             e->logged = 1;
             if (e->timed) rt_log("input: script frame %llu at %.1f ms: %s", (unsigned long long)fr, w / 1000.0, e->text);
             else rt_log("input: script frame %llu tick %llu: %s", (unsigned long long)fr, (unsigned long long)tick, e->text);
         }
+        if (e->every && (now - e->at) % e->every < PULSE_TICKS) continue;   // the short release, then held again
         if (e->stick) { int32_t *s = e->stick == 1 ? sl : sr; s[0] = e->x; s[1] = e->y; }
         else *b |= 1ull << e->bit;
     }
 }
 
-// PW_INPUT_RECORD=<file>: writes the merged input as PW_INPUT_SCRIPT lines, one per button press and per stick
+// MKW_INPUT_RECORD=<file>: writes the merged input as MKW_INPUT_SCRIPT lines, one per button press and per stick
 // segment, so a played session replays as a script. A stick segment ends when an axis moves by more than REC_STICK_STEP.
 // An event that begins on the world clock is written timed ("@<ms>", hold in ms), one before it in ticks
 // (frame_step_ticks). When the world clock starts, held buttons and sticks are cut there and go on as timed events.
@@ -260,11 +323,11 @@ static void rec_flush_all(void) {
 
 void rec_apply(uint64_t b, const int32_t sl[2], const int32_t sr[2]) {
     if (!rec_state) {
-        const char *path = cfg_get("PW_INPUT_RECORD");   // no default: not recording when unset
+        const char *path = cfg_get("MKW_INPUT_RECORD");   // no default: not recording when unset
         rec = path && *path ? fopen(path, "w") : NULL;
         rec_state = rec ? 1 : -1;
-        if (path && *path && !rec) rt_log("input: cannot open PW_INPUT_RECORD %s", path);
-        if (rec) { fprintf(rec, "# Recorded input (PW_INPUT_RECORD); frame = 60 Hz ticks of game time, @ms = world clock.\n"); atexit(rec_flush_all);
+        if (path && *path && !rec) rt_log("input: cannot open MKW_INPUT_RECORD %s", path);
+        if (rec) { fprintf(rec, "# Recorded input (MKW_INPUT_RECORD); frame = 60 Hz ticks of game time, @ms = world clock.\n"); atexit(rec_flush_all);
                    rt_log("input: recording to %s", path); }
     }
     if (rec_state != 1) return;

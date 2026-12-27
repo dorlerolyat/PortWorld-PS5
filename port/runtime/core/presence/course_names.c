@@ -116,7 +116,7 @@ static void load(void *arg) {
         uint64_t size = 0;
         uint8_t *d = romfs_read_whole(folders[i], &size);
         if (d) read_sarc(d, (size_t)size);
-        plat_flex_free(d);
+        free(d);
     }
 }
 

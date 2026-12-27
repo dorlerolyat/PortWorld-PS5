@@ -1,4 +1,4 @@
-// nn::oe functions MKW imports beyond ov_system.c's.
+// nn::oe functions MKW imports that totk-pc-recomp does not replace (ov_system.c has the rest).
 #include <string.h>
 
 #include "host.h"
@@ -16,7 +16,7 @@ static void ov_display_version(Cpu *c) {
     memcpy(out, v, strlen(v) < 15 ? strlen(v) : 15);
 }
 
-// int nn::oe::GetCurrentGraphicsScale(): 10, 20 or 30; 10 until the scale is measured.
+// int nn::oe::GetCurrentGraphicsScale(): 10, 20 or 30 (eden-nx2 NX2_NOTES.md row 15); 10 until the scale is measured.
 static void ov_graphics_scale(Cpu *c) { ret_x(c, 10); }
 
 // Exit-request sections, server maintenance overlay, scale-change notifications: nothing for a host process to do.

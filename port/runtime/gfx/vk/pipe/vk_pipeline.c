@@ -2,12 +2,12 @@
 // collects NVN state into a VkPipeState and asks for the pipeline of each draw; this file maps that state to Vulkan,
 // numbers the descriptor bindings and keeps the caches.
 //
-// Binding model. The shader translator's SPIR-V back end decorates every resource of a
+// Binding model. The translator (tools/xlate/Program.cs, Ryujinx 1.3.2's SPIR-V back end) decorates every resource of a
 // shader with DescriptorSet 0 and numbers the bindings of each shader from 1 in the order it meets them (Accessor
-// Create*Binding); binding 0 is the support buffer (ResourceManager: SupportBuffer.Binding, a std140 uniform
+// Create*Binding); binding 0 is Ryujinx's support buffer (ResourceManager: SupportBuffer.Binding, a std140 uniform
 // buffer every shader declares). The numbering is per shader, so the vertex and fragment stages of one program collide.
 // The scheme here:
-//   - one descriptor set, set 0, per pipeline; no push constants (the translated SPIR-V uses none);
+//   - one descriptor set, set 0, per pipeline; no push constants (Ryujinx's SPIR-V uses none);
 //   - binding 0: the support buffer, one uniform buffer shared by all stages of the pipeline;
 //   - vertex stage: its own bindings 1..n unchanged; fragment stage: its bindings b >= 1 move to b + n (the SPIR-V
 //     Binding decorations are rewritten when the module is created); compute: its own bindings;
@@ -17,7 +17,7 @@
 //   - set 0 is a push-descriptor set (VK_KHR_push_descriptor) when its descriptors fit maxPushDescriptors (32 on the RX
 //     9070; a pipeline layout may hold one push set only, which rules out a set per stage); larger ones (a vertex and a
 //     fragment stage near the census maxima of 15 and 27) are ordinary sets the replay allocates (VkPipeInfo.push 0).
-// A fixed layout per stage combination (the translator's own back end: a binding per constant buffer, storage buffer, texture
+// A fixed layout per stage combination (Ryujinx's own back end: a binding per constant buffer, storage buffer, texture
 // and image slot per stage) would hold about 150 descriptors and could never be pushed, so layouts are made per distinct
 // binding list and shared by every pipeline with that list; VkPipeInfo.bindings tells the replay which NVN slot feeds
 // each binding.
@@ -33,9 +33,16 @@
 // binding strides only); and, where VK_EXT_extended_dynamic_state3 offers them, depth clamp, polygon mode, blend enables,
 // equations, write masks and alpha to coverage. The key holds the rest: shaders, target formats, sample count, topology
 // class, depth clip mode, logic op and what is not dynamic on the GPU. The VkPipelineCache persists to
-// pipeline-cache.bin next to mkw (PW_PIPELINE_CACHE overrides the path).
+// pipeline-cache.bin next to mkw (MKW_PIPELINE_CACHE overrides the path), what later runs built beside it in
+// pipeline-cache-new.bin, with their index (vk_pipe_cache.c).
 //
-// Copyright (c) 2026 Peiikai; Copyright (c) 2026 jhaizhou; Copyright (c) Ryujinx Team and Contributors. MIT License.
+// Provenance: the NVN -> Vulkan enum mappings (blend factors and equations, compare functions, stencil ops), the vertex
+// format table with its 3-component fallback and the pipeline cache file handling follow LAS Recomp
+// runtime/nvn/vulkan/exec.c and device.c @ da35b83a (MIT, Copyright (c) 2026 Peiikai); the pipeline state the key holds
+// (program, target formats, blend and write masks, vertex layout, sample count) and the varying fix-up follow
+// MacNativeGames games/totk/third_party/d2r_gfx/gfx/nvn/nvn_mtl.m pso_key_fill / pso_desc / msl_varyings and its vfmt
+// table @ b75be8cf (MIT, Copyright (c) 2026 jhaizhou); the binding conventions are those of Ryujinx's shader translator
+// (MIT, tools/vendor/ryujinx).
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -68,54 +75,12 @@ uint64_t pipe_fnv(uint64_t h, const void *p, size_t n) {
 // than the lookup. Only the in-memory table uses it; the key file keeps fnv.
 uint64_t key_hash(const void *k, size_t n) { return nvn_hm_hash(k, (uint32_t)n); }
 
-// The cache file lives in the selected game folder, so every installation (the main build and each private fork) has its own:
-// forks that shared build\v121's cache broke each other's runs (2026-10-22).
-static void cache_path_init(void) {
-    const char *cfg_path = cfg_get("PW_PIPELINE_CACHE");
-    if (cfg_path && *cfg_path && strlen(cfg_path) < sizeof P.cache_path) {
-        strcpy(P.cache_path, cfg_path);
-        return;
-    }
-    P.cache_path[0] = 0;
-    snprintf(P.cache_path, sizeof P.cache_path, "%s/pipeline-cache.bin", cfg_game_dir());
-}
-
-// The cache's own leftovers: a run killed while saving it leaves a full-size temporary file (plat_file_write_atomic).
-static void cache_tmp_cleanup(void) {
-    int n = P.cache_path[0] ? plat_file_atomic_cleanup(P.cache_path) : 0;
-    if (n) rt_log("vk_pipeline: deleted %d unfinished cache writes of ended runs", n);
-}
-
-// Cache data whose header names another device or driver is dropped before Vulkan sees it.
-static void cache_load(VkCtx *c) {
-    cache_path_init();
-    cache_tmp_cleanup();
-    void *data = NULL;
-    size_t size = 0;
-    FILE *f = P.cache_path[0] ? fopen(P.cache_path, "rb") : NULL;
-    if (f) {
-        fseek(f, 0, SEEK_END);
-        long len = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        if (len > (long)sizeof(VkPipelineCacheHeaderVersionOne) && (data = malloc((size_t)len)) &&
-            fread(data, 1, (size_t)len, f) == (size_t)len)
-            size = (size_t)len;
-        fclose(f);
-        VkPipelineCacheHeaderVersionOne h;
-        if (size) memcpy(&h, data, sizeof h);
-        if (size && (h.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE || h.vendorID != c->props.vendorID ||
-                     h.deviceID != c->props.deviceID || memcmp(h.pipelineCacheUUID, c->props.pipelineCacheUUID, VK_UUID_SIZE))) {
-            rt_log("vk_pipeline: %s was written by another device or driver; starting empty", P.cache_path);
-            size = 0;
-        }
-    }
-    VkPipelineCacheCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = size,
-                                    .pInitialData = size ? data : NULL};
-    if (vkCreatePipelineCache(c->device, &ci, NULL, &P.cache) != VK_SUCCESS) {
-        ci.initialDataSize = 0, ci.pInitialData = NULL;
-        if (vkCreatePipelineCache(c->device, &ci, NULL, &P.cache) != VK_SUCCESS) P.cache = VK_NULL_HANDLE;
-    }
-    free(data);
+uint32_t vk_compute_shared_limit(void) {
+    const VkCtx *c = vk_ctx();
+    uint32_t limit = c ? c->props.limits.maxComputeSharedMemorySize : 16384;
+    const char *sl = cfg_get("MKW_VK_SHARED_LIMIT");
+    uint32_t requested = sl ? (uint32_t)atoi(sl) : 0;
+    return requested && requested < limit ? requested : limit;
 }
 
 int ensure_init(void) {
@@ -132,28 +97,27 @@ int ensure_init(void) {
     VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &pd};
     vkGetPhysicalDeviceProperties2(c->phys, &p2);
     P.max_push = pd.maxPushDescriptors;
-    // PW_DRAW_CACHE=1: descriptor sets are kept across frames by their contents (vk_exec_dcache.c). A frame binds
+    // MKW_DRAW_CACHE=1: descriptor sets are kept across frames by their contents (vk_exec_dcache.c). A frame binds
     // the same descriptors as the last one but for its uniform blocks' addresses (recdiff.py), so uniform buffers are
     // dynamic and their offsets go with the bind; sets are allocated, as push sets cannot be kept.
-    P.draw_cache = cfg_get("PW_DRAW_CACHE") && atoi(cfg_get("PW_DRAW_CACHE"));
+    P.draw_cache = cfg_get("MKW_DRAW_CACHE") && atoi(cfg_get("MKW_DRAW_CACHE"));
     P.max_dyn_ubo = p2.properties.limits.maxDescriptorSetUniformBuffersDynamic;
-    // PW_VK_SHARED_LIMIT=<bytes>: less workgroup memory than the device has, to check spirv_clamp_shared's cut and
+    // MKW_VK_SHARED_LIMIT=<bytes>: less workgroup memory than the device has, to check spirv_clamp_shared's cut and
     // wrap on a desktop GPU as on Adreno 7xx's 32 KiB
     uint32_t sdev = p2.properties.limits.maxComputeSharedMemorySize;
-    const char *sl = cfg_get("PW_VK_SHARED_LIMIT");
-    P.smem_limit = sl && *sl && (uint32_t)atoi(sl) && (uint32_t)atoi(sl) < sdev ? (uint32_t)atoi(sl) : sdev;
+    P.smem_limit = vk_compute_shared_limit();
     if (P.smem_limit != sdev)
-        rt_log("vk_pipeline: workgroup memory limited to %u bytes (PW_VK_SHARED_LIMIT; the device has %u)", P.smem_limit,
+        rt_log("vk_pipeline: workgroup memory limited to %u bytes (MKW_VK_SHARED_LIMIT; the device has %u)", P.smem_limit,
                sdev);
     if (P.draw_cache)
-        rt_log("vk_pipeline: draw cache on (PW_DRAW_CACHE): sets kept across frames, up to %u dynamic uniform buffers "
+        rt_log("vk_pipeline: draw cache on (MKW_DRAW_CACHE): sets kept across frames, up to %u dynamic uniform buffers "
                "a layout", P.max_dyn_ubo);
     P.indep = vk_caps.gpl;
     P.gpl = vk_caps.gpl;
     rt_log(P.gpl ? "vk_pipeline: graphics pipeline library on: a draw whose pipeline is building gets a fast-linked one, "
                    "the optimised build replaces it when done"
                  : "vk_pipeline: graphics pipeline library off: draws wait for or skip pipelines that are building");
-    const char *ps = cfg_get("PW_PUSH_STAGE"), *vo = cfg_get("PW_VS_OUTS");
+    const char *ps = cfg_get("MKW_PUSH_STAGE"), *vo = cfg_get("MKW_VS_OUTS");
     P.push_stage = ps && !strcmp(ps, "fs") ? GFX_STAGE_FS : GFX_STAGE_VS;
     P.vs_outs_all = vo && !strcmp(vo, "all");
     if (P.indep) rt_log("vk_pipeline: stage-independent layouts: vertex set 0, fragment set 1, %s set pushed; vertex outputs: %s",
@@ -173,7 +137,7 @@ int ensure_init(void) {
         VkPhysicalDeviceVulkan13Properties p13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
         VkPhysicalDeviceProperties2 q2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &p13};
         vkGetPhysicalDeviceProperties2(c->phys, &q2);
-        P.sg32_stages = vk_caps.sg_pin_stages;   // vk_caps.c: 32 unless PW_VK_SUBGROUP; 0 without the pin
+        P.sg32_stages = vk_caps.sg_pin_stages;   // vk_caps.c: 32 unless MKW_VK_SUBGROUP; 0 without the pin
         rt_log("vk_pipeline: subgroup size %u-%u, requiredSubgroupSizeStages %#x, pinning %u on %#x", p13.minSubgroupSize,
                p13.maxSubgroupSize, (unsigned)p13.requiredSubgroupSizeStages, vk_caps.sg_size, (unsigned)P.sg32_stages);
     }
@@ -185,9 +149,9 @@ int ensure_init(void) {
     PROC(push, "vkCmdPushDescriptorSetKHR");
     // Descriptor update templates (core 1.1; the push variant comes with VK_KHR_push_descriptor on 1.1): the driver
     // walks a layout prepared when the layout is made instead of parsing write structs every draw (DXVK does so for the
-    // same reason). PW_DESC_TEMPLATE=0 keeps the write structs.
-    if (!cfg_bool("PW_DESC_TEMPLATE")) {
-        rt_log("vk_pipeline: descriptor update templates off (PW_DESC_TEMPLATE=0)");
+    // same reason). MKW_DESC_TEMPLATE=0 keeps the write structs.
+    if (!cfg_bool("MKW_DESC_TEMPLATE")) {
+        rt_log("vk_pipeline: descriptor update templates off (MKW_DESC_TEMPLATE=0)");
     } else if (c->props.apiVersion >= VK_API_VERSION_1_1 && PROC(tpl_create, "vkCreateDescriptorUpdateTemplate") &&
                PROC(tpl_destroy, "vkDestroyDescriptorUpdateTemplate") && PROC(tpl_update, "vkUpdateDescriptorSetWithTemplate")) {
         P.tpl = 1;
@@ -196,25 +160,24 @@ int ensure_init(void) {
     } else {
         rt_log("vk_pipeline: descriptor update templates unavailable: sets are written with write structs");
     }
-    // PW_VK_DYN_VERTEX=0/1 forces dynamic vertex input off or on. Default off on Intel's frozen Windows driver for its
-    // older integrated GPUs (UHD 630, Ice Lake: Vulkan 1.3.215 and older), which draws nothing with it; it is
-    // turned off there.
-    const char *dv = cfg_get("PW_VK_DYN_VERTEX");   // no fixed default: it depends on the GPU, see above
-    int intel_legacy = c->props.vendorID == 0x8086 && c->props.apiVersion <= VK_MAKE_API_VERSION(0, 1, 3, 215);
+    // MKW_VK_DYN_VERTEX=0/1 forces dynamic vertex input off or on. Default off on Intel's frozen Windows driver
+    // (vk_intel_frozen), which draws nothing with it; LAS Recomp turns it off there for the same reason.
+    const char *dv = cfg_get("MKW_VK_DYN_VERTEX");   // no fixed default: it depends on the GPU, see above
+    int intel_legacy = vk_intel_frozen(&c->props);
     int dv_on = dv && *dv ? strcmp(dv, "0") != 0 : !intel_legacy;
     P.dyn_vi = dv_on && c->has_vertex_input_dynamic_state && PROC(set_vi, "vkCmdSetVertexInputEXT");
     if (!dv_on && c->has_vertex_input_dynamic_state)
-        rt_log("vk_pipeline: dynamic vertex input off (%s)", dv && *dv ? "PW_VK_DYN_VERTEX=0" : "Intel's older Windows driver draws nothing with it");
+        rt_log("vk_pipeline: dynamic vertex input off (%s)", dv && *dv ? "MKW_VK_DYN_VERTEX=0" : "Intel's older Windows driver draws nothing with it");
     // Ellesmere's legacy AMD Windows driver stipples transparent UI with dynamic alpha-to-coverage, even when the
     // command sets it false. On RX 570, baking only this state fixes the character-select capture (zero VVL errors,
     // byte-identical to baking all optional EDS3 states). Keep a2c in the pipeline key: enabled coverage still works.
-    // PW_VK_DYN_A2C=0/1 selects static/dynamic explicitly, including testing a newer driver.
+    // MKW_VK_DYN_A2C=0/1 selects static/dynamic explicitly, including testing a newer driver.
     int legacy_a2c = 0;
 #ifdef _WIN32
-    legacy_a2c = c->props.vendorID == 0x1002 && c->props.deviceID == 0x67df &&
-                 vk_caps.driver_id == VK_DRIVER_ID_AMD_PROPRIETARY;
+    // The whole family runs that driver: the RX 580 2048SP (0x6fdf, the same 2.0.279) has the mesh too (#1045)
+    legacy_a2c = vk_amd_polaris(&c->props) && vk_caps.driver_id == VK_DRIVER_ID_AMD_PROPRIETARY;
 #endif
-    const char *da = cfg_get("PW_VK_DYN_A2C");
+    const char *da = cfg_get("MKW_VK_DYN_A2C");
     int da_on = da && *da ? strcmp(da, "0") != 0 : !legacy_a2c;
     if (c->has_eds3) {
         P.dyn_clamp = e3.extendedDynamicState3DepthClampEnable && P.f_depth_clamp && PROC(set_clamp, "vkCmdSetDepthClampEnableEXT");
@@ -225,8 +188,14 @@ int ensure_init(void) {
         P.dyn_a2c = da_on && e3.extendedDynamicState3AlphaToCoverageEnable && PROC(set_a2c, "vkCmdSetAlphaToCoverageEnableEXT");
         if (!da_on && e3.extendedDynamicState3AlphaToCoverageEnable)
             rt_log("vk_pipeline: alpha-to-coverage baked into pipelines (%s)",
-                   da && *da ? "PW_VK_DYN_A2C=0" : "AMD Ellesmere Windows driver");
+                   da && *da ? "MKW_VK_DYN_A2C=0" : "AMD Ellesmere Windows driver");
     }
+    // A pipeline with the feedback flag cannot be linked from the prewarm's libraries (gpl_link): on a new install the
+    // draws that sample their own depth target, ~3 % of the game's pipelines, were left out while each was compiled in
+    // the race (388 draws in a cup on a GTX 1050 Ti). Set per draw, they share the others' pipelines.
+    // MKW_VK_DYN_FEEDBACK=0 keeps the flag in the pipeline.
+    const char *df = cfg_get("MKW_VK_DYN_FEEDBACK");
+    P.dyn_fbl = c->has_dyn_feedback && !(df && !strcmp(df, "0")) && PROC(set_fbl, "vkCmdSetAttachmentFeedbackLoopEnableEXT");
 #undef PROC
     static const VkDynamicState core[] = {
         VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT, VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT, VK_DYNAMIC_STATE_DEPTH_BIAS,
@@ -245,10 +214,11 @@ int ensure_init(void) {
     if (P.dyn_blend_eq) P.dyn[P.n_dyn++] = VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT;
     if (P.dyn_wmask) P.dyn[P.n_dyn++] = VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT;
     if (P.dyn_a2c) P.dyn[P.n_dyn++] = VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT;
+    if (P.dyn_fbl) P.dyn[P.n_dyn++] = VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT;
     cache_load(c);
     rt_log("vk_pipeline: max push descriptors %u; dynamic vertex input %d, depth clamp %d, polygon mode %d, blend enable %d, "
-           "blend equation %d, write mask %d, alpha to coverage %d; cache %s",
-           P.max_push, P.dyn_vi, P.dyn_clamp, P.dyn_poly, P.dyn_blend_en, P.dyn_blend_eq, P.dyn_wmask, P.dyn_a2c,
+           "blend equation %d, write mask %d, alpha to coverage %d, feedback loop %d; cache %s",
+           P.max_push, P.dyn_vi, P.dyn_clamp, P.dyn_poly, P.dyn_blend_en, P.dyn_blend_eq, P.dyn_wmask, P.dyn_a2c, P.dyn_fbl,
            P.cache_path[0] ? P.cache_path : "<memory only>");
     keys_open();
     plat_xchg32(&P.ready, 1);
@@ -257,7 +227,7 @@ int ensure_init(void) {
     return 1;
 }
 
-// ---- NVN -> Vulkan mappings (blend_factor, blend_op, compare_fn, stencil_op)
+// ---- NVN -> Vulkan mappings (LAS Recomp exec.c blend_factor, blend_op, compare_fn, stencil_op)
 
 static VkBlendFactor blend_factor(unsigned f) {
     switch (f) {
@@ -342,7 +312,7 @@ static VkFormatFeatureFlags format_features(VkFormat f, int optimal) {
     static uint8_t have[2][256];
     VkCtx *c = vk_ctx();
     if (!c) return 0;
-    // PW_REPLAY_PAR's chunk threads look formats up at once: known is written before have is published
+    // MKW_REPLAY_PAR's chunk threads look formats up at once: known is written before have is published
     if ((unsigned)f < 256 && __atomic_load_n(&have[optimal][f], __ATOMIC_ACQUIRE)) return known[optimal][f];
     VkFormatProperties p;
     vkGetPhysicalDeviceFormatProperties(c->phys, f, &p);
@@ -351,7 +321,7 @@ static VkFormatFeatureFlags format_features(VkFormat f, int optimal) {
     return r;
 }
 
-// Vertex attribute formats by NVNformat (vertex_format, with the Switch 1 additions).
+// Vertex attribute formats by NVNformat (LAS Recomp exec.c vertex_format; MNG nvn_mtl.m vfmt for the Switch 1 additions).
 typedef struct { VkFormat vk; uint8_t type; } VtxFmt;
 #define F(v) {VK_FORMAT_##v, GFX_TYPE_FLOAT}
 #define U(v) {VK_FORMAT_##v, GFX_TYPE_UINT}
@@ -456,10 +426,10 @@ void vk_pipe_state_defaults(VkPipeState *s) {
 
 // The colour targets' types: the fragment shader writes raw bits through float outputs, as SM86 does, and a float
 // output into a UINT/SINT target is undefined in Vulkan (the race's mesh draws into R8_UINT, issue #64 on Intel Arc).
-// PW_INT_OUTPUTS=0 keeps the float outputs (to compare).
+// MKW_INT_OUTPUTS=0 keeps the float outputs (to compare).
 void vk_pipeline_answers(const VkPipeState *s, int stage, GfxShaderAnswers *a) {
     static int outs = -1;
-    if (outs < 0) outs = !cfg_get("PW_INT_OUTPUTS") || strcmp(cfg_get("PW_INT_OUTPUTS"), "0") != 0;
+    if (outs < 0) outs = !cfg_get("MKW_INT_OUTPUTS") || strcmp(cfg_get("MKW_INT_OUTPUTS"), "0") != 0;
     if (stage == GFX_STAGE_FS) {
         for (int i = 0; outs && i < 8; i++)
             if (s->color_fmt[i]) a->out_type[i] = (uint8_t)vk_format_numeric(target_format(s->color_fmt[i], NULL, NULL));
@@ -491,12 +461,13 @@ void vertex_input(const VkPipeState *s, VtxInput *v) {
     int zero = 0;
     memset(v, 0, sizeof *v);
     if (gfx_shader_is_mesh_cs_vs(s->vs)) {   // task/mesh as compute: the vertices its mesh pass wrote, one buffer
+        uint32_t stride = s->vstream[0].stride ? s->vstream[0].stride : MESH_CS_VWORDS * 4;
         for (uint32_t l = 0; l < MESH_CS_VWORDS / 4; l++)
             v->a[v->n_attr++] = (VkVertexInputAttributeDescription2EXT){
                 .sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, .location = l, .binding = 0,
-                .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = 16 * l};
+                .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = 16 * l < stride ? 16 * l : 0};
         v->b[v->n_bind++] = (VkVertexInputBindingDescription2EXT){
-            .sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, .binding = 0, .stride = MESH_CS_VWORDS * 4,
+            .sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, .binding = 0, .stride = stride,
             .inputRate = VK_VERTEX_INPUT_RATE_VERTEX, .divisor = 1};
         return;
     }
@@ -530,6 +501,7 @@ void vertex_input(const VkPipeState *s, VtxInput *v) {
             .stride = 0, .inputRate = VK_VERTEX_INPUT_RATE_VERTEX, .divisor = 1};
 }
 
+int vk_pipeline_clamp_dynamic(void) { return ensure_init() && P.dyn_clamp; }
 int vk_pipeline_vertex_input_dynamic(void) { return ensure_init() && P.dyn_vi; }
 
 PFN_vkCmdPushDescriptorSetKHR vk_pipeline_push_fn(void) { return ensure_init() ? P.push : NULL; }
@@ -568,6 +540,26 @@ VkShaderModule make_module(const uint32_t *w, uint64_t words) {
     return r == VK_SUCCESS ? m : VK_NULL_HANDLE;
 }
 
+int depth_convert(int minus_w, const GfxShader *sh, const uint32_t **code, uint64_t *words, uint32_t **owned) {
+    if (!minus_w || vk_ctx()->has_depth_clip_control) return 0;
+    uint64_t n = 0;
+    uint32_t *d = spirv_depth_minus_w(*code, *words, &n);
+    if (!d) {
+        const uint8_t *id = gfx_shader_key(sh);
+        rt_log("vk_pipeline: shader %02x%02x%02x%02x%02x%02x%02x%02x: its -1..1 depth cannot be converted (no "
+               "VK_EXT_depth_clip_control): no pipeline", id ? id[0] : 0, id ? id[1] : 0, id ? id[2] : 0,
+               id ? id[3] : 0, id ? id[4] : 0, id ? id[5] : 0, id ? id[6] : 0, id ? id[7] : 0);
+        return -1;
+    }
+    free(*owned);
+    *owned = d, *code = d, *words = n;
+    return 1;
+}
+
+const void *depth_clip_next(const VkPipelineViewportDepthClipControlCreateInfoEXT *clip) {
+    return vk_ctx()->has_depth_clip_control ? clip : NULL;
+}
+
 // ---- pipeline cache table
 
 Pipe *pipe_find(const void *key, size_t size, uint64_t h) {
@@ -592,6 +584,8 @@ Pipe *pipe_add(const void *key, size_t size, uint64_t h, VkPipeline pipeline, co
     p->info.set_layout1 = l ? l->set1 : VK_NULL_HANDLE;
     p->info.push1 = l ? l->push1 : 0;
     p->info.n_sets = l && l->set1 ? 2 : 1;
+    p->info.pc_stages = l ? l->pc_stages : 0;
+    p->info.bl = l && B ? B->bl : 0;   // 1 banks and buffers by row, 2 textures by index too
     if (l) p->info.tpl[0] = l->tpl[0], p->info.tpl[1] = l->tpl[1];
     p->lay = l;
     Pipe **head = &pipes[h % PIPE_BUCKETS];
@@ -633,8 +627,8 @@ static int uses_src1(const VkPipeState *s) {
 }
 
 // Colour write mask of target i: NVN's channel mask, zero for a target outside the fragment shader's output map (SPH
-// omap). Maxwell leaves such a target untouched (targets the fragment shader does not
-// write); Vulkan writes undefined values, and on AMD they lit grass in front of Link as flat lime. Zeros are wrong
+// omap). Maxwell leaves such a target untouched (nxnative 04-graphics.md, "Targets the fragment shader does not
+// write"); Vulkan writes undefined values, and on AMD they lit grass in front of Link as flat lime. Zeros are wrong
 // too: TotK's half-res transparency pass binds its linear depth (R32F) as target 7, samples it in the same draws and
 // writes only targets 0-2, 4 and 5; zeroed, the depth that later passes rebuild from it was 0 in tiles, and the fog
 // over distant geometry showed rectangles of clear sky.
@@ -662,7 +656,7 @@ void gkey_fill(const VkPipeState *s, GKey *k) {
     k->topo_class = k->meshp ? 2 : (uint8_t)topology_class(vk_pipeline_topology(s->prim));
     k->minus_w = s->depth_minus_w != 0;
     k->dsb = s->fs && P.f_dual_src && uses_src1(s);
-    k->fbl = s->fs ? s->feedback : 0;
+    if (!P.dyn_fbl) k->fbl = s->fs ? s->feedback : 0;
     if (s->fs && s->color.alpha_func && s->color.alpha_func != NVN_ALPHA_FUNC_ALWAYS)
         k->alpha_func = (uint8_t)(s->color.alpha_func - NVN_ALPHA_FUNC_NEVER + VK_COMPARE_OP_NEVER + 1);
     if (!P.dyn_clamp) k->clamp = s->depth_clamp && P.f_depth_clamp;
@@ -716,10 +710,10 @@ uint32_t vs_union_missing(const VkPipeState *s, GfxShaderIo fin[32]) {
     return missing;
 }
 
-// PW_FS_SOLID=<hash>[,<hash>...] (diagnosis): fragment shaders with that SPIR-V hash (the dump's sh_<hash>, FNV-1a
+// MKW_FS_SOLID=<hash>[,<hash>...] (diagnosis): fragment shaders with that SPIR-V hash (the dump's sh_<hash>, FNV-1a
 // of the module's bytes) are replaced by solid.frag, which writes magenta; "all" replaces every fragment shader.
 static int solid_fs(const GfxShader *fs) {
-    const char *e = cfg_get("PW_FS_SOLID");
+    const char *e = cfg_get("MKW_FS_SOLID");
     if (!e || !*e || !fs) return 0;
     if (!strcmp(e, "all")) return 1;
     uint64_t words = 0, h = 0xcbf29ce484222325ull;
@@ -754,12 +748,15 @@ static VkPipeline create_mesh(const VkPipeState *s, const GKey *k, const Layout 
     const uint32_t offs[3] = {0, mesh_off, fs_off};
     for (int i = 0; i < 3; i++) {
         if (!sh[i]) continue;
-        uint64_t w;
-        const uint32_t *code = gfx_shader_spirv(sh[i], &w);
-        uint32_t *moved = offs[i] ? spirv_rebind(code, w, offs[i]) : NULL;
-        if (offs[i] && !moved) goto out;
-        mods[i] = make_module(moved ? moved : code, w);   // same length
-        free(moved);
+        uint64_t w, mw;
+        const uint32_t *code = gfx_shader_spirv(sh[i], &w), *mcode = code;   // mcode: converted for -1..1 depth
+        uint32_t *conv = NULL;
+        mw = w;
+        if (i == 1 && depth_convert(k->minus_w, sh[i], &mcode, &mw, &conv) < 0) goto out;
+        uint32_t *moved = offs[i] ? spirv_rebind(mcode, mw, offs[i]) : NULL;
+        if (offs[i] && !moved) { free(conv); goto out; }
+        mods[i] = make_module(moved ? moved : mcode, mw);   // same length
+        free(moved), free(conv);
         if (!mods[i]) goto out;
         st[n] = (VkPipelineShaderStageCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                                                   .stage = bits[i], .module = mods[i], .pName = "main"};
@@ -775,7 +772,8 @@ static VkPipeline create_mesh(const VkPipeState *s, const GKey *k, const Layout 
                 dyn[n_dyn++] = P.dyn[i];
     VkPipelineViewportDepthClipControlCreateInfoEXT clip = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT,
                                                             .negativeOneToOne = k->minus_w};
-    VkPipelineViewportStateCreateInfo vp = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .pNext = &clip};
+    VkPipelineViewportStateCreateInfo vp = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+                                            .pNext = depth_clip_next(&clip)};
     VkPipelineRasterizationProvokingVertexStateCreateInfoEXT pvs = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT,
         .provokingVertexMode = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT};
@@ -810,9 +808,17 @@ static VkPipeline create_mesh(const VkPipeState *s, const GKey *k, const Layout 
                                        .stageCount = n, .pStages = st, .pViewportState = &vp, .pRasterizationState = &rs,
                                        .pMultisampleState = &ms, .pDepthStencilState = &ds, .pColorBlendState = &cb,
                                        .pDynamicState = &dy, .layout = l->layout};
+    VkPipelineCreationFeedbackCreateInfo fci;
+    VkPipelineCreationFeedback fb;
+    pi.pNext = cache_feedback(&fci, &fb, pi.pNext);
+    VkPipelineFragmentShadingRateStateCreateInfoKHR rate;
+    pipeline_rate(&pi, &rate);
+    uint64_t cid = cache_id_gkey(k);
+    VkPipelineCache pc = cache_for(cid);
     uint64_t p0 = perf_begin();
-    VkResult r = vkCreateGraphicsPipelines(P.device, P.cache, 1, &pi, NULL, &pipe);
+    VkResult r = vkCreateGraphicsPipelines(P.device, pc, 1, &pi, NULL, &pipe);
     perf_end(PERF_PIPE, p0);
+    if (r == VK_SUCCESS) cache_built(cid, pc, &fb);
     if (r != VK_SUCCESS) {
         rt_log("vk_pipeline: mesh pipeline creation failed (%d)", (int)r);
         pipe = VK_NULL_HANDLE;
@@ -826,12 +832,12 @@ out:
     return pipe;
 }
 
-// PW_SPEC_ISA=KEY,KEY (with PW_SPEC_STATS=1): the driver's internal representations (RADV: NIR, ACO IR and the final
+// MKW_SPEC_ISA=KEY,KEY (with MKW_SPEC_STATS=1): the driver's internal representations (RADV: NIR, ACO IR and the final
 // RDNA assembly) of each executable whose pipeline has a shader key starting with one of those hex prefixes, to
 // build/isa/<vs>_<fs>_<executable>.txt: where a translated shader's instructions come from.
 static void log_isa(const VkPipelineExecutableInfoKHR *ei, const char *who, const char *exe) {
     static PFN_vkGetPipelineExecutableInternalRepresentationsKHR irs;
-    const char *keys = cfg_get("PW_SPEC_ISA");
+    const char *keys = cfg_get("MKW_SPEC_ISA");
     if (!keys || !*keys) return;
     int hit = 0;
     for (const char *k = keys; *k && !hit;) {
@@ -867,7 +873,7 @@ static void log_isa(const VkPipelineExecutableInfoKHR *ei, const char *who, cons
     for (uint32_t i = 0; i < nr; i++) free(ir[i].pData);
 }
 
-// PW_SPEC_STATS=1: one log line per executable of an optimised graphics pipeline with the driver's statistics
+// MKW_SPEC_STATS=1: one log line per executable of an optimised graphics pipeline with the driver's statistics
 // (RADV: instructions, VGPRs, SGPRs, ...) and the shaders' keys, each with the key of its generic shader when it is a
 // specialized variant (vk_spec.c): the variant and its generic pipeline compared on the same state. Compute pipelines
 // pass their shader as vs and none as fs (vk_pipe_keys.c compute_create).
@@ -916,15 +922,15 @@ void log_stats(VkPipeline pipe, const VkPipeState *s) {
     }
 }
 
-// PW_PIPE_STALL=<hex prefix>[:ms] (a test, never set for players): a pipeline or stage library build whose vertex or
+// MKW_PIPE_STALL=<hex prefix>[:ms] (a test, never set for players): a pipeline or stage library build whose vertex or
 // fragment shader key starts with the prefix sleeps ms (60000) before it starts, as a driver build that does not
-// return (issue #36). With PW_PIPE_SYNC=0 a capture replay shows what a waiting draw does then.
+// return (issue #36). With MKW_PIPE_SYNC=0 a capture replay shows what a waiting draw does then.
 void pipe_test_stall(const GfxShader *vs, const GfxShader *fs) {
     static char pre[65];
     static uint32_t ms;
     static int ready = -1;
     if (ready < 0) {
-        const char *e = cfg_get("PW_PIPE_STALL");
+        const char *e = cfg_get("MKW_PIPE_STALL");
         const char *c = e ? strchr(e, ':') : NULL;
         size_t n = e ? (c ? (size_t)(c - e) : strlen(e)) : 0;
         if (n >= sizeof pre) n = sizeof pre - 1;
@@ -940,7 +946,7 @@ void pipe_test_stall(const GfxShader *vs, const GfxShader *fs) {
         if (!id) continue;
         for (int j = 0; j < 32; j++) snprintf(hex + 2 * j, 3, "%02x", id[j]);
         if (strncmp(hex, pre, strlen(pre))) continue;
-        rt_log("vk_pipeline: PW_PIPE_STALL: a build with shader %.16s sleeps %u ms", hex, ms);
+        rt_log("vk_pipeline: MKW_PIPE_STALL: a build with shader %.16s sleeps %u ms", hex, ms);
         plat_sleep_ms(ms);
         return;
     }
@@ -997,13 +1003,14 @@ VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Layout *l,
             fcode = fpatched = r;
         }
         // A bound colour target outside the shader's output map gets write mask 0 (target_wmask)
-        if (fcode && solid_fs(s->fs)) {   // PW_FS_SOLID diagnosis
+        if (fcode && solid_fs(s->fs)) {   // MKW_FS_SOLID diagnosis
             free(fpatched), fpatched = NULL;
             fcode = solid_spv, fw = sizeof solid_spv / 4;
         }
         if (fcode) fm = make_module(fcode, fw);
     }
-    vm = make_module(vcode, vw);
+    int no_depth = depth_convert(k->minus_w, s->vs, &vcode, &vw, &vpatched) < 0;
+    vm = no_depth ? VK_NULL_HANDLE : make_module(vcode, vw);
     free(vpatched), free(fpatched);
     VkPipeline pipe = VK_NULL_HANDLE;
     if (!vm || (s->fs && !fm)) goto out;
@@ -1034,7 +1041,8 @@ VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Layout *l,
                                                  .topology = class_base[k->topo_class]};
     VkPipelineViewportDepthClipControlCreateInfoEXT clip = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT,
                                                             .negativeOneToOne = k->minus_w};
-    VkPipelineViewportStateCreateInfo vp = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .pNext = &clip};
+    VkPipelineViewportStateCreateInfo vp = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+                                            .pNext = depth_clip_next(&clip)};
     // NVN's default is the last vertex (SetProvokingVertexMode, nvn_ext.c); Vulkan's is the first.
     VkPipelineRasterizationProvokingVertexStateCreateInfoEXT pvs = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT,
@@ -1075,10 +1083,18 @@ VkPipeline create_graphics(const VkPipeState *s, const GKey *k, const Layout *l,
     if (k->fbl & 1) pi.flags |= VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
     if (k->fbl & 2) pi.flags |= VK_PIPELINE_CREATE_DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
     if (vk_ctx()->has_exec_stats) pi.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
-    if (vk_ctx()->has_exec_stats && cfg_get("PW_SPEC_ISA")) pi.flags |= VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
+    if (vk_ctx()->has_exec_stats && cfg_get("MKW_SPEC_ISA")) pi.flags |= VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR;
+    VkPipelineCreationFeedbackCreateInfo fci;
+    VkPipelineCreationFeedback fb;
+    pi.pNext = cache_feedback(&fci, &fb, pi.pNext);
+    VkPipelineFragmentShadingRateStateCreateInfoKHR rate;
+    pipeline_rate(&pi, &rate);
+    uint64_t cid = cache_id_gkey(k);
+    VkPipelineCache pc = cache_for(cid);
     uint64_t p0 = perf_begin();
-    VkResult r = vkCreateGraphicsPipelines(P.device, P.cache, 1, &pi, NULL, &pipe);
+    VkResult r = vkCreateGraphicsPipelines(P.device, pc, 1, &pi, NULL, &pipe);
     perf_end(PERF_PIPE, p0);   // counts on the render thread only, so background builds stay out of it
+    if (r == VK_SUCCESS) cache_built(cid, pc, &fb);
     if (r != VK_SUCCESS) {
         rt_log("vk_pipeline: vkCreateGraphicsPipelines failed (%d)", (int)r);
         pipe = VK_NULL_HANDLE;
@@ -1126,10 +1142,16 @@ static unsigned offset_enabled(const poly_st *pl) {
     return pl->offset_en >> mode & 1;
 }
 
+// VkPipeState.feedback as the aspects of vkCmdSetAttachmentFeedbackLoopEnableEXT.
+static VkImageAspectFlags feedback_aspects(const VkPipeState *s) {
+    unsigned f = s->fs ? s->feedback : 0;
+    return (f & 1 ? VK_IMAGE_ASPECT_COLOR_BIT : 0u) | (f & 2 ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
+}
+
 // last: the state this command buffer's dynamic state was set from (vk_exec_draw.c keeps it across pipeline binds, as
 // every graphics pipeline lists the same dynamic states, P.dyn); each vkCmdSet* is recorded only when its value
 // differs from what last gave. NULL: all of them. A race frame on the Steam Deck (1.8.0 Grand Prix, 2 659 draws) made
-// 19 643 of these calls, of which 1 385 changed a value (PW_DYN_CENSUS, a test build).
+// 19 643 of these calls, of which 1 385 changed a value (MKW_DYN_CENSUS, a test build).
 void vk_pipeline_set_dynamic(VkCommandBuffer cb, const VkPipeState *s, const VkPipeState *last) {
     if (!ensure_init()) return;
     // a task/mesh pipeline lists fewer dynamic states (create_mesh): binding one between two others leaves those
@@ -1139,8 +1161,8 @@ void vk_pipeline_set_dynamic(VkCommandBuffer cb, const VkPipeState *s, const VkP
     const ds_st *d = &s->ds, *ld = last ? &last->ds : NULL;
 #define CHANGED(cond) (!last || (cond))
     // The front face maps unchanged: TotK sets the upper-left window origin, and the y-flipped viewport (y_flip) puts
-    // NDC +y at row 0 as NVN does, so the framebuffer winding Vulkan tests is the one NVN tests (a lower-left
-    // origin would mirror it).
+    // NDC +y at row 0 as NVN does, so the framebuffer winding Vulkan tests is the one NVN tests (MacNativeGames passes
+    // it to Metal unchanged; LAS Recomp exec.c mirrors it only for the lower-left origin).
     int front_cw = pl->front == NVN_FRONT_FACE_CW;
     if (CHANGED((pl->cull & 3) != (lp->cull & 3)))
         vkCmdSetCullMode(cb, (VkCullModeFlags)(pl->cull & 3));   // NVN_FACE_* has VkCullModeFlagBits' values
@@ -1179,14 +1201,26 @@ void vk_pipeline_set_dynamic(VkCommandBuffer cb, const VkPipeState *s, const VkP
     if (P.dyn_poly && CHANGED(pl->mode != lp->mode)) rec_polygon_mode(P.set_poly, cb, polygon_mode(pl->mode));
     if (P.dyn_a2c && CHANGED((s->ms.a2c != 0) != (last->ms.a2c != 0)))
         rec_bool((PFN_vkCmdSetDepthClampEnableEXT)P.set_a2c, cb, s->ms.a2c != 0);   // the same signature
+    if (P.dyn_fbl && CHANGED(feedback_aspects(s) != feedback_aspects(last)))
+        rec_bool((PFN_vkCmdSetDepthClampEnableEXT)P.set_fbl, cb, feedback_aspects(s));   // the same signature: a uint32_t
     int n = target_count(s);
     if (!n) return;
+    // the last state's targets: a target it did not have was never set, so a count above its own sets them all.
+    // Skip building/comparing the per-target blend/mask arrays when every input blend_arrays() and target_wmask() read
+    // is unchanged (ln == n also guarantees uses_src1() sees the same active targets).
+    int ln = last ? target_count(last) : 0;
+    if (ln == n &&
+        (s->fs == last->fs ||
+         (s->fs && last->fs && gfx_shader_outputs(s->fs, NULL) == gfx_shader_outputs(last->fs, NULL))) &&
+        s->color.blend_en == last->color.blend_en &&
+        !memcmp(s->blend, last->blend, (size_t)n * sizeof s->blend[0]) &&
+        !memcmp(&s->chmask, &last->chmask, sizeof s->chmask) &&
+        !memcmp(s->color_fmt, last->color_fmt, (size_t)n * sizeof s->color_fmt[0]))
+        return;
     VkBool32 en[8];
     VkColorBlendEquationEXT eq[8];
     VkColorComponentFlags wm[8];
     blend_arrays(s, n, en, eq, wm);
-    // the last state's targets: a target it did not have was never set, so a count above its own sets them all
-    int ln = last ? target_count(last) : 0;
     VkBool32 len[8];
     VkColorBlendEquationEXT leq[8];
     VkColorComponentFlags lwm[8];
@@ -1205,7 +1239,6 @@ void vk_pipeline_stats(VkPipeStats *s) {
     plat_mutex_unlock_shared(&P.lock);
 }
 
-static PlatMutex save_lock = PLAT_MUTEX_INIT;   // one cache save at a time; shutdown takes it to destroy the cache
 
 void vk_pipeline_save(void) {
     if (P.ready) keys_flush();
@@ -1228,82 +1261,11 @@ void vk_pipeline_save(void) {
             rt_log("vk_pipeline: gpl: %s libraries %llu (avg %.2f ms, max %.2f ms)", kn[i], (unsigned long long)P.g.lib_n[i],
                    P.g.lib_n[i] ? P.g.lib_ms[i] / P.g.lib_n[i] : 0.0, P.g.lib_max[i]);
     }
-    if (!P.ready || !P.cache || !P.cache_path[0]) return;
-    // Not under P.lock: the driver synchronises P.cache, and holding P.lock through the copy and the file write (about
-    // 60 ms on the 1.4.3 fight) stopped every pipeline lookup of the replay, a freeze at each 20 s autosave.
-    plat_mutex_lock(&save_lock);
-    if (!P.cache) {   // vk_pipeline_shutdown destroyed it
-        plat_mutex_unlock(&save_lock);
-        return;
-    }
-    size_t size = 0;
-    void *data = NULL;
-    uint64_t t0 = plat_now_ms();
-    if (vkGetPipelineCacheData(P.device, P.cache, &size, NULL) == VK_SUCCESS && size && (data = plat_flex_alloc(size)) &&
-        vkGetPipelineCacheData(P.device, P.cache, &size, data) == VK_SUCCESS) {
-        uint64_t t1 = plat_now_ms();
-        if (!plat_file_write_atomic(P.cache_path, data, size)) rt_log("vk_pipeline: cannot write %s", P.cache_path);
-        // one line per save (every 20 s at most): when and how long, against the frame times (#533)
-        rt_log("vk_pipeline: cache saved, %zu KB: copy %llu ms, write %llu ms%s", size >> 10,
-               (unsigned long long)(t1 - t0), (unsigned long long)(plat_now_ms() - t1), race_scene_on() ? " (in a race)" : "");
-    }
-    plat_flex_free(data);
-    plat_mutex_unlock(&save_lock);
-}
-
-// The game never shuts the device down (boot.c and the window end the process), so the cache is saved while it
-// runs: at most every 20 s, outside races, and only after new pipelines were built. New pipeline keys are appended
-// every 2 s.
-static void autosave_once(void) {
-    static uint64_t last_n, last_ms, last_keys;
-    if (!P.ready) return;
-    uint64_t now = plat_now_ms();
-    if (*(volatile uint32_t *)&K.pend_n && now - last_keys >= 2000) last_keys = now, keys_flush();
-    // PW_PIPE_AUTOSAVE_S (perf-deck, default 20; 0 = never while running): each save copies the whole driver cache
-    // (92 MB on the Deck after a few races) under the driver's cache lock and writes it out, ~1 s hitches there.
-    static int64_t ivl = -1;
-    if (ivl < 0) {
-        const char *e = cfg_get("PW_PIPE_AUTOSAVE_S");
-        char *end = NULL;
-        long s = e && *e ? strtol(e, &end, 10) : 20;
-        if (e && *e && (*end || s < 0)) {   // atoi made a typo ("off") mean 0, the save turned off silently
-            rt_log("vk_pipeline: PW_PIPE_AUTOSAVE_S='%s' is not a number of seconds: default 20", e);
-            s = 20;
-        }
-        ivl = (int64_t)s * 1000;
-        if (ivl != 20000) rt_log("vk_pipeline: autosave %s (PW_PIPE_AUTOSAVE_S)", ivl > 0 ? e : "off while running");
-    }
-    if (ivl <= 0 || now - last_ms < (uint64_t)ivl) return;
-    // Not in a race (#533, perf-deck: 0.3-1.1 s hitches mid-race on the Deck): the copy holds the driver's cache lock,
-    // which the replay's fast links wait on. The keys above still go every 2 s; the cache follows at the next menu.
-    if (race_scene_on()) return;
-    VkPipeStats s;
-    vk_pipeline_stats(&s);
-    if (s.graphics + s.compute == last_n) return;
-    last_n = s.graphics + s.compute, last_ms = now;
-    vk_pipeline_save();
-}
-
-// On its own thread: the save (vkGetPipelineCacheData and the file write, about 60 ms) and the key appends (a flush to
-// the disk each) ran on the present thread, and the render thread waited for it to take the next frame.
-static void autosave_main(void *arg) {
-    plat_thread_background();   // off the frame's fast cores (PW_FAST_CORES)
-    (void)arg;
-    plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);
-    for (;;) {
-        plat_sleep_ms(500);
-        autosave_once();
-    }
-}
-
-void vk_pipeline_autosave(void) {
-    static int32_t started;
-    if (!P.ready || plat_xchg32(&started, 1)) return;
-    if (!plat_thread_spawn(autosave_main, NULL, "pipe autosave", 0))
-        rt_log("vk_pipeline: cannot start the autosave thread; the cache is saved at exit only");
+    cache_save();
 }
 
 void vk_pipeline_shutdown(void) {
+    gfx_shader_spirv_release_wait();   // mkw --prewarm and the probes end next: not while that thread is in the C heap
     if (!P.ready) return;
     workers_drain();   // jobs point at layouts and Pipe entries freed below
     vk_pipeline_save();
@@ -1333,10 +1295,7 @@ void vk_pipeline_shutdown(void) {
         }
         layouts[i] = NULL;
     }
-    plat_mutex_lock(&save_lock);   // not while the autosave thread copies it
-    if (P.cache) vkDestroyPipelineCache(P.device, P.cache, NULL);
-    P.cache = VK_NULL_HANDLE;
-    plat_mutex_unlock(&save_lock);
+    cache_destroy();
     memset(&P.stats, 0, sizeof P.stats);
     plat_xchg32(&P.ready, 0);
     plat_mutex_unlock(&P.lock);

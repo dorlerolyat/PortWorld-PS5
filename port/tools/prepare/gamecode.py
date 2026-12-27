@@ -34,8 +34,23 @@ class DamagedSource(Failed):
     reused it and failed the same; prepare.py regenerates once on this."""
 
 
+def cache_failure() -> str:
+    cache = os.environ.get("ZIG_GLOBAL_CACHE_DIR")
+    folder = f" ({cache})" if cache else ""
+    return (f"the compiler could not use its cache folder{folder}, as on a network share or a drive a "
+            "compatibility layer maps. Move the cache to a local drive, or set ZIG_GLOBAL_CACHE_DIR to a folder on one.")
+
+
 def damaged(src: Path) -> bool:
     return b"\0" in src.read_bytes()
+
+
+def nul_report(src: Path) -> str:
+    """Where the NUL bytes are, for setup.log: one byte in the middle of the text (a memory fault) or a run of them to
+    the end (a write that did not reach the disk) point to different causes (#434)."""
+    data = src.read_bytes()
+    first, count = data.find(b"\0"), data.count(b"\0")
+    return f"{count} NUL in {len(data)} bytes, the first at {first}, around it {data[max(0, first - 12) : first + 12]!r}"
 
 
 def write_link_response(rsp: Path, objects: list[Path], windows_quoting: bool) -> None:
@@ -52,12 +67,15 @@ def write_link_response(rsp: Path, objects: list[Path], windows_quoting: bool) -
 
 
 def cpu_level() -> str:
-    """The x86-64 level the game code is built for: v3 (AVX2, FMA, BMI2: build.py ARCH_FLAGS) or, with PW_SETUP_CPU=v2,
-    x86-64-v2 (SSE4.2), for CPUs without AVX2 (an AMD FX, an Intel Core before Haswell). Each level has its own object
-    keys (the flags are in them)."""
-    level = os.environ.get("PW_SETUP_CPU", "v3")
+    """The x86-64 level the game code is built for: v3 (AVX2, FMA, BMI2: build.py ARCH_FLAGS) or v2 (SSE4.2), for CPUs
+    without AVX2 (an AMD FX, an Intel Core before Haswell): MKW_SETUP_CPU=v2, or the package's own `setup/cpu-level`
+    file (the -noavx2 package, release.py), which the environment overrides. Each level has its own object keys (the
+    flags are in them)."""
+    marker = Path(__file__).resolve().parents[3] / "cpu-level"
+    packaged = marker.read_text().strip() if marker.is_file() else "v3"
+    level = os.environ.get("MKW_SETUP_CPU", packaged)
     if level not in ("v2", "v3"):
-        sys.exit(f"PW_SETUP_CPU={level}: v2 or v3")
+        sys.exit(f"MKW_SETUP_CPU={level}: v2 or v3")
     return level
 
 
@@ -68,14 +86,16 @@ def compile_game(
     dest = dest or game
     gen, obj = work / "generated", work / "obj"
     windows = target == "windows"
-    flags = [*build.GEN_FLAGS, *([] if windows else ["-fPIC"])]
+    # -O1 without its module passes (build.LIGHT_PASSES: 27 % less compile CPU); in each object's key with the flags
+    # mkwgame.dll calls the runtime through rt_imports (runtime/cpu/cpu.h), not an import of mkw.exe by name (#1283)
+    flags = [*build.GEN_FLAGS, *build.light_flags(cc), *(["-DRT_GAME_IMPORTS"] if windows else ["-fPIC"])]
     v2 = cpu_level() == "v2"
     if v2:
         flags = [f.replace("-march=x86-64-v3", "-march=x86-64-v2") for f in flags]
     if Path(cc[0]).stem == "zig":
         # zig cc turns -O1 into -O2 with both vectorizers, keeps frame pointers, adds debug info and UBSan, and spells
         # the CPU its own way: 182 126 instructions on a chunk clang -O1 makes in 150 969. With these, 150 745 (the
-        # rest is LLVM 22 against 23).
+        # rest is LLVM 22 against 23), as SavageWindRecomp's GAMELIB_ZIGFLAGS (runtime/gamebuild.c, MIT).
         # AArch64: zig ignores -ffixed-x18 without a word (mkwgame.so used x18 73 079 times and crashed at the first
         # preemption, Odin 2, 10/11/2026); its CPU feature reserve_x18 keeps the register out.
         flags = [f.replace("-march=x86-64-v3", "-mcpu=x86_64_v3").replace("-march=x86-64-v2", "-mcpu=x86_64_v2")
@@ -99,7 +119,7 @@ def compile_game(
     cc1 = fastcc.setup(cc, package_dir(game), obj, [jobs_c[0][2], jobs_c[-1][2]])
     jobs_c.sort(key=lambda j: -j[0].stat().st_size)  # the largest first: no 10 MB main_table.c alone at the end
     total, done = len(jobs_c) + 1, 0  # the link is the last unit: a progress bar full before it hid it (issue #2)
-    extra = [str(package_dir(game) / "lib/libmkw.dll.a")] if windows else ["-Wl,-z,noexecstack"]
+    extra = [] if windows else ["-Wl,-z,noexecstack"]
     # The chunks see runtime/cpu and only the generated headers they name: a new patch set changes the generated
     # patches.h, which no chunk includes, and recompiled all 359 of them (PR 450 on 16/11/2026, 9 min on the 6-thread
     # Windows PC). modules.c sees every folder and keeps the whole list.
@@ -160,6 +180,8 @@ def compile_game(
         raise Failed(f"linking the game code took over {LINK_TIMEOUT // 60} min: {tail_of(e.stderr)}") from None
     print(f"link: {time.monotonic() - t0:.1f} s, rc {r.returncode}\n{r.stderr}", file=sys.stderr)
     if r.returncode:
+        if "checking cache failed" in r.stderr:
+            raise Failed(f"linking the game code failed: {cache_failure()}")
         raise Failed(f"linking the game code failed: {r.stderr.strip()[-300:]}")
     part.replace(lib)
     emit("progress", total, total)
@@ -181,8 +203,11 @@ def compile_one(
         r = subprocess.run(cmd, capture_output=True, **UTF8, check=False)
     if r.returncode:
         if damaged(src):
+            print(f"compile: {src.name}: {nul_report(src)}", file=sys.stderr)
             raise DamagedSource(f"compiling the game code failed: {src.name} has NUL bytes (a damaged write)")
         print(f"compile: {src.name} failed:\n{r.stderr.strip()[:3000]}", file=sys.stderr)
+        if "checking cache failed" in r.stderr:  # #406: zig cannot use its cache folder
+            return f"{src.name}: {cache_failure()}"
         return f"{src.name}: {r.stderr.strip()[-300:]}"
     stamp.write_text(key)
     return ""

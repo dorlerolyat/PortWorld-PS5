@@ -1,5 +1,8 @@
 # Contributing
 
+Not sure where to help? [docs/project/roadmap.md](docs/project/roadmap.md) lists the open work in priority order, and
+the issues labelled `good first issue` are the small ones.
+
 ## Rules of the project
 
 - **Recompilation, not emulation.** No CPU interpreter or JIT, and no GPU emulation below NVN2 (Ampere command
@@ -16,7 +19,7 @@
   Gamesync, friends, matchmaking, leaderboards, Pia relays), redirects their hostnames or replaces the game's TLS roots,
   and servers, relays or room systems for playing over the internet, are not accepted here: they belong in a separate
   repository, such as [MKWMP](https://github.com/anarqz/mkwmp). Pull requests that add them are closed. What stays
-  here is what the game already does offline: local play and its LAN mode (`PW_LAN`, also over a VPN), and generic,
+  here is what the game already does offline: local play and its LAN mode (`MKW_LAN`, also over a VPN), and generic,
   documented hooks that such projects can build on: the native plugin API of
   [runtime/plugin/mkw_plugin.h](runtime/plugin/mkw_plugin.h), loaded from a mod the player enables.
 - **Licenses.** Code may be taken from MIT-compatible projects only, naming the source and commit in the code and in
@@ -29,15 +32,23 @@
 - **Nothing serial that can run elsewhere.** Work the runtime can do on another thread does not run on the game
   thread that asks for it.
 
+## Help wanted: the logic at any frame rate
+
+Reading the game's code to find what counts 1/60 s steps without a time is split into small independent batches
+anyone with a 1.9.0 dump can take, alone or with an AI agent: [docs/logic-hz](docs/logic-hz/README.md) says how,
+and which batches are still open. No assignments: send the reading as a pull request.
+
 ## Measuring and testing
 
-- **Performance** changes are measured before and after with an A/B inside the same run: a switch `PW_<X>=ab` acts
-  only in the B blocks of `PW_AB=<seconds>`, and [tools/run/ab.py](tools/run/ab.py) compares them. Two runs of the
-  same build differ by up to 12 ms per frame, so two separate runs prove nothing. Diagnostics that add work to the
-  measured path have their own switch.
+- **Performance** changes are measured before and after with an A/B inside the same run: a switch `MKW_<X>=ab` acts
+  only in the B blocks of `MKW_AB=<seconds>`, and [tools/run/ab.py](tools/run/ab.py) compares them. Two runs of the
+  same build differ by up to 12 ms per frame, so two separate runs prove nothing. Measure with a fixed `MKW_FPS=60`:
+  with `fps = auto` (the default) the pace rises and falls and the frame times of two runs do not compare.
+  Diagnostics that add work to the measured path have their own switch.
 - **Back end** changes (replay, translator, textures, memory) are checked in seconds on frame captures:
-  `PW_CAPTURE` records a few frames once, and [tools/test/replay.sh](tools/test/replay.sh) replays them against the
-  game's own image. A game run is for what never reaches the back end (CPU, loading).
+  `MKW_CAPTURE` records a few frames once, and [tools/test/replay.sh](tools/test/replay.sh) replays them against the
+  game's own image. [tools/test/replay_cpu.sh](tools/test/replay_cpu.sh) does it on the CPU's Vulkan driver with
+  validation, away from the GPU. A game run is for what never reaches the back end (CPU, loading).
 - **Rendering** fixes are judged on the final screen image against the console's (`tools/imagen/vsref.py`), never on
   an intermediate pass.
 - **Shader translator** changes that touch control flow are checked off the GPU first (`tools/shaders/flow_check.py`
@@ -54,6 +65,10 @@
   one; `uv run tools/docs/check.py` (run by the pre-commit and the CI) checks it.
 - Settings the player sees have a row in the settings table (`runtime/core/base/cfg.c`), with the console's value as
   default; `tools/git/cfg_rows.py` checks it.
+- Check input where it enters (environment variables, files, names): a bad value logs a warning and falls back to the
+  default, never changes meaning silently (`atoi("off")` is 0); size buffers from the longest accepted input.
+- A step that is optional must not make the whole run fail: warn and go on.
+- Before pushing: `ruff check`, a build without warnings and `uv run tools/docs/check.py` pass.
 - Commits follow [Conventional Commits](https://www.conventionalcommits.org/) (`fix(sm86): ...`), in English.
 
 ## Translations
@@ -61,6 +76,10 @@
 The menu, start screen and setup texts are in `i18n/` as gettext `.po` files, one per language (see
 [i18n/README.md](i18n/README.md)). The first versions of most languages are machine-assisted: corrections from native
 speakers are very welcome, edited in Poedit or any text editor and sent as a pull request.
+
+A pull request that adds or changes a text edits only the English: `i18n/ui/mkw.pot` and `runtime/gfx/nvn/host/ui_text.h`.
+Leave the `<lang>.po` files alone: every `.po` ends in the same place, so two such pull requests always conflict.
+The maintainers run `uv run tools/i18n/catalog.py update` and add the translations when merging.
 
 ## Pull requests
 

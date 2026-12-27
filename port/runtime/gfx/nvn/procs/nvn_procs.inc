@@ -1,4 +1,5 @@
-// NVN1 proc names (MIT). Kept by hand; the names NVN2 adds are in nvn2_procs.inc (tools/gpu/gen_nvn2_procs.py).
+// NVN1 proc names, from totk-pc-recomp runtime/nvn_procs.inc @ c3b9a4e (MIT; written there for TotK by its
+// tools/gen_nvn_procs.py). Kept by hand; the names NVN2 adds are in nvn2_procs.inc (tools/gpu/gen_nvn2_procs.py).
 NVN_PROC(nvnBlendStateGetAdvancedMode)
 NVN_PROC(nvnBlendStateGetAdvancedNormalizedDst)
 NVN_PROC(nvnBlendStateGetAdvancedOverlap)

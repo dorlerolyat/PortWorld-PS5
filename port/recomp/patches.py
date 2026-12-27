@@ -3,10 +3,20 @@
 Lifted code cannot be byte-patched when the game runs, so a patch is applied when the C is generated. A patch file
 (gen.py --patches) has two kinds of lines; `#` starts a comment, fields are separated by whitespace:
 
-  set  <name> <env> <default>               a patch set: a run-time switch <env>=0/1, <default> when it is unset
+  set  <name> <env> <default>               a patch set: a run-time switch <env>=0/1, <default> when it is unset. A new
+                                            one goes at the end: its position is the number in the generated C
+                                            (tests/recomp/test_patches_order.py)
   site <set> <module> <address> <original> <replacement> [<replacement> ...]
 
   spin <module> <head> <back-edge> [<back-edge> ...]
+
+  slot <offset> <rule> <value>              a float the runtime keeps in the patch page at <offset> (hex), derived
+                                            from <value> (the game's constant, float32 bits in hex) by <rule> when
+                                            the logic rate N changes: scale (v * 60/N, an amount per 1/60 s step),
+                                            lerp (1 - (1-v)^(60/N), a fraction of the way per step), decay
+                                            (v^(60/N), a factor applied each step), scale2 (v * (60/N)^2, an
+                                            acceleration added each step to a per-step velocity); the sites load it
+                                            from there
 
 <address> is a module offset (hex), <original> the instruction word the module has there (checked; a mismatch stops
 the generator), each <replacement> an instruction word (hex) or `@page:x<n>`, which is `adrp x<n>, <patch page>`
@@ -24,16 +34,11 @@ and the direct branches back to it (module offsets). Each back-edge (checked: a 
 <head>) is lifted as `rt_spin_gate(c, <head>); goto <head>`, which keeps every register and only adds time
 (runtime/kernel.c kern_spin_gate).
 """
-from pathlib import Path
 import hashlib
-import struct
+from pathlib import Path
 
 PAGE = 0x1000
-
-
-def word_hash(word: int) -> str:
-    """SHA-256 prefix (16 hex chars) of a 32-bit little-endian instruction word."""
-    return hashlib.sha256(struct.pack("<I", word & 0xFFFFFFFF)).hexdigest()[:16]
+SLOT_RULES = ("scale", "lerp", "decay", "scale2")   # their index is RtPatchSlot.rule (runtime/core/boot/gamelib.h RT_SLOT_*)
 
 
 class PatchError(ValueError):
@@ -60,6 +65,7 @@ class Table:
         self.spans = spans or {}   # {module: {offset: (set index, [words])}}
         self.sources = {}          # {(module, offset): mod name or "table"}: who patched the site
         self.image = []            # [(module, offset, bytes)]: enabled code mods' bytes, lifted in place (load_image)
+        self.slots = []            # [(page offset, rule, float32 bits)]: the slot lines
 
     def spins_for(self, name, base):
         """{absolute back-edge address: absolute head address}."""
@@ -81,7 +87,7 @@ class Table:
 
 def load(path, mods):
     """Table from a patch file; mods is layout() output [(name, base, size)]."""
-    sets, index, sites, spins, spans, sources = [], {}, {}, {}, {}, {}
+    sets, index, sites, spins, spans, sources, slots = [], {}, {}, {}, {}, {}, {}
     bases = {n: (b, s) for n, b, s in mods}
     for no, raw in enumerate(Path(path).read_text().splitlines(), 1):
         f = raw.split('#', 1)[0].split()
@@ -98,8 +104,7 @@ def load(path, mods):
                 raise PatchError(f'{where}: unknown set {f[1]}')
             if f[2] not in bases:
                 raise PatchError(f'{where}: module {f[2]} not in the layout')
-            off = int(f[3], 16)
-            orig = f[4].lower() if f[4].startswith("sha256:") else int(f[4], 16)
+            off, orig = int(f[3], 16), int(f[4], 16)
             repl = []
             for w in f[5:]:
                 if w.startswith('@page:x'):
@@ -145,6 +150,15 @@ def load(path, mods):
                 if b in mod:
                     raise PatchError(f'{where}: {f[1]}+{b:#x} is a back-edge twice')
                 mod[b] = head
+        elif f[0] == 'slot' and len(f) == 4:
+            off, rule, bits = int(f[1], 16), f[2], int(f[3], 16)
+            if rule not in SLOT_RULES:
+                raise PatchError(f'{where}: slot rule {rule} unknown ({", ".join(SLOT_RULES)})')
+            if off % 4 or not 0 <= off < PAGE:
+                raise PatchError(f'{where}: slot offset {off:#x} not a float inside the patch page')
+            if off in slots:
+                raise PatchError(f'{where}: slot {off:#x} defined twice')
+            slots[off] = (rule, bits)
         else:
             raise PatchError(f'{where}: cannot parse {raw!r}')
     base, size = bases['main'][0], bases['main'][1]
@@ -154,6 +168,7 @@ def load(path, mods):
         raise PatchError(f'no room for the patch page after main ({page:#x})')
     table = Table(sets, sites, page, spins, spans)
     table.sources = sources
+    table.slots = [(off, rule, bits) for off, (rule, bits) in sorted(slots.items())]
     return table
 
 
@@ -196,8 +211,8 @@ def load_mods(table, mods_dir, bases):
                 for k in ("set", "env", "module", "off", "words"):
                     if k not in sp:
                         raise PatchError(f'{where}: span misses "{k}"')
-                if not sp["env"].startswith("PW_"):
-                    raise PatchError(f'{where}: env switch {sp["env"]} needs its PW_ prefix')
+                if not sp["env"].startswith("MKW_"):
+                    raise PatchError(f'{where}: env switch {sp["env"]} needs its MKW_ prefix')
                 if sp["set"] in index:
                     if table.sets[index[sp["set"]]][1] != sp["env"]:
                         raise PatchError(f'{where}: set {sp["set"]} has two env switches')
@@ -230,8 +245,8 @@ def load_mods(table, mods_dir, bases):
             for k in ("set", "env", "module", "off", "orig", "repl"):
                 if k not in st:
                     raise PatchError(f'{where}: site misses "{k}"')
-            if not st["env"].startswith("PW_"):
-                raise PatchError(f'{where}: env switch {st["env"]} needs its PW_ prefix')
+            if not st["env"].startswith("MKW_"):
+                raise PatchError(f'{where}: env switch {st["env"]} needs its MKW_ prefix')
             if st["set"] in index:
                 if table.sets[index[st["set"]]][1] != st["env"]:
                     raise PatchError(f'{where}: set {st["set"]} has two env switches')
@@ -267,10 +282,7 @@ def check(table, mod, name):
         if not mod.in_text(a):
             raise PatchError(f'{name}+{off:#x}: patch site outside .text')
         have = mod.word(a)
-        if isinstance(want, str) and want.startswith("sha256:"):
-            if f"sha256:{word_hash(have)}" != want:
-                raise PatchError(f'{name}+{off:#x}: module word hash sha256:{word_hash(have)} != expected {want}')
-        elif have != want:
+        if have != want:
             raise PatchError(f'{name}+{off:#x}: module has {have:08x}, the patch expects {want:08x}')
     for off, (_, words) in table.spans.get(name, {}).items():
         for i, want in enumerate(words):
@@ -314,14 +326,25 @@ def load_image(table, path):
     return out
 
 
-def header_text(table, marker):
+def source_line(path):
+    """The patch file's hash as patches.h carries it: build.py refuses generated C from another version of the file
+    (its sites are compiled in; the runtime's host functions follow the file)."""
+    return f'// patches: {Path(path).name} sha256 {hashlib.sha256(Path(path).read_bytes()).hexdigest()}'
+
+
+def header_text(table, marker, source=None):
     lines = [f'// {marker}: code patch sets, generated by recomp/gen.py --patches. Do not edit or commit.',
+             *([source_line(source)] if source else []),
              '#pragma once', '', f'#define RT_PATCH_COUNT {len(table.sets)}',
              f'#define RT_PATCH_PAGE {table.page:#x}ull',
              '// X(index, name, env switch, default)',
              '#define RT_PATCH_SETS(X) ' + ' '.join(f'X({i}, {n}, "{e}", {d})' for i, (n, e, d) in
                                                     enumerate(table.sets)), '',
              '// the enabled code mods\' bytes (gen.py --image): X(module, offset, "bytes", count)',
+             '// the patch page\'s derived floats (slot lines): X(page offset, rule, float32 bits)',
+             f'#define RT_PATCH_SLOT_COUNT {len(table.slots)}',
+             '#define RT_PATCH_SLOTS(X) ' + ' '.join(f'X({off:#x}, {SLOT_RULES.index(r)}, {b:#010x}u)'
+                                                     for off, r, b in table.slots), '',
              f'#define RT_IMAGE_PATCH_COUNT {len(table.image)}',
              '#define RT_IMAGE_PATCHES(X) ' + ' '.join(
                  f'X("{m}", {off:#x}, "{"".join(f"\\x{b:02x}" for b in data)}", {len(data)})'

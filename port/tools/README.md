@@ -1,7 +1,7 @@
 # tools
 
 Analysis and preparation tools. They run with `uv run` from the repo root; they read the game copy (`game/` by
-default, or `PW_GAME=<dir>`, with `exefs/` and `romfs/` inside) and write to `build/` (ignored by git).
+default, or `MKW_GAME=<dir>`, with `exefs/` and `romfs/` inside) and write to `build/` (ignored by git).
 
 | Folder | Contents |
 |---|---|
@@ -9,6 +9,7 @@ default, or `PW_GAME=<dir>`, with `exefs/` and `romfs/` inside) and write to `bu
 | [build/](build/README.md) | Building the generated C with Ninja and assembling the player's folder |
 | [cpu/](cpu/README.md) | Lifter coverage over the NSOs |
 | [docs/](docs/README.md) | Docs checks at every commit and the README's generated progress bars |
+| [ffx/](ffx/README.md) | Production StillTie game-field SPIR-V build and optional diagnostic FSR 3.1.6 provider |
 | [git/](git/README.md) | Pre-commit hook that keeps generated code and game files out of the repo |
 | [i18n/](i18n/README.md) | The menu's text catalogs: from `i18n/ui/*.po` to the C the runtime compiles |
 | [github/](github/README.md) | Issue moderation: release and GPU labels, missing logs, known errors, replies that close |
@@ -19,5 +20,7 @@ default, or `PW_GAME=<dir>`, with `exefs/` and `romfs/` inside) and write to `bu
 | [mod/](mod/README.md) | Mod import for the start screen's Mods page (started by it the same way) |
 | [plugin/](plugin/README.md) | The native plugin API's test and its example plugin |
 | [run/](run/README.md) | Game runs (live with a control channel, to the race, under perf) and diagnostics: stacks, memory |
+| [runner/](runner/README.md) | The run layer behind `run/`'s scripts, in Python with tests: `NAME.json`, per-frame rows, the A/B verdict with its interval |
+| [tests/](tests/README.md) | The rules of `tests/` (a mirror of the source tree), the tests of a change, and the `No-test` check of a commit |
 | [test/](test/README.md) | Runtime tests without the game: frame captures replayed serially and in chunks |
 | [shaders/](shaders/README.md) | Extraction of the GPU programs, SM86 opcode census and translation to SPIR-V |

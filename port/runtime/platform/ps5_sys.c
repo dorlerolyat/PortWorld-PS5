@@ -48,8 +48,8 @@ void catchReturnFromMain(int status) { title_exit(status); }   // the title's CR
 void plat_exit(int code) { title_exit(code); }
 
 // The title's data folder on a USB drive, never the console's internal SSD (CLAUDE.md, docs/FASE4_DISENO.md §4):
-// PW_PS5_ROOT, else the first of /mnt/usb<N>/mkwps5 (N 0-7), /mnt/ext<N>/mkwps5 (N 0-1), /app0/mkwps5 that exists
-// (/app0 only counts when the title folder itself sits on an external drive, as docs/FASE5_PRUEBA.md installs it). It becomes the game folder (PW_GAME_DIR:
+// MKW_PS5_ROOT, else the first of /mnt/usb<N>/mkwps5 (N 0-7), /mnt/ext<N>/mkwps5 (N 0-1), /app0/mkwps5 that exists
+// (/app0 only counts when the title folder itself sits on an external drive, as docs/FASE5_PRUEBA.md installs it). It becomes the game folder (MKW_GAME_DIR:
 // exefs/, romfs/ or the .nup that portworld.ini names, profile/, logs/, portworld.ini, the pipeline cache and spirv/) and the working
 // directory, so the diagnostics' relative paths (build/, dump/) land on the drive too. Without one the title closes
 // having written nothing. Called first in main (core/boot/main.c), before any setting is read.
@@ -60,7 +60,7 @@ void ps5_boot(void) {
     ps5_klog_capture_stderr("[mkw] ");   // standard error to the console's kernel log, readable over the network
     rt_logf("ps5: splash dismissed: %d\n", sceSystemServiceHideSplashScreen());
     static char root[64];
-    const char *e = getenv("PW_PS5_ROOT");
+    const char *e = getenv("MKW_PS5_ROOT");
     if (e && *e) snprintf(root, sizeof root, "%s", e);
     // USB drives, then the console's extended storage (exFAT/BFS drives at /mnt/ext<N>), then the title's own folder
     // (/app0) when ShadowMountPlus runs it from such a drive: a sandboxed title may not see /mnt at all.
@@ -98,18 +98,18 @@ void ps5_boot(void) {
     }
     if (!root[0] || !plat_dir_exists(root)) {
         rt_logf("ps5: FATAL: no data folder: make a folder mkwps5 on a USB or extended-storage drive "
-                        "or in the title folder (or set PW_PS5_ROOT); nothing is written to the console\n");
+                        "or in the title folder (or set MKW_PS5_ROOT); nothing is written to the console\n");
         title_exit(71);
     }
-    setenv("PW_PS5_ROOT", root, 1);
-    if (!getenv("PW_GAME_DIR")) setenv("PW_GAME_DIR", root, 1);
+    setenv("MKW_PS5_ROOT", root, 1);
+    if (!getenv("MKW_GAME_DIR")) setenv("MKW_GAME_DIR", root, 1);
     {   // (Port World, 30/11) what the all-in-one .ffpkg brings in the image is used from there: the game, its code and
         // its translated shaders. An image without them (the title folder of the tests) changes nothing. The settings
         // stay in the data folder (the menu writes them): the image's copy only seeds a missing one.
         static const struct { const char *var, *path, *probe; } img[] = {
-            {"PW_ROMFS", "/app0/game.nup", "/app0/game.nup"},
-            {"PW_EXEFS", "/app0/exefs", "/app0/exefs/main.npdm"},
-            {"PW_SPIRV", "/app0/spirv", NULL},   // loose files (or shaders.pack): the folder itself
+            {"MKW_ROMFS", "/app0/game.nup", "/app0/game.nup"},
+            {"MKW_EXEFS", "/app0/exefs", "/app0/exefs/main.npdm"},
+            {"MKW_SPIRV", "/app0/spirv", NULL},   // loose files (or shaders.pack): the folder itself
         };
         for (size_t i = 0; i < sizeof img / sizeof img[0]; i++)
             if (!getenv(img[i].var) && (img[i].probe ? plat_file_exists(img[i].probe) : plat_dir_exists(img[i].path))) {
@@ -134,7 +134,7 @@ void ps5_boot(void) {
     char prof[96];
     snprintf(prof, sizeof prof, "%s/profile", root);
     mkdir(prof, 0755);
-    if (!getenv("PW_PROFILE_DIR")) setenv("PW_PROFILE_DIR", prof, 1);
+    if (!getenv("MKW_PROFILE_DIR")) setenv("MKW_PROFILE_DIR", prof, 1);
     {   // what the sandbox answers, for the log (eighth console run: mkdir of an existing profile/ gave EPERM)
         char probe[112];
         struct stat st;
@@ -147,7 +147,7 @@ void ps5_boot(void) {
     }
     char fonts[96];   // the Switch's shared fonts (sdk/ov/ov_system.c): beside the game data on the drive
     snprintf(fonts, sizeof fonts, "%s/shared-fonts", root);
-    if (!getenv("PW_SHARED_FONTS")) setenv("PW_SHARED_FONTS", fonts, 1);
+    if (!getenv("MKW_SHARED_FONTS")) setenv("MKW_SHARED_FONTS", fonts, 1);
     if (chdir(root)) rt_logf("ps5: chdir %s failed (%d)\n", root, errno);
     rt_logf("ps5: data folder %s\n", root);
     ps5_log_start(root);   // heartbeat every second, the log fsynced every 200 ms, a UDP copy when log_udp names a Mac
@@ -157,9 +157,9 @@ void ps5_boot(void) {
 // libps5platform keeps each committed 64 KiB unit in a hash table of 24-byte entries that doubles (calloc) when 3/4
 // full; in the game that growth failed at 49,152 units (3,072 MiB committed, console runs 16-18, 2026-11-18): ENOMEM
 // with 6 GB of direct memory free and a 64 KiB allocate-and-map working. Growing it now, while the heap is young:
-// commit PW_PS5_PREGROW_MB (8192) in a scratch range, then give it all back; the table keeps its size.
+// commit MKW_PS5_PREGROW_MB (8192) in a scratch range, then give it all back; the table keeps its size.
 void ps5_vrange_pregrow(void) {
-    const char *e = getenv("PW_PS5_PREGROW_MB");
+    const char *e = getenv("MKW_PS5_PREGROW_MB");
     size_t mb = e ? (size_t)atol(e) : 0;   // off: the table was not the limit (console run 19)
     if (!mb) return;
     size_t n = mb << 20;
@@ -250,8 +250,8 @@ int plat_module_of(uintptr_t addr, char *name, size_t cap, uintptr_t *base) {   
     return 1;
 }
 
-int plat_stderr_path(char *out, size_t cap) {   // the log's file, when boot redirected stderr into one (PW_PS5_LOG)
-    const char *p = getenv("PW_PS5_LOG");
+int plat_stderr_path(char *out, size_t cap) {   // the log's file, when boot redirected stderr into one (MKW_PS5_LOG)
+    const char *p = getenv("MKW_PS5_LOG");
     return p && *p && snprintf(out, cap, "%s", p) < (int)cap;
 }
 
@@ -289,7 +289,7 @@ int plat_font_path(const char *lang, char *out, size_t cap) {
         if (strcmp(lang, fonts[i].lang)) continue;
         if (fonts[i].big) {   // only the menu's own language: the menu's setting, else the console's (ja-JP, zh-CN, zh-TW)
             const char *cfg_get(const char *name);
-            const char *ml = cfg_get("PW_MENU_LANG");
+            const char *ml = cfg_get("MKW_MENU_LANG");
             if (ml && *ml && strcmp(ml, "auto")) {
                 if (strcmp(ml, lang) && !(!strcmp(lang, "zh-Hans") && !strcmp(ml, "zh-CN")) &&
                     !(!strcmp(lang, "zh-Hant") && !strcmp(ml, "zh-TW")))
@@ -329,7 +329,7 @@ uint64_t plat_gpu_vram_mib(uint32_t vendor, uint32_t device, const uint8_t *luid
 }
 
 // Direct memory: the system's total and free (ps5_memory_query); ours, the platform heap's plus our committed ranges.
-// P26 (PW_PS5_STATS_S, default 30; 0 = every call, as before): libps5platform's heap and shared-memory statistics
+// P26 (MKW_PS5_STATS_S, default 30; 0 = every call, as before): libps5platform's heap and shared-memory statistics
 // (ps5_heap_stats, ps5_shm_live) walk its lists: 22 ms at the start of a session, 65 ms (92 at most) at 30 minutes
 // (p153), and the heartbeat (each second), the perf line (each 60 frames) and the overlay's sampler called them, besides
 // the mem watch. Their figures only go in logs, so they are taken at most that often, by one caller at a time; the others
@@ -342,11 +342,11 @@ static void stats_refresh(void) {
     static int64_t every_ns = -1;
     if (every_ns < 0) {
         const char *cfg_get(const char *name);
-        const char *e = cfg_get("PW_PS5_STATS_S");
+        const char *e = cfg_get("MKW_PS5_STATS_S");
         every_ns = (int64_t)((e && *e ? atof(e) : 30.0) * 1e9);
         if (every_ns < 0) every_ns = 0;
     }
-    // PW_PS5_STATS_SYNC=ab (diagnosis): in the B blocks of PW_AB, taken at every call as before
+    // MKW_PS5_STATS_SYNC=ab (diagnosis): in the B blocks of MKW_AB, taken at every call as before
     static int sync_mode = -1;
     if (sync_mode < 0) {
         int rt_knob(const char *name, const char *def);
@@ -400,7 +400,7 @@ void plat_mem_info(float *used_mb, float *total_mb, float *proc_mb) {
     for (int i = 0; i < 2; i++) { ns[i] += d[i]; if (d[i] > mx[i]) mx[i] = d[i]; }   // one caller at a time (mem watch)
     if (++n % 64 == 0) {
         rt_logf("ps5: plat_mem_info %llu calls: heap+shm stats avg %.2f ms max %.2f ms, system query avg %.2f ms max %.2f "
-                "ms; now %u free ranges, largest %llu MiB; stats taken last in %.2f ms, longest %.2f ms (PW_PS5_STATS_S)\n",
+                "ms; now %u free ranges, largest %llu MiB; stats taken last in %.2f ms, longest %.2f ms (MKW_PS5_STATS_S)\n",
                 (unsigned long long)n, ns[0] / 64 / 1e6, mx[0] / 1e6, ns[1] / 64 / 1e6, mx[1] / 1e6, m.free_ranges,
                 (unsigned long long)(m.largest_bytes >> 20), g_stats_took[0] / 1e6, g_stats_took[2] / 1e6);
         ns[0] = ns[1] = mx[0] = mx[1] = 0;

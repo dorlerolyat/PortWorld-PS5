@@ -1,4 +1,5 @@
 // Windows implementation of platform.h, process, desktop and dynamic libraries (the parts: win32_int.h).
+#define _WIN32_WINNT 0x0A00   // Windows 10, as win32.c: PrefetchVirtualMemory
 #include <io.h>
 #include <stdio.h>
 #include <windows.h>
@@ -16,13 +17,43 @@
 #include <wchar.h>
 #include <wctype.h>
 
+#include "cfg.h"
 #include "platform.h"
 
+#include "renhdrum_host.h"
+#include "wheel.h"
 #include "win32_int.h"
+
+void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));   // core/base/host.h
 
 // ---- process
 
+// A game code build with --pgo gen (tools/build/build.py) carries clang's profile runtime, whose counts are written
+// here: ExitProcess runs no atexit handler that would. COFF has no weak undefined symbol to test for, as linux_sys.c
+// does, so build.py defines MKW_PGO_GEN for that build alone.
+#ifdef MKW_PGO_GEN
+extern int __llvm_profile_write_file(void);
+#endif
+
+// After a fatal error: TerminateProcess, not ExitProcess. ExitProcess stops the other threads wherever they are and then
+// runs every DLL's detach code; a thread stopped inside the GPU driver, or holding one of its locks, leaves that code
+// waiting for ever (Microsoft's ExitProcess page warns of it), and with the device lost the driver's threads are in
+// the middle of something. The dead game then holds profile/instance.lock, and the next start says "already running
+// from this folder" (seen after a lost device on an Arc 140V, #925). _Exit is no better: the UCRT's calls ExitProcess.
+void plat_exit_now(int code) {
+    fflush(stdout);
+    fflush(stderr);
+    TerminateProcess(GetCurrentProcess(), (UINT)code);
+    ExitProcess((UINT)code);   // not reached; the declaration says this does not return
+}
+
 void plat_exit(int code) {
+    renhdrum_shutdown();   // RenHDrum's worker and the DualSense's haptics stream must stop before ExitProcess (no atexit runs)
+    wheel_ffb_shutdown();  // and a racing wheel's forces: a wheel left under force pulls on after the game (wheel_ffb.c)
+#ifdef MKW_PGO_GEN
+    __llvm_profile_write_file();
+#endif
+    if (code == 70 || code == 71) plat_exit_now(code);   // after a fatal error or a crash
     fflush(stdout);
     fflush(stderr);
     ExitProcess((UINT)code);
@@ -30,7 +61,11 @@ void plat_exit(int code) {
 
 // _putenv_s, not SetEnvironmentVariableA: the CRT's getenv (cfg.c) reads its own copy of the environment taken at start,
 // which only the CRT's functions update (both copies); an empty value removes the variable.
-int plat_setenv(const char *name, const char *value) { return _putenv_s(name, value ? value : "") == 0; }
+int plat_setenv(const char *name, const char *value) {
+    int ok = _putenv_s(name, value ? value : "") == 0;
+    cfg_env_changed();
+    return ok;
+}
 
 uint32_t plat_process_id(void) { return GetCurrentProcessId(); }
 
@@ -146,6 +181,9 @@ PlatFile *plat_file_open_unbuffered(const char *path) {
 void plat_file_close(PlatFile *f) {
     if (f) CloseHandle((HANDLE)f);
 }
+
+PlatFile *plat_file_scratch(const char *dir) { return (void)dir, NULL; }   // memory_spill.c is Linux only for now
+int64_t plat_file_fs_free(PlatFile *f) { return (void)f, -1; }
 
 int64_t plat_file_pread(PlatFile *f, void *buf, uint32_t n, uint64_t off) {
     static __thread HANDLE ev;
@@ -552,6 +590,20 @@ int plat_stderr_path(char *out, size_t cap) {
     return WideCharToMultiByte(CP_UTF8, 0, p, -1, out, (int)cap, NULL, NULL) != 0;
 }
 
+int plat_fs_real_path(const char *path, char *out, size_t cap) {
+    wchar_t w[WPATH];
+    if (!widen(path, w, WPATH)) return 0;
+    // FILE_FLAG_BACKUP_SEMANTICS opens a directory; without FILE_FLAG_OPEN_REPARSE_POINT a link or junction is followed
+    HANDLE h = CreateFileW(w, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    DWORD n = GetFinalPathNameByHandleW(h, w, WPATH, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    CloseHandle(h);
+    if (!n || n >= WPATH) return 0;
+    const wchar_t *p = wcsncmp(w, L"\\\\?\\", 4) ? w : w + 4;   // the \\?\ prefix
+    return WideCharToMultiByte(CP_UTF8, 0, p, -1, out, (int)cap, NULL, NULL) != 0;
+}
+
 // ---- local IPC: a named pipe opened for synchronous reads and writes, read only as far as PeekNamedPipe says is
 // there, so a read never blocks (a blocking ReadFile on a synchronous handle would also hold back its writes).
 
@@ -633,6 +685,17 @@ int plat_open_folder(const char *path) {
     return 1;
 }
 
+int plat_open_url(const char *url) {
+    if (strncmp(url, "http://", 7) && strncmp(url, "https://", 8) && strncmp(url, "steam://", 8)) return 0;
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, url, -1, NULL, 0);
+    wchar_t *w = n > 0 ? malloc((size_t)n * sizeof *w) : NULL;
+    if (!w || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, url, -1, w, n)) return free(w), 0;
+    HANDLE t = CreateThread(NULL, 0, open_folder_main, w, 0, NULL);   // the same "open", and as slow to answer
+    if (!t) return free(w), 0;
+    CloseHandle(t);
+    return 1;
+}
+
 // ---- dynamic libraries
 
 void *plat_lib_open(const char *name) {
@@ -643,4 +706,33 @@ void *plat_lib_open(const char *name) {
 }
 
 void *plat_lib_sym(void *lib, const char *name) { return lib ? (void *)GetProcAddress((HMODULE)lib, name) : NULL; }
+
+// The pages of a mapped image are not the file cache's: reading the file would not bring them in, PrefetchVirtualMemory
+// does. In pieces, so the disk serves the rest of the start in between.
+#define READ_AHEAD_PIECE (8u << 20)
+static void read_ahead_main(void *arg) {
+    MEMORY_BASIC_INFORMATION m;
+    if (!VirtualQuery(arg, &m, sizeof m) || m.Type != MEM_IMAGE) return;
+    const uint8_t *base = m.AllocationBase;
+    const IMAGE_NT_HEADERS *nt = (const void *)(base + ((const IMAGE_DOS_HEADER *)base)->e_lfanew);
+    size_t size = nt->OptionalHeader.SizeOfImage;
+    uint64_t t0 = GetTickCount64();
+    int failed = 0;
+    for (size_t at = 0; at < size; at += READ_AHEAD_PIECE) {
+        WIN32_MEMORY_RANGE_ENTRY r = {(void *)(base + at), size - at < READ_AHEAD_PIECE ? size - at : READ_AHEAD_PIECE};
+        failed += !PrefetchVirtualMemory(GetCurrentProcess(), 1, &r, 0);
+    }
+    rt_log("platform: %llu MiB of code read ahead in %llu ms%s", (unsigned long long)(size >> 20),
+           (unsigned long long)(GetTickCount64() - t0), failed ? " (refused in part)" : "");
+}
+void plat_lib_read_ahead(const void *code) { plat_thread_spawn(read_ahead_main, (void *)(uintptr_t)code, "read ahead", 0); }
+
+// No documented call holds the system's power mode for a process and drops it when the process ends; changing the
+// mode by hand would outlive a crash. The process opts out of power throttling (EcoQoS) instead (win32.c).
+int plat_power_hold(const char *profile, const char *reason, const char *app, char *why, size_t n) {
+    (void)profile, (void)reason, (void)app;
+    snprintf(why, n, "not on Windows: the process opts out of power throttling instead");
+    return 0;
+}
+void plat_power_release(void) {}
 

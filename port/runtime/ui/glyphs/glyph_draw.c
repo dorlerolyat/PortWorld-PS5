@@ -1,6 +1,7 @@
 // Drawing the button icons (glyph_draw.h): coverage canvases filled with signed-distance shapes and text, composed
-// into an RGBA cell in the game's own look (white button, dark outline, grey symbol). The shapes and the text placement:
-// Copyright (c) 2026 Revivedx and the Savage Wind Recomp contributors. MIT License. sd(), the shape builders, text() with
+// into an RGBA cell in MKW's own look (white button, dark outline, grey symbol). The shapes and the text placement are
+// SavageWindRecomp's runtime/nvn/glyphs.c (https://github.com/Revivedx/SavageWindRecomp, branch exp/recorder, MIT,
+// Copyright (c) 2026 Revivedx and the Savage Wind Recomp contributors): sd(), the shape builders, text() with
 // stb_truetype, and the Xbox, PlayStation, keycap and mouse icons; adapted to a variable cell and to RGBA.
 #include <math.h>
 #include <stdlib.h>

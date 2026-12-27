@@ -2,7 +2,9 @@
 // from the perf counters, and the machine's CPU, memory and GPU load and temperatures. A value the machine does not give
 // is negative.
 //
-// Copyright (c) 2026 Revivedx and the Savage Wind Recomp contributors. Copyright (c) 2026 Peiikai. MIT License.
+// Adapted from SavageWindRecomp's runtime/perfmon.h (https://github.com/Revivedx/SavageWindRecomp @
+// 575ad88e02f9a89a9a885d90039d48af33c982f4, MIT, Copyright (c) 2026 Revivedx and the Savage Wind Recomp contributors,
+// Copyright (c) 2026 Peiikai).
 #pragma once
 #include <stdint.h>
 
@@ -28,14 +30,13 @@ typedef struct {
     // per frame, averaged over the last half second: replay (NVN to Vulkan recording), GPU busy time (timestamps; -1
     // without them), the render thread's waits for pipeline builds and texture uploads, and the textures uploaded
     float replay_ms, gpu_ms, pipe_wait_ms, tex_ms, tex_uploads;
-    // frames over 33.4 ms (two refreshes missed) in the last minute, and CPU milliseconds
+    // as smo-recomp's F10 overlay: frames over 33.4 ms (two refreshes missed) in the last minute, and CPU milliseconds
     // per frame of the game's main thread and of the render (recorder) thread; -1 where the platform does not give it
     int slow_frames_min;
-    int under60_frames_min;   // (Port World, tests: PW_PERF_OVERLAY_TEST) frames over 16.7 ms in the last minute
     float main_cpu_ms, render_cpu_ms;
 } PerfStats;
 
-// Overlay mode 0 off, 1 fps, 2 full (PW_PERF_OVERLAY), from the present path when the setting changes. Full starts
+// Overlay mode 0 off, 1 fps, 2 full (MKW_PERF_OVERLAY), from the present path when the setting changes. Full starts
 // the machine sampling thread (twice a second) and turns on the event counts and GPU timestamps; leaving full stops
 // them. Off: perf_present skips perfmon_frame and nothing samples.
 void perfmon_mode(int mode);

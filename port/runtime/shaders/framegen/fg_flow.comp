@@ -8,7 +8,8 @@
 // pixels coarse: halfway, sharp edges came out doubled). A small cost per pixel away from the start keeps the motion
 // smooth where the patch is flat (any offset matches); the zero vector is always tried, at a small fixed cost, so a
 // still patch (the HUD), which matches it exactly, keeps still.
-// Copyright (c) 2026 NotRexed. MIT License. The original searches one level only.
+// After SkyboundTotk's kFlowWgsl (a64-kit/gpu/render/rx_framegen.cpp, https://github.com/NotRexed/SkyboundTotk @
+// a4495f95b5e5ab6562d603058dcaa3457d0c8027, MIT, Copyright (c) 2026 NotRexed), which searches one level only.
 #version 450
 
 layout(local_size_x = 8, local_size_y = 8) in;

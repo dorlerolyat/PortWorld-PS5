@@ -1,4 +1,6 @@
-// Copyright (c) 2026 MacNativeGames contributors; Copyright (c) Ryujinx Team and Contributors. MIT License.
+// Adapted from MacNativeGames games/totk/runtime/audio_renderer.c @ b75be8c (MIT, Copyright (c) 2026
+// MacNativeGames contributors). Its voice lifetime (play state, wave buffer release, flush) is ported from
+// Ryujinx.Audio VoiceInfo / DataSourceHelper (MIT, Copyright (c) Ryujinx Team and Contributors).
 // The audio renderer behind the SDK's nn::audio client (its sf objects: audren_sf.c). The client builds RequestUpdate
 // input unchanged; this server validates every section against the header, keeps server-side voice state, advances
 // it in real time (one
@@ -10,6 +12,8 @@
 #include <string.h>
 
 #include "audren.h"
+#include "cfg.h"
+#include "gfx.h"
 #include "host.h"
 #include "platform/platform.h"
 
@@ -81,14 +85,17 @@ static void voice_reset(ServerVoice *v) {
     v->played = 0;
     v->consumed = 0;
     v->loops_done = 0;
+    v->tag_addr = 0;
+    v->tag_gen = 0;
+    v->tag_cat = 0;
     memset(&v->adpcm, 0, sizeof v->adpcm);
     memset(v->biquad_state, 0, sizeof v->biquad_state);
 }
 
 static void update_voice(AudioRenderer *r, unsigned slot, const AudrenVoiceIn *in) {
     // State and returned status belong to the input array slot. An unused record may be entirely zeroed (libnx
-    // audrvVoiceDrop); indexing by its id would repeatedly reset playing voice 0. Same rule in the reference DSP
-    // StateUpdater.UpdateVoices1/2; no implementation copied.
+    // audrvVoiceDrop); indexing by its id would repeatedly reset playing voice 0. Same rule in Ryujinx.Audio
+    // StateUpdater.UpdateVoices1/2 @ 6af327bdd50366163d80bc692f6bf47ec1c1993e (MIT); no implementation copied.
     need(slot < (uint32_t)r->param.voice_count, "voice slot out of range");
     if (in->in_use) need(in->id < (uint32_t)r->param.voice_count, "voice id out of range");
     ServerVoice *v = &r->voices[slot];
@@ -97,7 +104,7 @@ static void update_voice(AudioRenderer *r, unsigned slot, const AudrenVoiceIn *i
     v->use_float_biquads = 0;
     if (!in->in_use) return;
     need(in->wave_buffer_index < 4, "wave buffer index");
-    // The play state as the DSP keeps it (VoiceInfo.UpdatePlayState): Stop on a voice that is not stopped
+    // The play state as the DSP keeps it (Ryujinx VoiceInfo.UpdatePlayState): Stop on a voice that is not stopped
     // becomes Stopping, which the next render frame turns into Stopped after giving back every queued buffer.
     if (in->play_state == PLAY_STARTED) v->state = SV_STARTED;
     else if (in->play_state == PLAY_PAUSED) v->state = SV_PAUSED;
@@ -135,7 +142,7 @@ static void skip_empty(AudioRenderer *r, ServerVoice *v) {
     }
 }
 
-// Each render frame, before mixing (VoiceInfo.UpdateParametersForCommandGeneration): flush, stop, start.
+// Each render frame, before mixing (Ryujinx VoiceInfo.UpdateParametersForCommandGeneration): flush, stop, start.
 static void voices_prepare(AudioRenderer *r) {
     for (int k = 0; k < r->param.voice_count; k++) {
         ServerVoice *v = &r->voices[k];
@@ -350,14 +357,42 @@ static void advance_voice(AudioRenderer *r, ServerVoice *v, double out_seconds) 
     }
 }
 
+// Real time for the render thread only with MKW_RTKIT=1 (linux.c says what it gains). Opt-in: on 22/11/2026 the PC
+// (Bazzite, kernel 7.3.4) froze one second after rtkit promoted a thread of ours, with nothing in the kernel log; 58
+// promotions that day were fine and a freeze the day before had no rtkit, so the cause is open.
+static int realtime_wanted(void) {
+    const char *e = cfg_get("MKW_RTKIT");
+    int want = e && !strcmp(e, "1");
+    if (e && *e && !want && strcmp(e, "0")) rt_log("audren: MKW_RTKIT=%s is not 0 or 1: 0", e);
+    return want;
+}
+
 static void render_thread(void *p) {
     AudioRenderer *r = p;
     plat_thread_priority(PLAT_PRIO_HIGHEST);
+    // A block not ready when the device asks for it is a gap the player hears
+    if (realtime_wanted() && plat_thread_realtime()) rt_log("audren: the render thread runs in real time (MKW_RTKIT)");
     const uint64_t frame_ns = (uint64_t)r->param.sample_count * 1000000000ull / (uint64_t)r->param.sample_rate;
     const double frame = (double)r->param.sample_count / r->param.sample_rate;
     uint64_t next = kern_now_ns();
     while (plat_cas32(&r->running, 0, 0)) {
         plat_mutex_lock(&r->lock);
+        // A suspended game (a hold: the pause key, a plugin's overlay; ov_system.c) has its renderer stopped, as the
+        // console stops a suspended application's audio: no voice advances and the game's audio thread, waiting on
+        // the event, waits with it, so the sound goes on where it stopped. The output stops as at a Stop (silence, no
+        // underrun counted) and starts again with its prefill.
+        int held = oe_suspended();
+        if (held != r->held) {
+            r->held = held;
+            audio_mixer_set_running(r, !held && r->state == 0);
+            rt_log("audren: the renderer %s with the game", held ? "stops" : "goes on");
+        }
+        if (held) {
+            plat_mutex_unlock(&r->lock);
+            plat_wait_ns(frame_ns);
+            next = kern_now_ns();
+            continue;
+        }
         if (r->state == 0) {
             voices_prepare(r);
             audio_mixer_render(r, frame);
@@ -378,6 +413,7 @@ static void render_thread(void *p) {
         if (next > now) plat_wait_ns(next - now);
         else if (now - next > 100000000ull) next = now;   // fell far behind (debugger, sleep): resynchronise
     }
+    plat_thread_realtime_end();
 }
 
 // ---- IAudioRenderer, as the host objects of audren_sf.c call it
@@ -414,7 +450,7 @@ void audren_update(AudioRenderer *r, const AudrenBuffer *out, const AudrenBuffer
 void audren_set_running(AudioRenderer *r, int on) {   // Start / Stop
     plat_mutex_lock(&r->lock);
     r->state = on ? 0 : 1;
-    audio_mixer_set_running(r, on);
+    audio_mixer_set_running(r, on && !r->held);   // a suspended game's Start waits for the end of the suspension
     plat_mutex_unlock(&r->lock);
 }
 

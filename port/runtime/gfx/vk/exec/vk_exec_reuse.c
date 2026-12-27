@@ -1,4 +1,4 @@
-// PW_REUSE=1|check|ab: a draw whose replay state equals the state of a
+// MKW_REUSE=1|check|ab: a draw whose replay state equals the state of a
 // draw recorded in one of the last submissions gets that draw's packets again (vk_rec_reuse.c) instead of being
 // replayed. MKW draws a race frame like the one two frames before (87.5 % of the draws, period 2: recruns.py), and
 // replaying a draw costs ~3.3 us of the replay thread (ceil*, medidas.tsv).
@@ -81,7 +81,7 @@ struct RuCap {
     RecWin win;
 };
 static RuCap CAPX;
-static int why_on = -1;   // PW_REUSE_WHY (key diagnosis below)
+static int why_on = -1;   // MKW_REUSE_WHY (key diagnosis below)
 static const VkTexImage *tex_resolve(uint64_t h, uint64_t *vh);
 static void kset_end(void);
 
@@ -95,7 +95,7 @@ static struct {
 static struct { uint64_t key; RuEnt *e; uint32_t gen; } *tab;
 static uint32_t cur_gen;
 static struct { uint64_t tsc[2], lap[5], vlap[2], klap, hits, armed, stored, bad[8], nocap, miss_none, miss_inputs, miss_destroy, miss_dep, miss_mem, miss_tex, miss_samp, miss_set,
-                check_ok, check_bad, check_hash, win_why[64], slap, alap, sets, sets_memo; } RS2;
+                check_ok, check_bad, check_hash, win_why[128], slap, alap, sets, sets_memo; } RS2;
 
 static uint64_t mix(uint64_t h, uint64_t w) { return (h ^ w) * 0xBF58476D1CE4E5B9ull ^ ((h ^ w) >> 31); }
 
@@ -120,14 +120,14 @@ static void ru_store_end(VkExec *ex, RuCap *c, int ok);
 
 static int mode_read(void) {
     if (ru_on >= 0) return ru_on;
-    const char *v = cfg_get("PW_REUSE");
+    const char *v = cfg_get("MKW_REUSE");
     ru_on = !v ? 0 : !strcmp(v, "check") ? 2 : !strcmp(v, "ab") ? 3 : !strcmp(v, "store") ? 4 : atoi(v) ? 1 : 0;
-    const char *par = cfg_get("PW_REPLAY_PAR");
+    const char *par = cfg_get("MKW_REPLAY_PAR");
     if (ru_on && !vk_pipeline_draw_cache()) {
-        rt_log("vk_reuse: PW_REUSE needs PW_DRAW_CACHE=1 (its sets outlive the submission): off");
+        rt_log("vk_reuse: MKW_REUSE needs MKW_DRAW_CACHE=1 (its sets outlive the submission): off");
         ru_on = 0;
     } else if (ru_on && (vk_mirror_on || (par && strcmp(par, "0")))) {   // not handled yet: mirrors' per-use sync, chunks
-        rt_log("vk_reuse: not with VRAM mirrors or PW_REPLAY_PAR yet: off");
+        rt_log("vk_reuse: not with VRAM mirrors or MKW_REPLAY_PAR yet: off");
         ru_on = 0;
     }
     if (ru_on) {
@@ -135,7 +135,7 @@ static int mode_read(void) {
         if (!tab) rt_fatal("vk_reuse: out of memory");
         rec_slots_on = 1;
         rt_log("vk_reuse: draws equal to an earlier submission's reuse its packets%s",
-               ru_on == 2 ? " (check: replayed as well and compared)" : ru_on == 3 ? " in the B blocks (PW_AB)" : "");
+               ru_on == 2 ? " (check: replayed as well and compared)" : ru_on == 3 ? " in the B blocks (MKW_AB)" : "");
     }
     return ru_on;
 }
@@ -192,14 +192,13 @@ static uint64_t tex_id(uint64_t h, const tex_t *t) {
     d.swizzle_pad = 0;
     return hbytes(mix(h, (uint64_t)(uintptr_t)t->mem), &d, sizeof d);
 }
-static uint64_t rt_hash(const VkExec *ex) {
-    const p_set_rt *r = &ex->rt;
+static uint64_t rt_hash(const p_set_rt *r) {
     uint64_t h = mix(0, (uint64_t)(uint32_t)r->n);
     for (int i = 0; i < 8; i++) {
-        h = tex_id(h, (ex->rt_has_color & (1u << i)) ? &ex->rt_color_val[i] : NULL);
+        h = tex_id(h, r->color[i]);
         h = r->has_cview[i] ? view_hash(mix(h, 1), &r->cview[i]) : mix(h, 0);
     }
-    h = tex_id(h, ex->rt_has_depth ? &ex->rt_depth_val : NULL);
+    h = tex_id(h, r->depth);
     return r->has_dview ? view_hash(mix(h, 1), &r->dview) : mix(h, 0);
 }
 
@@ -224,7 +223,7 @@ static VkPipeState pipe_norm(const VkPipeState *p) {
 }
 
 // The attachments written since the pass began are not in the key: they follow where the part was cut, which goes by
-// time (PW_SPLIT_US: 29 % of the draws repeated this part two frames later, ru11). They matter to a draw only through
+// time (MKW_SPLIT_US: 29 % of the draws repeated this part two frames later, ru11). They matter to a draw only through
 // a feedback barrier, which a cached window never holds: a hit needs none of the attachments it samples written now
 // (RuEnt.fbl_read).
 static uint32_t fb_key(const VkExec *ex) { (void)ex; return 0; }
@@ -232,18 +231,17 @@ static uint32_t fb_key(const VkExec *ex) { (void)ex; return 0; }
 // The targets' and fixed state's part of the key, kept with the raw bytes it was made from: consecutive draws mostly
 // share them, and comparing the bytes costs less than hashing them (ru21: key 1 100-1 900 ticks a draw).
 #define FIX_BYTES (offsetof(VkExec, pipe) + sizeof(VkPipeState) - offsetof(VkExec, vp))
-static struct { int valid; p_set_rt rt; uint64_t rth; uint8_t fix[FIX_BYTES]; uint64_t h; } KM;
+static struct { int valid; p_set_rt rt; uint8_t fix[FIX_BYTES]; uint64_t h; } KM;
 
 static uint64_t fixed_key(const VkExec *ex) {
-    uint64_t rh = rt_hash(ex);
-    if (KM.valid && KM.rth == rh && !memcmp(KM.fix, ex->vp, FIX_BYTES) && !memcmp(&KM.rt, &ex->rt, sizeof ex->rt)) return KM.h;
+    if (KM.valid && !memcmp(KM.fix, ex->vp, FIX_BYTES) && !memcmp(&KM.rt, &ex->rt, sizeof ex->rt)) return KM.h;
     // The game's targets and fixed state, pools and pipeline inputs; the resolved targets and pass sizes follow from
     // them (and hold struct padding: every key differed, ru4).
-    uint64_t h = rh;
+    uint64_t h = rt_hash(&ex->rt);
     h = hbytes(h, ex->vp, offsetof(VkExec, pipe) - offsetof(VkExec, vp));
     VkPipeState ps = pipe_norm(&ex->pipe);
     h = hbytes(h, &ps, sizeof ps);
-    memcpy(KM.fix, ex->vp, FIX_BYTES), KM.rt = ex->rt, KM.rth = rh, KM.h = h, KM.valid = 1;
+    memcpy(KM.fix, ex->vp, FIX_BYTES), KM.rt = ex->rt, KM.h = h, KM.valid = 1;
     return h;
 }
 
@@ -255,17 +253,18 @@ static uint64_t draw_key(const VkExec *ex, uint32_t op, const void *payload, siz
     // only matters while drawing is disabled, and then nothing is reused (active).
     h = mix(mix(h, (uint64_t)ex->in_pass | (uint64_t)ex->fbl_mask << 8 | (uint64_t)fb_key(ex) << 32), (uint64_t)ex->nfbl);
     h = hbytes(h, ex->fbl_img, sizeof ex->fbl_img[0] * (size_t)ex->nfbl);
+    h = mix(h, (uint64_t)(uintptr_t)ex->dopt_img);   // a draw sampling it restarts the pass (feedback_prepare)
     h = mix(h, (uint64_t)vk_exec_oq_state());
     return hbytes(h, payload, bytes) | 1;
 }
 
-// PW_REUSE_WHY=N (diagnosis): for the first N draws per submission whose key is new but whose program and payload an
+// MKW_REUSE_WHY=N (diagnosis): for the first N draws per submission whose key is new but whose program and payload an
 // earlier draw had, which parts of the key differ from that draw's.
 #define WHY_N 12
 static const char *const why_name[WHY_N] = {"rt", "viewports", "scissor..blend", "copy stride", "pools", "pipe formats",
                                              "pipe blend", "pipe state", "pipe vertex", "pass", "query", "prog stages"};
 static void key_parts(const VkExec *ex, uint64_t p[WHY_N]) {
-    p[0] = rt_hash(ex);
+    p[0] = rt_hash(&ex->rt);
     p[1] = hbytes(0, ex->vp, sizeof ex->vp + sizeof ex->has_vp);
     p[2] = hbytes(0, &ex->scissor, offsetof(VkExec, copy_stride) - offsetof(VkExec, scissor));
     p[3] = (uint64_t)ex->copy_stride;
@@ -275,7 +274,8 @@ static void key_parts(const VkExec *ex, uint64_t p[WHY_N]) {
     p[6] = hbytes(0, ps.blend, sizeof ps.blend);
     p[7] = hbytes(0, &ps.color, offsetof(VkPipeState, vattr) - offsetof(VkPipeState, color));
     p[8] = hbytes(0, ex->pipe.vattr, sizeof ex->pipe.vattr + sizeof ex->pipe.vstream);
-    p[9] = (uint64_t)ex->in_pass | (uint64_t)ex->fbl_mask << 8 | (uint64_t)fb_key(ex) << 32 | (uint64_t)ex->nfbl << 48;
+    p[9] = (uint64_t)ex->in_pass | (uint64_t)ex->fbl_mask << 8 | (uint64_t)fb_key(ex) << 32 | (uint64_t)ex->nfbl << 48 |
+           (uint64_t)!!ex->dopt_img << 63;
     p[10] = (uint64_t)vk_exec_oq_state();
     p[11] = (uint64_t)(uint32_t)ex->prog_stages;
 }
@@ -283,7 +283,7 @@ static struct { uint64_t pk; uint64_t parts[WHY_N]; p_set_rt rt; } *why_tab;
 static uint64_t why_cnt[WHY_N], why_seen;
 static void why_note(const VkExec *ex, const void *payload, size_t bytes, int miss) {
     if (why_on < 0) {
-        why_on = cfg_get("PW_REUSE_WHY") ? atoi(cfg_get("PW_REUSE_WHY")) : 0;
+        why_on = cfg_get("MKW_REUSE_WHY") ? atoi(cfg_get("MKW_REUSE_WHY")) : 0;
         if (why_on && !(why_tab = calloc(1u << 16, sizeof *why_tab))) rt_fatal("vk_reuse: out of memory");
     }
     if (!why_on) return;
@@ -308,7 +308,7 @@ static void why_note(const VkExec *ex, const void *payload, size_t bytes, int mi
     w->pk = pk, memcpy(w->parts, parts, sizeof parts), w->rt = ex->rt;
 }
 
-// With PW_REUSE_WHY: the share of a large submission's keys present among those of the large submission one and two
+// With MKW_REUSE_WHY: the share of a large submission's keys present among those of the large submission one and two
 // before (key stability, against what the cache finds).
 #define KP (WHY_N + 2)   // the key, program and payload alone, and program and payload with each part
 static uint64_t *kset[KP][3];
@@ -419,9 +419,6 @@ static int deps_of(const RecWin *w, uint8_t *sl, uint64_t *h) {
 }
 
 static void store(const VkExec *ex, RuCap *c) {
-    // (Port World) T13: a submission where a slot answer was pinned (PW_SLOT_PIN) stores no entry: its texture inputs
-    // carry the new registration's token with the pinned image
-    if (__atomic_load_n(&vk_tex_pin_epoch, __ATOMIC_RELAXED) == vk_texture_epoch()) return;
     uint8_t dsl[REC_SLOTS];
     uint64_t dh[REC_SLOTS];
     int ndep = deps_of(&c->win, dsl, dh);
@@ -655,7 +652,7 @@ static void ru_store_end(VkExec *ex, RuCap *c, int ok) {
         return;
     }
     if (c->bad) return (void)RS2.bad[c->bad & 7]++;
-    if (!ok) return (void)RS2.bad[0]++, (void)RS2.win_why[rec_cap_why() & 63]++;
+    if (!ok) return (void)RS2.bad[0]++, (void)RS2.win_why[rec_cap_why() & 127]++;
     store(ex, c);
 }
 
@@ -732,11 +729,17 @@ void ru_log(void) {
                (double)RS2.lap[4] / RS2.hits);
     char why[512];
     int k = 0;
-    for (int i = 0; i < 64; i++)
+    for (int i = 0; i < 128; i++)
         if (RS2.win_why[i] && k < (int)sizeof why - 40)
             k += snprintf(why + k, sizeof why - (size_t)k, " %s %llu",
-                          i == 1 ? "new-part" : i == 2 ? "fallback" : i < 5 ? "arrays" : i == 5 ? "pairs" : i == 63 ? "size" : i == 62 ? "last"
-                                                                                          : rec_op_name((uint32_t)i),
+                          i >= REC_WHY_OP ? rec_op_name((uint32_t)(i - REC_WHY_OP))
+                          : i == 1        ? "new-part"
+                          : i == 2        ? "fallback"
+                          : i < 5         ? "arrays"
+                          : i == 5        ? "pairs"
+                          : i == 62       ? "last"
+                          : i == 63       ? "size"
+                                          : "?",
                           (unsigned long long)RS2.win_why[i]);
     if (k) rt_log("perf: reuse: windows not kept by cause:%s", why);
     if (why_seen) {

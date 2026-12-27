@@ -1,4 +1,4 @@
-// The Mods page: scan, import, enable, delete. Enabling only writes config (portworld.ini's MODS order and the mod's
+// The Mods page: scan, import, enable, delete. Enabling only writes config (mkw.ini's MODS order and the mod's
 // switches); the game reads both at the next start, so nothing here touches the running game. The import runs
 // tools/mod/import.py in a child process on a thread, like launcher_setup.cpp runs prepare.py.
 #include <SDL3/SDL.h>
@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #endif
 
+#include "ui/launcher/launcher_proc.h"
 #include "imgui.h"
 #include "ui/launcher/launcher_setup.h"
 #include "ui/launcher/mods.h"
@@ -68,11 +69,11 @@ int mods_risk_draw(void) {
     ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetFontSize() * 30);
     ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.35f, 1), "%s", menu_text(UI_MOD_RISK));
     ImGui::PopTextWrapPos();
-    const char *ack = cfg_get("PW_MODS_ACK");
+    const char *ack = cfg_get("MKW_MODS_ACK");
     if (ack && !strcmp(ack, "1")) return 1;
     bool tick = false;
     if (ImGui::Checkbox(menu_text(UI_MOD_RISK_ACK), &tick) && tick) {
-        cfg_set("PW_MODS_ACK", "1");
+        cfg_set("MKW_MODS_ACK", "1");
         cfg_save();
     }
     return tick;
@@ -119,7 +120,7 @@ static int oldest_cb(const char *name, int kind, uint64_t, void *) {
 }
 
 void mods_before_play(const char *player_dir) {
-    const char *on = cfg_get("PW_MODS"), *played = cfg_get("PW_MODS_PLAYED");
+    const char *on = cfg_get("MKW_MODS"), *played = cfg_get("MKW_MODS_PLAYED");
     if (!strcmp(on ? on : "", played ? played : "")) return;
     if (on && *on) {
         CopyCtx c = {};
@@ -145,7 +146,7 @@ void mods_before_play(const char *player_dir) {
             }
         }
     }
-    cfg_set("PW_MODS_PLAYED", on ? on : "");
+    cfg_set("MKW_MODS_PLAYED", on ? on : "");
     cfg_save();
 }
 
@@ -206,7 +207,7 @@ static int json_value(const char *json, const char *key, char *out, size_t cap) 
     return 1;
 }
 
-// mod.json's "switches": {"PW_A": "1", ...} into the mod (our own files: flat, PW_ keys, short values).
+// mod.json's "switches": {"MKW_A": "1", ...} into the mod (our own files: flat, MKW_ keys, short values).
 static void json_switches(const char *json, Mod *m) {
     const char *p = strstr(json, "\"switches\"");
     if (!p || !(p = strchr(p, '{'))) return;
@@ -230,6 +231,25 @@ static void json_switches(const char *json, Mod *m) {
         s->value[vn] = 0;
         p = ve;
     }
+}
+
+// A mod that is only a theme of the new interface (theme.ini or theme.yaml: ui/shell/host/shell_themes.cpp) and brings
+// nothing the game loads: the classic page leaves it out (launcher.cpp), since turning it on there did nothing; the new
+// interface's Mods page (ui/pages/mods) shows it with its colours. dir: the mod's folder.
+static int theme_only(const char *dir, const Mod *m) {
+    char p[PLAT_PATH_MAX * 2 + 48];
+    int theme = 0;
+    static const char *const themes[] = {"theme.ini", "theme.yaml"}, *const loaded[] = {"romfs", "exefs", "plugin"};
+    for (const char *f : themes) {
+        snprintf(p, sizeof p, "%s/%s", dir, f);
+        theme |= plat_file_exists(p);
+    }
+    if (!theme || m->has_romfs || m->has_exefs || m->has_plugin || m->nswitches || m->code) return 0;
+    for (const char *d : loaded) {   // copied in by hand: no mod.json says what it holds
+        snprintf(p, sizeof p, "%s/%s", dir, d);
+        if (plat_dir_exists(p)) return 0;
+    }
+    return 1;
 }
 
 static int list_cb(const char *name, int kind, uint64_t, void *) {
@@ -273,6 +293,14 @@ static int list_cb(const char *name, int kind, uint64_t, void *) {
         }
         json_switches(json, m);
     }
+    if (!m->has_plugin) {   // a mod copied in by hand, without the import's mod.json, still shows its plugin
+        char plugin[PLAT_PATH_MAX * 2 + 32];
+        snprintf(plugin, sizeof plugin, "%s/mods/%s/plugin", cfg_game_dir(), name);
+        m->has_plugin = plat_dir_exists(plugin);
+    }
+    char dir[PLAT_PATH_MAX * 2 + 16];
+    snprintf(dir, sizeof dir, "%s/mods/%s", cfg_game_dir(), name);
+    m->theme_only = theme_only(dir, m);
     G.n++;
     return 1;
 }
@@ -283,7 +311,7 @@ static void conflicts_load(void);   // .merged/conflicts.json, defined below
 static void rewrite_choices(const char *archive, const char *inner, const char *winner, const char *drop_mod);
 void mods_merge_start(const char *exe_dir);        // merge worker, defined below (public: mods.h)
 static int mod_enabled(const char *name) {
-    const char *mods = cfg_get("PW_MODS");
+    const char *mods = cfg_get("MKW_MODS");
     if (!mods || !*mods) return 0;
     char copy[4096];
     snprintf(copy, sizeof copy, "%s", mods);
@@ -323,7 +351,7 @@ void mods_apply(void) {
         if (!G.mods[i].enabled) continue;
         for (int s = 0; s < G.mods[i].nswitches; s++) {
             char var[96];
-            snprintf(var, sizeof var, "PW_%s", G.mods[i].switches[s].name);
+            snprintf(var, sizeof var, "MKW_%s", G.mods[i].switches[s].name);
             cfg_set(var, G.mods[i].switches[s].value);
         }
     }
@@ -337,7 +365,7 @@ static void remove_tree(const char *path);
 static void set_enabled(const char *name, int on) {
     char keep[MODS_MAX][MOD_NAME_MAX], cur[4096];
     int nk = 0;
-    const char *mods = cfg_get("PW_MODS");
+    const char *mods = cfg_get("MKW_MODS");
     snprintf(cur, sizeof cur, "%s", mods ? mods : "");
     for (char *t = strtok(cur, ","); t && nk < MODS_MAX; t = strtok(NULL, ",")) {
         while (*t == ' ') t++;
@@ -352,7 +380,7 @@ static void set_enabled(const char *name, int on) {
     }
     if (!on) rewrite_choices(nullptr, nullptr, nullptr, name);   // a disabled mod's picks go with it
     mark_rebuild(name);
-    cfg_set("PW_MODS", out);
+    cfg_set("MKW_MODS", out);
     mods_refresh(G.exe_dir);
     mods_apply();   // saves too
     mods_merge_start(G.exe_dir);   // re-merges the enabled mods' shared archives
@@ -377,7 +405,7 @@ static void exefs_root(char *out, size_t cap) {
         snprintf(out, cap, "%s", g_exefs_override);
         return;
     }
-    const char *e = cfg_get("PW_EXEFS");
+    const char *e = cfg_get("MKW_EXEFS");
     if (e && *e)
         snprintf(out, cap, "%s", e);
     else
@@ -389,7 +417,7 @@ static void romfs_root(char *out, size_t cap) {
         snprintf(out, cap, "%s", g_romfs_override);
         return;
     }
-    const char *linked = cfg_get("PW_ROMFS");
+    const char *linked = cfg_get("MKW_ROMFS");
     if (linked && *linked)
         snprintf(out, cap, "%s", linked);
     else
@@ -611,7 +639,7 @@ static int SDLCALL reader(void *) {
         on_line(line);
     }
     int code = -1;
-    SDL_WaitProcess(G.proc, true, &code);
+    proc_wait(G.proc, true, &code);
     SDL_DestroyProcess(G.proc);
     G.proc = nullptr;
     ModsState s = mods_state();
@@ -654,7 +682,7 @@ void mods_import_start(const char *exe_dir) {
     args[na] = nullptr;
     rt_log("mods: %s %s --game %s %s %s%s%s", python, script, cfg_game_dir(), kind, G.pick,
            G.name[0] ? " --name " : "", G.name[0] ? G.name : "");
-    G.proc = SDL_CreateProcess(args, true);
+    G.proc = proc_spawn(args, true);
     if (!G.proc) {
         set_finished(-1, "", SDL_GetError());
         return;
@@ -710,7 +738,7 @@ static int SDLCALL merge_reader(void *) {
         merge_line(line);
     }
     int code = -1;
-    SDL_WaitProcess(G.mproc, true, &code);
+    proc_wait(G.mproc, true, &code);
     SDL_DestroyProcess(G.mproc);
     G.mproc = nullptr;
     int ok = code == 0;
@@ -743,13 +771,13 @@ void mods_merge_start(const char *exe_dir) {
     }
     char romfs[PLAT_PATH_MAX * 2], mods[4096], choices[PLAT_PATH_MAX * 2];
     romfs_root(romfs, sizeof romfs);
-    const char *list = cfg_get("PW_MODS");
+    const char *list = cfg_get("MKW_MODS");
     snprintf(mods, sizeof mods, "%s", list ? list : "");
     snprintf(choices, sizeof choices, "%s/mods/choices.json", cfg_game_dir());
     const char *args[] = {python, "-I", script, "--game", cfg_game_dir(), "--romfs", romfs,
                           "--enable", mods, "--choices", choices, nullptr};
     rt_log("mods: merge %s", mods);
-    G.mproc = SDL_CreateProcess(args, true);
+    G.mproc = proc_spawn(args, true);
     if (!G.mproc) {
         merge_finished(-1, "", SDL_GetError());
         return;
@@ -809,12 +837,17 @@ static void conflicts_load(void) {
         if (!json_string(&q, "archive", c->archive, sizeof c->archive)) break;
         if (!json_string(&q, "inner", c->inner, sizeof c->inner)) break;
         if (!json_string(&q, "winner", c->winner, sizeof c->winner)) break;
-        c->resolved = strstr(q, "\"resolved\": true") != NULL;
+        const char *end = strchr(q, '}');
+        if (!end) break;
+        const char *resolved = strstr(q, "\"resolved\": true");
+        const char *original = strstr(q, "\"has_original\": true");
+        c->resolved = resolved && resolved < end;
+        c->has_original = original && original < end;
         // the mods array of this object: names until the closing bracket
         const char *m = strstr(p, "\"mods\"");
-        if (!m) break;
+        if (!m || m >= end) break;
         m = strchr(m, '[');
-        if (!m) break;
+        if (!m || m >= end) break;
         m++;
         char name[MOD_NAME_MAX];
         while (c->nmods < 8) {
@@ -830,7 +863,7 @@ static void conflicts_load(void) {
             else break;
         }
         G.nconflicts++;
-        p = q;
+        p = end + 1;
     }
     rt_log("mods: conflicts file %s (%d bytes)", path, (int)n);
 }
@@ -894,7 +927,7 @@ void mods_conflict_pick(const char *archive, const char *inner) {
         while (k < c->nmods && strcmp(c->mods[k], c->winner)) k++;
         const char *win;
         if (k < c->nmods - 1) win = c->mods[k + 1];
-        else if (k == c->nmods - 1) win = "vanilla";
+        else if (k == c->nmods - 1 && c->has_original) win = "vanilla";
         else win = c->nmods ? c->mods[0] : "vanilla";
         rewrite_choices(archive, inner, win, nullptr);
         mods_merge_start(G.exe_dir);
@@ -925,19 +958,19 @@ void mods_merge_sync(const char *exe_dir) {
     }
     char romfs[PLAT_PATH_MAX * 2], mods[4096], choices[PLAT_PATH_MAX * 2];
     romfs_root(romfs, sizeof romfs);
-    const char *list = cfg_get("PW_MODS");
+    const char *list = cfg_get("MKW_MODS");
     snprintf(mods, sizeof mods, "%s", list ? list : "");
     snprintf(choices, sizeof choices, "%s/mods/choices.json", cfg_game_dir());
     const char *args[] = {python, "-I", script, "--game", cfg_game_dir(), "--romfs", romfs,
                           "--enable", mods, "--choices", choices, nullptr};
     rt_log("mods: merge at Play %s", mods);
-    SDL_Process *proc = SDL_CreateProcess(args, false);   // output inherits ours: the log shows it
+    SDL_Process *proc = proc_spawn(args, false);   // output inherits ours: the log shows it
     if (!proc) {
         rt_log("mods: merge at Play failed to start: %s", SDL_GetError());
         return;
     }
     int code = -1;
-    SDL_WaitProcess(proc, true, &code);
+    proc_wait(proc, true, &code);
     SDL_DestroyProcess(proc);
     rt_log("mods: merge at Play ended with code %d", code);
     mods_refresh(exe_dir);

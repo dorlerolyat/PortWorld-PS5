@@ -13,25 +13,27 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runner"))
+
+import logread  # noqa: E402  the end, last frame, phases and race start, as run.py summary reads them
+import report  # noqa: E402
+
 PERF = re.compile(r"perf: frame (\d+): interval avg ([\d.]+) ms max ([\d.]+) ms.*?(?:world (-?[\d.]+) s)?$")
-FRAME = re.compile(r"(?:perf|present|vk_exec|seq: \w+ \w+)\D*frame (\d+)")
 VRAM = re.compile(r"mem: vram frame (\d+): vma \d+ blocks (\d+) MiB.*heap1 (\d+)/(\d+) MiB")
-SEQ = re.compile(r"seq: enter (\w+) frame (\d+)")
-RACE = re.compile(r"seq: watch off at the start of (\w+) frame (\d+)")
+RACE = logread.RACE
 # "has another format ... rewritten": a file of ours that every run throws away (pipeline-keys.bin from 05/11/2026 to
 # 06/11/2026: the boot prewarm read nothing for a day and no summary showed it)
 SPEED = re.compile(r"game: speed ([\d.]+)x over ([\d.]+) s \((\d+) frames, (\d+) interval changes")
 SLOW = 0.98  # game seconds per real second below which the game runs in slow motion (runtime/core/boot/game.c)
-FAIL = re.compile(r"\[host\] ((?:[\w ]+: )+)(.*?(?:[a-z] failed|not implemented|cannot \w+|over PW_\w+|device lost|another format.*rewritten))")
+FAIL = re.compile(r"\[host\] ((?:[\w ]+: )+)(.*?(?:[a-z] failed|not implemented|cannot \w+|over MKW_\w+|device lost|another format.*rewritten))")
 
 
-def pct(xs: list[float], q: float) -> float:
-    return sorted(xs)[min(len(xs) - 1, int(q * len(xs)))]
+pct = report.pct   # the same rank rule as run.py summary's
 
 
 def frames(label: str, xs: list[tuple[float, float]]) -> str:
     if not xs:
-        return f"{label}: no perf lines (PW_TRACE=perf or PW_FLIGHT prints them every 60 frames; runtime/core/diag/perf.c perf_base)"
+        return f"{label}: no perf lines (MKW_TRACE=perf or MKW_FLIGHT prints them every 60 frames; runtime/core/diag/perf.c perf_base)"
     avg = [a for a, _ in xs]
     return (
         f"{label}: {len(xs)} windows of 60 frames, interval median {statistics.median(avg):.1f} ms, "
@@ -40,7 +42,7 @@ def frames(label: str, xs: list[tuple[float, float]]) -> str:
 
 
 def host_time(lines: list[str]) -> list[str]:
-    """The last PW_HOST_TIME census, its five costliest functions."""
+    """The last MKW_HOST_TIME census, its five costliest functions."""
     starts = [i for i, ln in enumerate(lines) if "host time: frame" in ln]
     if not starts:
         return []
@@ -80,28 +82,26 @@ def summary(path: Path) -> list[str]:
     text = "\n".join(lines)
     out = [f"== {path}"]
 
-    fatal = [ln for ln in lines if "FATAL: " in ln or "fatal signal" in ln or "in lifted function" in ln]
-    exits = [ln for ln in lines if re.search(r"PW_SEQ_EXIT: .*exit|window closed; exiting|frametime: exit", ln)]
-    if fatal:
-        out.append("end: " + " | ".join(ln.strip()[:200] for ln in fatal[:3]))
-    elif exits:
-        out.append("end: " + exits[0].split("] ", 1)[-1][:160])
+    f = logread.read(path)
+    if f.fatal:
+        out.append("end: " + " | ".join(f.fatal))
+    elif f.end_line:
+        out.append("end: " + f.end_line[:160])
     else:
         out.append("end: no exit line (killed: timeout, ctl stop, OOM; or still running)")
 
-    last = max((int(m[1]) for m in FRAME.finditer(text)), default=0)
-    seq = [(m[1], m[2]) for m in SEQ.finditer(text)]
-    phases = [n for i, (n, _) in enumerate(seq) if i == 0 or seq[i - 1][0] != n]
-    out.append(f"last frame {last}" + (f"; phases ({len(phases)}): ... {' > '.join(phases[-6:])}" if phases else ""))
+    names = [p["node"] for p in f.phases]
+    phases = [n for i, n in enumerate(names) if i == 0 or names[i - 1] != n]
+    out.append(f"last frame {f.last_frame}" + (f"; phases ({len(phases)}): ... {' > '.join(phases[-6:])}" if phases else ""))
 
-    race = RACE.search(text)
+    race = f.race_start
     if race:
-        out.append(f"race start: {race[1]} at frame {race[2]}")
+        out.append(f"race start: {race['node']} at frame {race['frame']}")
     pre, inrace = [], []
     for ln in lines:
         m = PERF.search(ln)
         if m:  # in the race: the world clock runs, or (logs where it stays 0) past the race's first frame
-            racing = (m[4] is not None and float(m[4]) > 0) or (race is not None and int(m[1]) > int(race[2]))
+            racing = (m[4] is not None and float(m[4]) > 0) or (race is not None and int(m[1]) > race["frame"])
             (inrace if racing else pre).append((float(m[2]), float(m[3])))
     out.append(frames("before the race" if inrace else "frames", pre))
     if inrace:

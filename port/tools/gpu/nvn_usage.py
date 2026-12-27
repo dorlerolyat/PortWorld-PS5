@@ -5,7 +5,7 @@ into a global (nvnDeviceGetProcAddress in one loader function) and calls through
 some other function is a use. A lower bound: code that reaches a slot through a pointer to the whole table is not seen.
 
 Usage: uv run tools/gpu/nvn_usage.py [--db build/bindb.sqlite] [--out build/nvn_usage.csv] [--nvn1 FILE]
---nvn1: NVN1 proc names, one per line (default nvn1_procs.txt here) to mark the new ones.
+--nvn1: NVN1 proc names, one per line (default nvn1_procs.txt here, from totk-pc-recomp) to mark the new ones.
 """
 
 import argparse

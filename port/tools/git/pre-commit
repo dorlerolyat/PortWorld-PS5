@@ -4,7 +4,7 @@
 # Installed by: git config core.hooksPath tools/git
 set -euo pipefail
 
-marker='PW_RECOMP_'"GENERATED_FROM_GAME_CODE"
+marker='MKW_RECOMP_'"GENERATED_FROM_GAME_CODE"
 bad=$(git diff --cached --name-only -z --diff-filter=ACM | xargs -0 -r grep -l --binary-files=text -F "$marker" -- || true)
 if [[ -n $bad ]]; then
     echo "pre-commit: game-derived generated code staged:" >&2
@@ -21,6 +21,13 @@ fi
 tools/git/shebangs.sh
 # A setting read with cfg_value/int/double/bool needs its row in runtime/core/base/cfg.c, or the game stops when it runs.
 uv run --quiet tools/git/cfg_rows.py
+# A tool that rewrites a shared helper (gh api, a file's hash, frames.tsv, build/run) instead of using it (AGENTS.md).
+uv run --quiet tools/git/shared_helpers.py
+# The tests of the staged files (their mirror under tests/ and the tests citing them, tools/tests/affected.py): the
+# launcher's SDL stubs failed only in CI, and 60a6bc4b's cfg.c keys out of order stopped every PR's gate (02/12/2026).
+uv run --quiet tools/tests/affected.py --staged --run
+# tests/ mirrors the source tree: where a test goes and what it is called (tools/tests/layout.py).
+uv run --quiet tools/tests/layout.py
 # Docs that no longer match the repo (READMEs, links, progress bars): tools/docs/check.py lists them.
 uv run --quiet tools/docs/check.py
 # A maintainer's private notes, cloned as dev/ (ignored), bring their own checks.

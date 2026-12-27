@@ -3,9 +3,9 @@
 // arguments, on the guest main thread. Checks that each one matches a relocation of the loaded modules, then the
 // values: language, operation mode, notification messages, account, time round trips, controllers, codec state,
 // graphics records, the system events behind nfp and vi, the software keyboard with arguments built by the guest SDK
-// (answers from PW_SWKBD_ANSWER, then the window pressed by PW_SWKBD_TEST) and the shared fonts when
+// (answers from MKW_SWKBD_ANSWER, then the window pressed by MKW_SWKBD_TEST) and the shared fonts when
 // tools/extract_fonts.py has written them. The named fatal stubs, and the account UID of a second run, are checked in
-// child processes (this executable again, PW_PROBE_SERVICES_CHILD=<case>). The overrides only MKW imports
+// child processes (this executable again, MKW_PROBE_SERVICES_CHILD=<case>). The overrides only MKW imports
 // (ov_mkw_list.h) are rows of the same table, called by ov_mkw_probe.c through the helpers of ov_probe.h.
 #include <math.h>
 #include <stdarg.h>
@@ -27,7 +27,7 @@
 #include "ui_text.h"
 #include "ov_probe.h"
 
-#define CHILD_ENV "PW_PROBE_SERVICES_CHILD"
+#define CHILD_ENV "MKW_PROBE_SERVICES_CHILD"
 #define TRY_WAIT_SYSTEM_EVENT "_ZN2nn2os18TryWaitSystemEventEPNS0_15SystemEventTypeE"
 
 typedef struct { const char *key, *name; int fatal; uint64_t addr; int bound, calls; } Ov;
@@ -181,7 +181,7 @@ static const char *const observers[] = {"_ZN2nn2os21AllocateAddressRegionEPmm", 
 
 // Fatal stubs, each in its own child process: the case name, the override, what its FATAL line must say and an
 // environment variable the child runs with (the shared fonts: a font directory that does not exist).
-#define NO_FONTS "PW_SHARED_FONTS=:probe-services:no-such-dir"
+#define NO_FONTS "MKW_SHARED_FONTS=:probe-services:no-such-dir"
 static const struct { const char *child, *key, *fatal, *env; } fatals[] = {
     {"opus", "codec.Decode", "FATAL: nn::codec::DecodeOpusInterleavedWithHardware"},
     {"font-address", "pl.GetSharedFontAddress", "FATAL: nn::pl::GetSharedFontAddress(0)", NO_FONTS},
@@ -279,59 +279,63 @@ static char *lang(void) {
 static void set_env(const char *name, const char *value) { plat_setenv(name, value ? value : ""); }
 
 static void probe_oe(void) {
-    char *keep_lang = cfg_get("PW_LANG") ? strdup(cfg_get("PW_LANG")) : NULL;
-    char *keep_locale = cfg_get("PW_LOCALE") ? strdup(cfg_get("PW_LOCALE")) : NULL;
-    char *keep_menu = cfg_get("PW_MENU_LANG") ? strdup(cfg_get("PW_MENU_LANG")) : NULL;
-    set_env("PW_MENU_LANG", NULL);   // the locale cases: a menu language from portworld.ini would decide instead
+    char *keep_lang = cfg_get("MKW_LANG") ? strdup(cfg_get("MKW_LANG")) : NULL;
+    char *keep_locale = cfg_get("MKW_LOCALE") ? strdup(cfg_get("MKW_LOCALE")) : NULL;
+    char *keep_menu = cfg_get("MKW_MENU_LANG") ? strdup(cfg_get("MKW_MENU_LANG")) : NULL;
+    set_env("MKW_MENU_LANG", NULL);   // the locale cases: a menu language from mkw.ini would decide instead
     static const struct { const char *lang, *locale, *want; } cases[] = {
         {NULL, "en-US", "en-US"}, {NULL, "be-BY", "en-US"}, {NULL, "xx", "en-US"},     {NULL, "ja-JP", "ja"},
         {NULL, "fr-CA", "fr-CA"}, {NULL, "es-MX", "es-419"}, {NULL, "es_ES", "es"},     {NULL, "zh-Hant-TW", "zh-Hant"},
         {NULL, "zh-CN", "zh-Hans"}, {NULL, "en-GB", "en-GB"}, {NULL, "ru", "ru"},       {"ja", "fr-FR", "ja"},
+        {"zh-CN", "en-US", "zh-Hans"}, {"zh-TW", "en-US", "zh-Hant"},
         {"en-US", NULL, "en-US"}, {NULL, "ca-ES", "es"}, {NULL, "eu", "es"},       {NULL, "pl-PL", "en-US"}, {"ca", NULL, "es"},
-        {NULL, "tr-TR", "en-GB"}, {"tr", NULL, "en-GB"}};
+        {NULL, "tr-TR", "en-GB"}, {"tr", NULL, "en-GB"}, {NULL, "vi-VN", "en-GB"}, {"vi", NULL, "en-GB"},
+        {NULL, "uk-UA", "en-GB"}, {"uk", NULL, "en-GB"}, {NULL, "id-ID", "en-GB"},
+        {"id", NULL, "en-GB"}, {NULL, "ar-SA", "en-GB"}, {"ar", NULL, "en-GB"}, {NULL, "hi-IN", "en-GB"},
+        {"hi", NULL, "en-GB"}};
     int bad = 0;
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
-        set_env("PW_LANG", cases[i].lang);
-        set_env("PW_LOCALE", cases[i].locale);
+        set_env("MKW_LANG", cases[i].lang);
+        set_env("MKW_LOCALE", cases[i].locale);
         const char *got = lang();
         if (strcmp(got, cases[i].want)) {
             bad++;
-            printf("  FAIL: language for PW_LANG=%s PW_LOCALE=%s is %s, not %s\n", cases[i].lang ? cases[i].lang : "",
+            printf("  FAIL: language for MKW_LANG=%s MKW_LOCALE=%s is %s, not %s\n", cases[i].lang ? cases[i].lang : "",
                    cases[i].locale ? cases[i].locale : "", got, cases[i].want);
         }
     }
     // Automatic follows a menu language the game ships or we rebuild (ca, tr); the menu's "en" keeps the locale's English
     static const struct { const char *menu, *locale, *want; } menus[] = {
-        {"ja", "en-US", "ja"}, {"en", "en-GB", "en-GB"}, {"en", "de-DE", "en-US"}, {"uk", "de-DE", "de"}, {"tr", "de-DE", "en-GB"},
+        {"ja", "en-US", "ja"}, {"en", "en-GB", "en-GB"}, {"en", "de-DE", "en-US"}, {"uk", "de-DE", "en-GB"}, {"tr", "de-DE", "en-GB"}, {"vi", "de-DE", "en-GB"},
         {"zh-Hant", "en-US", "zh-Hant"}, {"pt-BR", "pt-PT", "pt-BR"}, {"ca", "en-US", "es"}};
-    set_env("PW_LANG", NULL);
+    set_env("MKW_LANG", NULL);
     for (size_t i = 0; i < sizeof menus / sizeof *menus; i++) {
-        set_env("PW_MENU_LANG", menus[i].menu);
-        set_env("PW_LOCALE", menus[i].locale);
+        set_env("MKW_MENU_LANG", menus[i].menu);
+        set_env("MKW_LOCALE", menus[i].locale);
         const char *got = lang();
         if (strcmp(got, menus[i].want)) {
             bad++;
-            printf("  FAIL: language for PW_MENU_LANG=%s PW_LOCALE=%s is %s, not %s\n", menus[i].menu,
+            printf("  FAIL: language for MKW_MENU_LANG=%s MKW_LOCALE=%s is %s, not %s\n", menus[i].menu,
                    menus[i].locale, got, menus[i].want);
         }
     }
-    set_env("PW_MENU_LANG", NULL);
-    set_env("PW_LANG", NULL);
-    set_env("PW_LOCALE", NULL);
+    set_env("MKW_MENU_LANG", NULL);
+    set_env("MKW_LANG", NULL);
+    set_env("MKW_LOCALE", NULL);
     char sys[16];
     snprintf(sys, sizeof sys, "%s", lang());
-    set_env("PW_LOCALE", "en-US");
+    set_env("MKW_LOCALE", "en-US");
     char def[16];
     snprintf(def, sizeof def, "%s", lang());
-    set_env("PW_LANG", keep_lang);
-    set_env("PW_LOCALE", keep_locale);
-    set_env("PW_MENU_LANG", keep_menu);
+    set_env("MKW_LANG", keep_lang);
+    set_env("MKW_LOCALE", keep_locale);
+    set_env("MKW_MENU_LANG", keep_menu);
     free(keep_lang);
     free(keep_locale);
     free(keep_menu);
     checks++;
     failures += bad > 0;
-    printf("oe: language %s by default (en-US locale), %s for this Windows user locale; %d locale, PW_LANG and menu cases %s\n",
+    printf("oe: language %s by default (en-US locale), %s for this Windows user locale; %d locale, MKW_LANG and menu cases %s\n",
            def, sys, (int)(sizeof cases / sizeof *cases + sizeof menus / sizeof *menus), bad ? "FAILED" : "ok");
 
     CALL("oe.Initialize", 0);
@@ -529,18 +533,18 @@ static void probe_feedback(uint32_t pid, uint32_t style) {
           "six-axis handle %#x", sh[0]);
     CHECK((int32_t)CALL("hid.GetVibrationDeviceHandles", U(dual), 2, U(&zero), 4) == 2 && dual[0] == 5 &&
           dual[1] == 0x10005, "Joy-Con pair vibration handles %#x %#x (SDK: 0x5 0x10005)", dual[0], dual[1]);
-    char *keep_r = cfg_get("PW_RUMBLE") ? strdup(cfg_get("PW_RUMBLE")) : NULL;
-    char *keep_m = cfg_get("PW_MOTION") ? strdup(cfg_get("PW_MOTION")) : NULL;
-    set_env("PW_RUMBLE", "0");
-    set_env("PW_MOTION", "0");
+    char *keep_r = cfg_get("MKW_RUMBLE") ? strdup(cfg_get("MKW_RUMBLE")) : NULL;
+    char *keep_m = cfg_get("MKW_MOTION") ? strdup(cfg_get("MKW_MOTION")) : NULL;
+    set_env("MKW_RUMBLE", "0");
+    set_env("MKW_MOTION", "0");
     uint32_t none[2] = {0xdead, 0xdead}, six_off[2] = {0};
     CHECK((int32_t)CALL("hid.GetVibrationDeviceHandles", U(none), 2, U(&pid), style) == 0 && none[0] == 0xdead,
-          "PW_RUMBLE=0 still reports vibration handles");
-    // PW_MOTION is live: the handle stays (the sensor reads at rest while it is 0)
+          "MKW_RUMBLE=0 still reports vibration handles");
+    // MKW_MOTION is live: the handle stays (the sensor reads at rest while it is 0)
     CHECK((int32_t)CALL("hid.GetSixAxisSensorHandles", U(six_off), 2, U(&pid), style) == 1 && six_off[0] == sh[0],
-          "PW_MOTION=0 drops the six-axis handle %#x", six_off[0]);
-    set_env("PW_RUMBLE", keep_r);
-    set_env("PW_MOTION", keep_m);
+          "MKW_MOTION=0 drops the six-axis handle %#x", six_off[0]);
+    set_env("MKW_RUMBLE", keep_r);
+    set_env("MKW_MOTION", keep_m);
     free(keep_r);
     free(keep_m);
 
@@ -610,7 +614,7 @@ static int controller_applet(int8_t lo, int8_t hi, uint32_t *selected) {
     return (int8_t)res[0];
 }
 
-// Two players on two virtual gamepads (PW_VIRTUAL_PADS=2, set before the input starts): player 2 is id 1 docked, and
+// Two players on two virtual gamepads (MKW_VIRTUAL_PADS=2, set before the input starts): player 2 is id 1 docked, and
 // in handheld mode only once the applet handed out two players. Player 1 the handheld controller again after a
 // one-player applet.
 static void probe_two_players(uint32_t pid) {
@@ -631,7 +635,7 @@ static void probe_two_players(uint32_t pid) {
 static void probe_input(void) {
     uint32_t pid = ov_handheld() ? 0x20 : 0, other = ov_handheld() ? 0 : 0x20, ids[3] = {0, 0x20, 1};
     uint32_t style = ov_handheld() ? 2 : 1;
-    set_env("PW_VIRTUAL_PADS", "2");
+    set_env("MKW_VIRTUAL_PADS", "2");
     CALL("hid.InitializeNpad", 0);
     CALL("hid.SetSupportedNpadIdType", U(ids), 3);
     CALL("hid.SetSupportedNpadStyleSet", 3);
@@ -833,9 +837,9 @@ static void probe_swkbd(void) {
         arg[KB_UTF8] = (uint8_t)k->utf8;
         memcpy(arg + ARG_WORK, &w, 8), memcpy(arg + ARG_WORK_SIZE, &ws, 8);
         if (k->initial) rt_call(gc, initial, 2, U(arg), U(u16(k->initial)));
-        set_env(k->window ? "PW_SWKBD_TEST" : "PW_SWKBD_ANSWER", k->answer);
+        set_env(k->window ? "MKW_SWKBD_TEST" : "MKW_SWKBD_ANSWER", k->answer);
         uint32_t r = (uint32_t)CALL("swkbd.ShowKeyboard", U(str), U(arg));
-        set_env("PW_SWKBD_TEST", NULL), set_env("PW_SWKBD_ANSWER", NULL);
+        set_env("MKW_SWKBD_TEST", NULL), set_env("MKW_SWKBD_ANSWER", NULL);
         int ok = r == k->result && (k->utf8 ? !strcmp((const char *)out, k->want) : u16_is(out, k->want));
         checks++;
         if (!ok) bad++, printf("  FAIL: swkbd case %d (%s%s): result %#x\n", i, k->window ? "window " : "", k->answer, r);
@@ -854,7 +858,7 @@ static void probe_swkbd(void) {
 // ---- the menu's input gate: Minus+Plus (or the Guide button) is consumed, a menu that is open leaves the game a neutral pad
 static void probe_menu_gate(void) {
     const uint64_t minus = 1ull << 11, plus = 1ull << 10, a = 1ull;
-    cfg_set("PW_MENU_SHORTCUT", "minus_plus");
+    cfg_set("MKW_MENU_SHORTCUT", "minus_plus");
     int held = 0;
     int32_t st[4] = {100, -200, 300, -400};
     uint64_t b = minus | a;   // Minus alone, a frame before Plus: reaches the guest unchanged
@@ -889,7 +893,7 @@ static void probe_menu_gate(void) {
     CHECK(!t5 && b == (minus | a) && !held, "Minus after the release did not pass: buttons %#llx", (unsigned long long)b);
     printf("menu gate: Minus alone passes, Minus+Plus is consumed and toggles once per hold, an open menu gives a neutral pad\n");
     // Guide mode: Minus+Plus pass through, the Guide button toggles once per press
-    cfg_set("PW_MENU_SHORTCUT", "guide");
+    cfg_set("MKW_MENU_SHORTCUT", "guide");
     held = 0;
     b = minus | plus | a;   // the chord is a game press now, not the shortcut
     int g1 = input_menu_gate(&held, 0, &b, st, 0);
@@ -911,8 +915,62 @@ static void probe_menu_gate(void) {
     int g4 = input_menu_gate(&held, 1, &b, st, 1);
     CHECK(!g4 && b == 0 && st[0] == 0 && st[1] == 0 && st[2] == 0 && st[3] == 0,
           "guide mode menu open: toggle %d buttons %#llx", g4, (unsigned long long)b);
-    cfg_set("PW_MENU_SHORTCUT", "minus_plus");
+    cfg_set("MKW_MENU_SHORTCUT", "minus_plus");
     printf("menu gate (guide): Minus+Plus passes through, Guide toggles once per press, an open menu gives a neutral pad\n");
+}
+
+// ---- the hacks' pairs on the controller (MKW_HACK_PAD): Minus + ZR / ZL / R are F2 / F3 / F4 while their hack listens
+static void probe_hack_gate(void) {
+    const uint64_t minus = 1ull << 11, zr = 1ull << 9, zl = 1ull << 8, r = 1ull << 7, a = 1ull, l3 = 1ull << 4;
+    const int all[3] = {1, 1, 1}, none[3] = {0, 0, 0};
+    int latch[3] = {0, 0, 0};
+    cfg_set("MKW_HACK_PAD", "minus");
+    uint64_t b = minus | zr | a;   // the hacks off: the pair is the game's
+    uint32_t k = input_hack_gate(latch, &b, none);
+    CHECK(!k && b == (minus | zr | a), "hacks off: keys %#x buttons %#llx", k, (unsigned long long)b);
+    b = minus | a;                 // Minus alone, before its partner: the game's
+    k = input_hack_gate(latch, &b, all);
+    CHECK(!k && b == (minus | a), "Minus alone: keys %#x buttons %#llx", k, (unsigned long long)b);
+    b = minus | zr | a;            // Minus + ZR: turbo's key, the game sees neither
+    k = input_hack_gate(latch, &b, all);
+    CHECK(k == 1u << HACK_KEY_TURBO && b == a, "Minus+ZR: keys %#x buttons %#llx", k, (unsigned long long)b);
+    b = zr;                        // Minus let go first: ZR must not leak, the key is still down
+    k = input_hack_gate(latch, &b, all);
+    CHECK(k == 1u << HACK_KEY_TURBO && b == 0, "ZR after Minus: keys %#x buttons %#llx", k, (unsigned long long)b);
+    b = 0;
+    input_hack_gate(latch, &b, all);
+    b = zr;                        // both up, then ZR alone: the game's again
+    k = input_hack_gate(latch, &b, all);
+    CHECK(!k && b == zr, "ZR after the release: keys %#x buttons %#llx", k, (unsigned long long)b);
+    // Minus held: R pressed, released, pressed again gives two key presses (one frame each), Minus never leaks
+    b = 0;
+    input_hack_gate(latch, &b, all);
+    uint64_t seq[] = {minus | r, minus, minus | r, minus, 0};
+    uint32_t want[] = {1u << HACK_KEY_STEP, 0, 1u << HACK_KEY_STEP, 0, 0};
+    for (int i = 0; i < 5; i++) {
+        b = seq[i];
+        k = input_hack_gate(latch, &b, all);
+        CHECK(k == want[i] && b == 0, "step %d: keys %#x buttons %#llx", i, k, (unsigned long long)b);
+    }
+    b = minus | zl;                // freeze.s pair
+    k = input_hack_gate(latch, &b, all);
+    CHECK(k == 1u << HACK_KEY_FREEZE && !b, "Minus+ZL: keys %#x buttons %#llx", k, (unsigned long long)b);
+    b = 0;
+    input_hack_gate(latch, &b, all);
+    cfg_set("MKW_HACK_PAD", "lstick");   // the other modifier: Minus + ZR is the game's, L3 + ZR is turbo
+    b = minus | zr;
+    k = input_hack_gate(latch, &b, all);
+    CHECK(!k && b == (minus | zr), "lstick mode, Minus+ZR: keys %#x buttons %#llx", k, (unsigned long long)b);
+    b = l3 | zr;
+    k = input_hack_gate(latch, &b, all);
+    CHECK(k == 1u << HACK_KEY_TURBO && !b, "lstick mode, L3+ZR: keys %#x buttons %#llx", k, (unsigned long long)b);
+    cfg_set("MKW_HACK_PAD", "off");
+    b = minus | zr;
+    k = input_hack_gate(latch, &b, all);
+    CHECK(!k && b == (minus | zr) && !latch[0], "off: keys %#x buttons %#llx", k, (unsigned long long)b);
+    cfg_set("MKW_HACK_PAD", "minus");
+    printf("hack gate: Minus + ZR/ZL/R are the turbo/freeze/step keys only while their hack listens, the pair never "
+           "reaches the game, Minus alone does, R repeats under a held Minus; lstick and off\n");
 }
 
 // ---- shared fonts: the extracted files when present (the missing case is a fatal child)
@@ -941,10 +999,11 @@ static void probe_fonts(void) {
 }
 
 // The host catalog (ui_text.c, generated from i18n/ui/*.po): every language has its own text for every menu id, the
-// software keyboard keeps its game-language rows, and menu_text follows PW_MENU_LANG in each language.
+// software keyboard keeps its game-language rows, and menu_text follows MKW_MENU_LANG in each language.
 static void probe_menu_text(void) {
     static const char *const langs[] = {"en", "ja", "fr", "de", "it", "es", "nl", "pt", "pt-BR", "ru", "zh-Hans",
-                                        "zh-Hant", "ko", "es-419", "ca", "gl", "eu", "pl", "tr", "uk", "th"};
+                                        "zh-Hant", "ko", "es-419", "ca", "gl", "eu", "pl", "tr", "uk", "th", "vi", "id",
+                                        "ar", "hi"};
     enum { N = sizeof langs / sizeof *langs };
     for (size_t i = 0; i < N; i++)
         for (int id = UI_MENU_FIRST; id <= UI_MENU_LAST_ID; id++)
@@ -959,15 +1018,15 @@ static void probe_menu_text(void) {
         for (size_t i = 1; i < N; i++)
             CHECK(!strcmp(ui_text_in(langs[i], (UiTextId)id), ui_text_in("en", (UiTextId)id)), "language name %d differs in %s", id, langs[i]);
     CHECK(!strcmp(ui_text_in("en", UI_MENU_LANGNAME_RU), "Русский"), "Russian is not shown as Russian");
-    // the overlay formats keep their conversions (tests/runtime/test_ui_text.py checks every entry)
+    // the overlay formats keep their conversions (tests/tools/i18n/test_catalog_ui_text.py checks every entry)
     CHECK(strstr(ui_text_in("ru", UI_MENU_OV_GAME_PCT), "%.0f%%") && strstr(ui_text_in("ru", UI_MENU_OV_MAX_MS), "%.1f"),
           "overlay format lost its conversion");
     // menu_text follows the setting live, in every language
     for (size_t i = 0; i < N; i++) {
-        cfg_set("PW_MENU_LANG", langs[i]);
+        cfg_set("MKW_MENU_LANG", langs[i]);
         CHECK(menu_text(UI_LAUNCH_PLAY) == ui_text_in(langs[i], UI_LAUNCH_PLAY), "menu_text ignores MENU_LANG=%s", langs[i]);
     }
-    cfg_set("PW_MENU_LANG", "");
+    cfg_set("MKW_MENU_LANG", "");
     CHECK(menu_text(UI_LAUNCH_PLAY) == ui_text_in(menu_lang(), UI_LAUNCH_PLAY), "menu_text auto differs from menu_lang");
     printf("  menu language with the system's %s: %s\n", plat_ui_language(), menu_lang());
 }
@@ -986,12 +1045,13 @@ static void probe_main(Cpu *c) {
     probe_swkbd();
     probe_menu_text();
     probe_menu_gate();
+    probe_hack_gate();
     probe_fonts();
     probe_mkw_services();
 }
 
 // ---- child processes
-// Runs this executable again with the same command line and PW_PROBE_SERVICES_CHILD=<mode>; its stdout and stderr
+// Runs this executable again with the same command line and MKW_PROBE_SERVICES_CHILD=<mode>; its stdout and stderr
 // into out. Returns the exit code.
 static uint32_t run_child(const char *mode, const char *env, char *out, size_t cap) {
     char name[64] = "";

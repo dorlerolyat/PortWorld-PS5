@@ -145,17 +145,20 @@ void rc_vkCmdPipelineBarrier2(VkCommandBuffer cb, const VkDependencyInfo *di) {
 
 void rc_vkCmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo *ri) {
     if (!OWNED(cb)) { vkCmdBeginRendering(cb, ri); return; }
-    int chained = ri->pNext != NULL || (ri->pDepthAttachment && ri->pDepthAttachment->pNext) ||
+    const VkRenderingFragmentShadingRateAttachmentInfoKHR *rate = ri->pNext;   // vk_vrs.c's, the one struct copied
+    if (rate && (rate->sType != VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR || rate->pNext)) rate = NULL;
+    int chained = (ri->pNext != NULL && !rate) || (ri->pDepthAttachment && ri->pDepthAttachment->pNext) ||
                   (ri->pStencilAttachment && ri->pStencilAttachment->pNext);
     for (uint32_t i = 0; i < ri->colorAttachmentCount; i++) chained |= ri->pColorAttachments[i].pNext != NULL;
     if (chained) { FALLBACK(); vkCmdBeginRendering(cb, ri); return; }
     size_t c = sizeof *ri->pColorAttachments * ri->colorAttachmentCount, one = sizeof(VkRenderingAttachmentInfo);
-    VkRenderingInfo *a = put(R_BeginRendering, sizeof *a + A8(c) + 2 * A8(one));
+    VkRenderingInfo *a = put(R_BeginRendering, sizeof *a + A8(c) + 2 * A8(one) + (rate ? A8(sizeof *rate) : 0));
     uint8_t *at = (uint8_t *)(a + 1);
     *a = *ri;
     a->pColorAttachments = tail_copy(&at, ri->pColorAttachments, c);
     a->pDepthAttachment = ri->pDepthAttachment ? tail_copy(&at, ri->pDepthAttachment, one) : NULL;
     a->pStencilAttachment = ri->pStencilAttachment ? tail_copy(&at, ri->pStencilAttachment, one) : NULL;
+    if (rate) a->pNext = tail_copy(&at, rate, sizeof *rate);
     pub();
 }
 
@@ -174,6 +177,19 @@ void rec_push_tpl(PFN_vkCmdPushDescriptorSetWithTemplateKHR fn, VkCommandBuffer 
         for (uint32_t i = 0; i + 3 <= bytes / 8 && nlz < 255; i += 3)
             if (sw[i + 2] >= 16 && sw[i + 2] <= 65536) lz[nlz++] = w0 + i, lz[nlz++] = w0 + i + 1;
     }
+    pub();
+}
+
+// A descriptor set write through its update template, made by the recorder in call order (before the bind that
+// follows it in the ring): the driver's write leaves the replay thread (perf-deck, MKW_REC_SET_WRITE in vk_exec_bind.c).
+// Not a command: a set no command of this part reads yet. Outside a recorded part it is made at once.
+void rec_update_tpl(PFN_vkUpdateDescriptorSetWithTemplate fn, VkCommandBuffer cb, VkDevice dev, VkDescriptorSet set,
+                    VkDescriptorUpdateTemplate tpl, const void *data, uint32_t bytes) {
+    if (!OWNED(cb)) { fn(dev, set, tpl, data); return; }
+    A_UpdTpl *a = put(R_UpdTpl, sizeof *a + bytes);
+    uint8_t *at = (uint8_t *)(a + 1);
+    *a = (A_UpdTpl){fn, dev, set, tpl, NULL};
+    a->data = tail_copy(&at, data, bytes);
     pub();
 }
 

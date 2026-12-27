@@ -36,6 +36,7 @@ struct PlatThread {
 
 static DWORD WINAPI thread_main(LPVOID p) {
     PlatThread *t = p;
+    win32_stack_thread();
     t->fn(t->arg);
     return 0;
 }
@@ -141,9 +142,94 @@ uint64_t plat_cpu_fast(void) {
     return fast;
 }
 
-int plat_process_affinity(uint64_t mask) { return SetProcessAffinityMask(GetCurrentProcess(), (DWORD_PTR)mask) != 0; }
+uint64_t plat_cpu_slow(void) { return 0; }   // the placement that uses it (MKW_CHAIN_FAST) is Linux only
 
-// The process mask bounds every thread's (SetThreadAffinityMask fails outside it): nothing to keep apart here.
+uint64_t plat_cpu_l3_of(int cpu) {
+    DWORD_PTR proc, sys;
+    if (cpu < 0 || cpu > 63 || !GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys)) return 0;
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationCache, NULL, &len);
+    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *buf = len ? malloc(len) : NULL;
+    uint64_t mask = 0;
+    if (buf && GetLogicalProcessorInformationEx(RelationCache, buf, &len))
+        for (DWORD off = 0; off < len && !mask;) {
+            SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *e = (void *)((char *)buf + off);
+            if (e->Cache.Level == 3 && !e->Cache.GroupMask.Group && (e->Cache.GroupMask.Mask >> cpu & 1))
+                mask = e->Cache.GroupMask.Mask & proc;
+            off += e->Size;
+        }
+    free(buf);
+    return mask ? mask : (uint64_t)proc;
+}
+
+// Placement is by CPU sets (Windows 10), not by affinity masks. A process's affinity mask bounds every thread's:
+// SetThreadAffinityMask fails (ERROR_INVALID_PARAMETER) for a processor the process's mask leaves out, so "this thread
+// alone on a core, the rest of the process off it" (vk_place.c vk_replay_place) cannot be said with masks. It was said
+// with them until 01/12/2026: the process lost the core and the replay thread never got it (#600: the per-processor
+// counters of a four-player race on a Ryzen 7 3700X, processors 14 and 15 idle under the log's "the replay thread
+// alone on processor 14"). The process's default CPU sets hold for every thread that has selected none, those already
+// running and those started later (a thread does not take its creator's selection), and a thread's selected sets
+// stand in for the default, so both can be said. The process's affinity mask stays the one it was started with:
+// plat_cpu_cores goes on counting every core. Where Windows gives no CPU sets, the masks as before.
+static SYSTEM_CPU_SET_INFORMATION *cpu_sets_read(ULONG *len) {   // malloc'd; NULL: none
+    ULONG need = 0;
+    *len = 0;
+    GetSystemCpuSetInformation(NULL, 0, &need, GetCurrentProcess(), 0);
+    SYSTEM_CPU_SET_INFORMATION *info = need ? malloc(need) : NULL;
+    if (info && !GetSystemCpuSetInformation(info, need, len, GetCurrentProcess(), 0)) free(info), info = NULL, *len = 0;
+    return info;
+}
+
+// The ids of the CPU sets of mask's processors (the first group's, as the masks are), at most 64; 0: none.
+static ULONG cpu_set_ids(uint64_t mask, ULONG ids[64]) {
+    ULONG len, n = 0;
+    SYSTEM_CPU_SET_INFORMATION *info = cpu_sets_read(&len);
+    for (ULONG at = 0; info && at + sizeof *info <= len && n < 64;) {
+        const SYSTEM_CPU_SET_INFORMATION *s = (const void *)((const char *)info + at);
+        if (s->Type == CpuSetInformation && !s->CpuSet.Group && s->CpuSet.LogicalProcessorIndex < 64 &&
+            mask >> s->CpuSet.LogicalProcessorIndex & 1)
+            ids[n++] = s->CpuSet.Id;
+        if (!s->Size) break;
+        at += s->Size;
+    }
+    free(info);
+    return n;
+}
+
+// The processors of the CPU sets thread h has selected; 0: none (it follows the process's default sets).
+static uint64_t thread_set_mask(HANDLE h) {
+    ULONG ids[64], n = 0, len;
+    if (!GetThreadSelectedCpuSets(h, ids, 64, &n) || !n) return 0;
+    uint64_t mask = 0;
+    SYSTEM_CPU_SET_INFORMATION *info = cpu_sets_read(&len);
+    for (ULONG at = 0; info && at + sizeof *info <= len;) {
+        const SYSTEM_CPU_SET_INFORMATION *s = (const void *)((const char *)info + at);
+        int first64 = s->Type == CpuSetInformation && !s->CpuSet.Group && s->CpuSet.LogicalProcessorIndex < 64;
+        for (ULONG i = 0; first64 && i < n; i++)
+            if (ids[i] == s->CpuSet.Id) mask |= 1ull << s->CpuSet.LogicalProcessorIndex;
+        if (!s->Size) break;
+        at += s->Size;
+    }
+    free(info);
+    return mask;
+}
+
+static uint64_t process_mask(void) {
+    DWORD_PTR proc, sys;
+    return GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys) ? (uint64_t)proc : 0;
+}
+
+// The process's default CPU sets; none for a mask with every processor the process may use, as a process starts.
+int plat_process_affinity(uint64_t mask) {
+    uint64_t proc = process_mask();
+    ULONG ids[64], n = cpu_set_ids(mask & proc, ids);
+    if (!n) return SetProcessAffinityMask(GetCurrentProcess(), (DWORD_PTR)mask) != 0;   // no CPU sets: the mask
+    return ((mask & proc) == proc ? SetProcessDefaultCpuSets(GetCurrentProcess(), NULL, 0)
+                                  : SetProcessDefaultCpuSets(GetCurrentProcess(), ids, n)) != 0;
+}
+
+// Nothing to keep apart here: a background thread follows the process's default CPU sets like the rest, and
+// MKW_FAST_CORES, which Linux keeps those threads apart for, is off on Windows (vk_backend.c).
 void plat_thread_background(void) {}
 
 uint64_t plat_thread_cpu_ns(uint32_t tid) {
@@ -220,6 +306,56 @@ int plat_intr_resume(PlatIntr *t, uint64_t to) {
     return ok;
 }
 
+// SystemProcessInformation (Geoff Chappell, KSYSTEM_THREAD_INFORMATION): a process's threads follow its 0x100 bytes.
+typedef struct {
+    LARGE_INTEGER kernel, user, created;
+    ULONG wait_time;
+    PVOID start;
+    HANDLE pid, tid;
+    LONG priority, base;
+    ULONG switches, state, reason;
+} SysThread;
+typedef struct { ULONG next, threads; } SysProcess;   // and more, the pid at 0x50
+#define SYS_PROCESS_BYTES 0x100
+#define SYS_PROCESS_PID 0x50
+
+static const char *wait_name(ULONG reason) {   // KWAIT_REASON; from 7 on, the same waits inside the kernel
+    switch (reason) {
+    case 0: case 7: return "inside the kernel or a driver (a file or a page being read, among others)";
+    case 37: return "for another thread (a lock of ours or the C library's)";
+    case 1: case 8: return "for a free page of memory";
+    case 2: case 9: return "for a page from the disk";
+    case 5: case 12: return "suspended";
+    case 18: return "for the process's address space (WrVirtualMemory)";
+    case 22: case 23: case 24: case 25: case 30: case 31: return "for a lock of the kernel";
+    default: return "";
+    }
+}
+
+int plat_intr_doing(PlatIntr *t, char *out, size_t cap) {
+    typedef LONG(NTAPI * Query)(int, void *, ULONG, ULONG *);
+    Query query = (Query)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
+    HANDLE tid = (HANDLE)(uintptr_t)GetThreadId(t->h), pid = (HANDLE)(uintptr_t)GetCurrentProcessId();
+    ULONG size = 4u << 20;
+    uint8_t *buf = query ? malloc(size) : NULL;
+    int found = 0;
+    if (buf && query(5, buf, size, &size) >= 0) {
+        const uint8_t *p = buf;
+        while (*(const HANDLE *)(p + SYS_PROCESS_PID) != pid && ((const SysProcess *)p)->next)
+            p += ((const SysProcess *)p)->next;
+        const SysThread *th = (const SysThread *)(p + SYS_PROCESS_BYTES);
+        for (ULONG i = 0; i < ((const SysProcess *)p)->threads && !found; i++) {
+            if (th[i].tid != tid) continue;
+            found = 1;
+            if (th[i].state == 5) snprintf(out, cap, "waiting, reason %lu %s", th[i].reason, wait_name(th[i].reason));
+            else snprintf(out, cap, "%s, priority %ld", th[i].state == 2 ? "running" : th[i].state == 1 || th[i].state == 7
+                          ? "ready, no processor for it" : "about to run", th[i].priority);
+        }
+    }
+    free(buf);
+    return found;
+}
+
 // ---- fibers: Windows fibers with FIBER_FLAG_FLOAT_SWITCH (the MXCSR and x87 control word switch with them).
 struct PlatFiber {
     void *h;
@@ -241,6 +377,7 @@ void plat_fiber_unself(void) {
 
 static void WINAPI fiber_start(void *p) {
     PlatFiber *f = p;
+    win32_stack_thread();
     f->fn(f->arg);
 }
 
@@ -270,19 +407,46 @@ int plat_thread_spawn(PlatThreadFn fn, void *arg, const char *name, size_t stack
     return t != NULL;
 }
 
+// The thread's selected CPU sets (see plat_process_affinity); none for a mask with every processor the process may
+// use: the thread follows the process's default sets again. The previous mask is its last selection, or the
+// process's processors when it had none.
 uint64_t plat_thread_affinity(PlatThread *t, uint64_t mask) {
-    return (uint64_t)SetThreadAffinityMask(t ? t->h : GetCurrentThread(), (DWORD_PTR)mask);
+    HANDLE h = t ? t->h : GetCurrentThread();
+    uint64_t proc = process_mask();
+    ULONG ids[64], n = cpu_set_ids(mask & proc, ids);
+    if (!n) return (uint64_t)SetThreadAffinityMask(h, (DWORD_PTR)mask);   // no CPU sets: the mask, within the process's
+    uint64_t was = thread_set_mask(h);
+    if (!((mask & proc) == proc ? SetThreadSelectedCpuSets(h, NULL, 0) : SetThreadSelectedCpuSets(h, ids, n))) return 0;
+    return was ? was : proc;
 }
 
+// The logical processors the process may run on, as linux.c counts them (sched_getaffinity): a process started on
+// fewer (start /affinity, a launcher, a job object) sizes its thread pools to those, not to the whole machine, where
+// before it made the chunk threads, pipeline workers and texture threads of 24 CPUs on the 8 it had. All groups' when
+// it may run on every processor of its group: GetProcessAffinityMask sees one group, and none for a process in more.
 uint32_t plat_cpu_count(void) {
     DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    DWORD_PTR proc, sys;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys) && proc && proc != sys) {
+        DWORD k = 0;
+        for (DWORD_PTR m = proc; m; m &= m - 1) k++;
+        if (k < n) n = k;
+    }
     return n ? (uint32_t)n : 1;
 }
 
 // PLAT_PRIO_* are the THREAD_PRIORITY_* values.
 void plat_thread_priority(int prio) { SetThreadPriority(GetCurrentThread(), prio); }
 void plat_thread_set_priority(PlatThread *t, int prio) { SetThreadPriority(t->h, prio); }
+void plat_thread_set_priority_tid(uint32_t tid, int prio) {
+    HANDLE h = OpenThread(THREAD_SET_LIMITED_INFORMATION, FALSE, tid);
+    if (!h) return;
+    SetThreadPriority(h, prio);
+    CloseHandle(h);
+}
 int plat_thread_priority_get(void) { return GetThreadPriority(GetCurrentThread()); }
+int plat_thread_realtime(void) { return 0; }
+void plat_thread_realtime_end(void) {}
 
 void plat_yield(void) { SwitchToThread(); }
 
@@ -308,7 +472,7 @@ uint64_t plat_counter_hz(void) { return qpc_freq(); }
 
 // The default timer tick is 15.6 ms; a 1 ms wait would cost a full tick. Windows 11 also ignores timeBeginPeriod for a
 // process whose window is minimized or hidden, and may run it on efficiency cores at a lower clock (EcoQoS): both are
-// turned off for this process (the Win32 calls of Microsoft's docs).
+// turned off for this process (the idea from NX2navi's runtime/platform/win32.c, the Win32 calls of Microsoft's docs).
 void plat_timer_1ms(void) {
     PROCESS_POWER_THROTTLING_STATE s = {PROCESS_POWER_THROTTLING_CURRENT_VERSION,
         PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, 0};
@@ -358,7 +522,7 @@ void plat_sleep_ms(uint32_t ms) { Sleep(ms); }
 
 void plat_mutex_init(PlatMutex *m) { InitializeSRWLock((PSRWLOCK)m); }
 
-// PW_LOCK_PROF=1: time from finding a lock taken to getting it, per lock and caller, as linux_sync.c measures it, and
+// MKW_LOCK_PROF=1: time from finding a lock taken to getting it, per lock and caller, as linux_sync.c measures it, and
 // how long a holder kept a lock some thread waited for, per the holder's caller (which section to shorten; wlp1: 2.5-6
 // ms a frame of waits). Off: one load per contention.
 #define LP_N 512
@@ -384,7 +548,7 @@ static volatile int32_t *lw_count(const void *m, int add) {
     return NULL;
 }
 
-// The locks this thread holds exclusively since PW_LOCK_PROF found its first contention, with when and by whom.
+// The locks this thread holds exclusively since MKW_LOCK_PROF found its first contention, with when and by whom.
 #define LH_DEPTH 16
 static __thread struct { const void *m; uintptr_t ra; uint64_t t; } lh[LH_DEPTH];
 static __thread int nlh;
@@ -432,7 +596,7 @@ static inline __attribute__((always_inline)) void lock_at(PlatMutex *m, uintptr_
         return;
     }
     if (lp_on < 0) {
-        const char *e = getenv("PW_LOCK_PROF");
+        const char *e = getenv("MKW_LOCK_PROF");
         lp_on = e && *e && *e != '0';
     }
     if (lp_on <= 0) {
@@ -452,7 +616,7 @@ void plat_mutex_lock(PlatMutex *m) { lock_at(m, (uintptr_t)__builtin_return_addr
 void plat_mutex_lock_from(PlatMutex *m, uintptr_t ra) { lock_at(m, ra); }
 int plat_mutex_trylock(PlatMutex *m) { return TryAcquireSRWLockExclusive((PSRWLOCK)m) != 0; }
 
-// PW_LOCK_PROF: m leaves this thread's held list (counted as a hold when a thread waits for it); the caller that took
+// MKW_LOCK_PROF: m leaves this thread's held list (counted as a hold when a thread waits for it); the caller that took
 // it, for lh_push when a condition variable wait takes it back.
 static uintptr_t lh_pop(const PlatMutex *m) {
     for (int i = nlh - 1; i >= 0; i--)
@@ -476,7 +640,7 @@ int plat_mutex_trylock_shared(PlatMutex *m) { return TryAcquireSRWLockShared((PS
 void plat_mutex_unlock_shared(PlatMutex *m) { ReleaseSRWLockShared((PSRWLOCK)m); }
 
 void plat_cond_init(PlatCond *c) { InitializeConditionVariable((PCONDITION_VARIABLE)c); }
-// The wait releases m inside SleepConditionVariableSRW: PW_LOCK_PROF takes it off the held list first, or the sleep
+// The wait releases m inside SleepConditionVariableSRW: MKW_LOCK_PROF takes it off the held list first, or the sleep
 // counted as a hold (wlp2c: G «held» ~10 ms at a time by WaitProcessWideKeyAtomic).
 void plat_cond_wait(PlatCond *c, PlatMutex *m) { plat_cond_wait_ns(c, m, UINT64_MAX); }
 

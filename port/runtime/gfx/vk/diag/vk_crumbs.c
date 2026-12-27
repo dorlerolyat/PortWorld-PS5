@@ -8,14 +8,15 @@
 // Why: issues #4 and #5 (AMD discrete GPUs, v0.1.2) logged only "upload submit failed (-4)": the queue the loss was
 // noticed on, not the work that hung. VK_EXT_device_fault (vk_exec_dstat.c) names an address only for a page fault;
 // these marks also cover a timeout. Cost: two small writes per pass or dispatch, none per draw; a barrier already
-// precedes each pass and dispatch, so the end-of-pipe write adds no wait. PW_GPU_CRUMBS=0 turns them off.
+// precedes each pass and dispatch, so the end-of-pipe write adds no wait. MKW_GPU_CRUMBS=0 turns them off.
 // Where the driver has no buffer marker but VK_NV_device_diagnostic_checkpoints (older NVIDIA drivers; current ones
 // have both), the same marks are checkpoints, read from the queue after the loss.
-// The design follows earlier GPU breadcrumbs and checkpoints; the code
+// The design follows totk-pc-recomp's vk_crumbs.c (MIT, 710b7f5) and Savage Wind Recomp's GPU checkpoints; the code
 // is ours.
 #include <stdio.h>
 #include <string.h>
 
+#include "cfg.h"
 #include "host.h"
 #include "nvn_api.h"
 #include "vk.h"
@@ -24,6 +25,8 @@
 enum { RING = 4096 };   // records kept: a loss is noticed within a few frames of the hang
 typedef struct {
     uint32_t id;
+    uint32_t past;        // marks made when its end was recorded: a pass ends after the marks of its draws
+    VkCommandBuffer cb;
     uint8_t kind, ncolor;
     uint64_t frame;
     uint32_t w, h, d;   // pass: render area and layers; dispatch: groups (0 indirect); upload: w its batch number
@@ -40,21 +43,35 @@ static VkBuffer buf;
 static VmaAllocation alloc;
 static volatile uint32_t *words;
 static Mark ring[RING];
-static uint32_t seq;   // marks made; several replay threads (PW_REPLAY_PAR) take ids at once
+static uint32_t seq;   // marks made; several replay threads (MKW_REPLAY_PAR) take ids at once
 static int mode;       // rt_knob: 1 on, 2 "ab" (on in the B blocks, for its A/B)
-static int draws;      // PW_GPU_CRUMBS_DRAW
+static int draws;      // MKW_GPU_CRUMBS_DRAW
+static int listing;    // MKW_GPU_CRUMBS_DRAW=list: every mark also goes to the log as it is recorded (crumb_list)
+
+static void describe(uint32_t id, char *o, size_t size);
+
+// MKW_GPU_CRUMBS_DRAW=list: the order the marks were recorded in, with their programs, from a replay without a hang. Why:
+// a player's report names only the last finished mark; which work follows it on that GPU is read here on another.
+static void crumb_list(int kind, uint32_t id) {
+    if (!listing || !id || kind == VK_CRUMB_UPLOAD) return;
+    char a[256];
+    describe(id, a, sizeof a);
+    rt_log("vk: crumb %s", a);
+}
 
 void vk_crumbs_init(void) {
     VkCtx *c = vk_ctx();
     mode = rt_knob("GPU_CRUMBS", "1");
     draws = rt_knob("GPU_CRUMBS_DRAW", "0");
+    const char *list = cfg_get("MKW_GPU_CRUMBS_DRAW");
+    listing = list && !strcmp(list, "list");
     if (!c || !mode) return;
     if (c->has_nv_checkpoints) {
         set_checkpoint = (PFN_vkCmdSetCheckpointNV)vkGetDeviceProcAddr(c->device, "vkCmdSetCheckpointNV");
         active = set_checkpoint != NULL;
         rt_log("vk: GPU breadcrumbs %s%s: upload batches, render passes and dispatches as NVIDIA checkpoints "
-               "(PW_GPU_CRUMBS=0 turns them off)", active ? "on" : "unavailable",
-               active && mode == 2 ? " in the B blocks (PW_AB)" : "");
+               "(MKW_GPU_CRUMBS=0 turns them off)", active ? "on" : "unavailable",
+               active && mode == 2 ? " in the B blocks (MKW_AB)" : "");
         return;
     }
     if (!c->has_buffer_marker) {
@@ -76,8 +93,8 @@ void vk_crumbs_init(void) {
     words = info.pMappedData;
     words[0] = words[1] = words[2] = words[3] = 0;
     active = 1;
-    rt_log("vk: GPU breadcrumbs on%s: upload batches, render passes, dispatches%s (PW_GPU_CRUMBS=0 turns them off)",
-           mode == 2 ? " in the B blocks (PW_AB)" : "", draws ? " and draws (PW_GPU_CRUMBS_DRAW)" : "");
+    rt_log("vk: GPU breadcrumbs on%s: upload batches, render passes, dispatches%s (MKW_GPU_CRUMBS=0 turns them off)",
+           mode == 2 ? " in the B blocks (MKW_AB)" : "", draws ? " and draws (MKW_GPU_CRUMBS_DRAW)" : "");
 }
 
 void vk_crumbs_release(void) {
@@ -98,8 +115,8 @@ uint32_t vk_crumb_begin(VkCommandBuffer cb, int kind, uint32_t w, uint32_t h, ui
     uint32_t id = __atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED);
     if (!id) id = __atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED);   // 0 means no mark
     Mark *m = &ring[id % RING];
-    *m = (Mark){.id = id, .kind = (uint8_t)kind, .ncolor = (uint8_t)(ncolor > 8 ? 8 : ncolor), .w = w, .h = h, .d = d,
-                .depth = depth, .frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED)};
+    *m = (Mark){.id = id, .cb = cb, .kind = (uint8_t)kind, .ncolor = (uint8_t)(ncolor > 8 ? 8 : ncolor), .w = w,
+                .h = h, .d = d, .depth = depth, .frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED)};
     if (color) memcpy(m->color, color, sizeof *color * m->ncolor);
     mark(cb, kind == VK_CRUMB_UPLOAD ? 0 : 2, id);
     return id;
@@ -127,6 +144,8 @@ void vk_crumb_draw_ind(uint64_t ind, uint64_t count, uint32_t max) {
     if (m->id == prev) m->ind = ind, m->ind_count = count, m->h = max;
 }
 
+int vk_crumb_draws(void) { return draws; }
+
 void vk_crumb_draw(VkCommandBuffer cb, const uint8_t *vs, const uint8_t *fs, uint32_t count) {
     static _Thread_local VkCommandBuffer prev_cb;
     if (!draws) return;
@@ -138,6 +157,7 @@ void vk_crumb_draw(VkCommandBuffer cb, const uint8_t *vs, const uint8_t *fs, uin
         if ((m->has_fs = fs != NULL)) memcpy(m->key[1], fs, 32);
         m->w = count;   // vertices; 0x7fffffff: indirect
     }
+    crumb_list(VK_CRUMB_DRAW, id);
     prev = id, prev_cb = cb;
 }
 
@@ -147,7 +167,10 @@ void vk_crumb_cs(uint32_t id, const uint8_t *cs) {
 }
 
 void vk_crumb_end(VkCommandBuffer cb, int kind, uint32_t id) {
-    if (active && cb && id) mark(cb, kind == VK_CRUMB_UPLOAD ? 1 : 3, id);
+    if (!active || !cb || !id) return;
+    if (kind != VK_CRUMB_DRAW) crumb_list(kind, id);   // at its end: a dispatch's program is known by then
+    if (ring[id % RING].id == id) ring[id % RING].past = __atomic_load_n(&seq, __ATOMIC_RELAXED);
+    mark(cb, kind == VK_CRUMB_UPLOAD ? 1 : 3, id);
 }
 
 static void describe(uint32_t id, char *o, size_t size) {
@@ -232,6 +255,24 @@ void vk_crumbs_report_hang(void) {
     else marker_report();
 }
 
+// Both rings' newest started mark had also finished, and some mark was made: no marked work was running.
+static int crumbs_idle(const volatile uint32_t *w) { return w[0] == w[1] && w[2] == w[3] && (w[0] || w[2]); }
+
+// The first mark after `from` and up to `last` recorded into the command buffer of mark `id`; 0 when there is none. Ids
+// are taken by several threads at once (MKW_REPLAY_PAR), so only the marks of one command buffer run in id order.
+// Why: issue #1171's reports listed every id between the two ends as unfinished work, in three of them with the last
+// finished mark above the last started; marks of command buffers recorded meanwhile stood among them.
+static uint32_t next_in_cb(const Mark *r, uint32_t n, uint32_t id, uint32_t from, uint32_t last) {
+    const Mark *m = &r[id % n];
+    if (m->id != id) return 0;   // a later mark took its slot
+    for (uint32_t k = from + 1; k && k <= last && k - id < n; k++) {
+        const Mark *t = &r[k % n];
+        if (t->id == k && t->cb == m->cb && t->frame == m->frame &&
+            (t->kind == VK_CRUMB_UPLOAD) == (m->kind == VK_CRUMB_UPLOAD)) return k;
+    }
+    return 0;
+}
+
 static void marker_report(void) {
     static const char *const what[2] = {"upload batches", "replay passes and dispatches"};
     rt_log("vk: GPU breadcrumbs (%u marks made): the hang lies after the last finished mark and up to the last started",
@@ -242,12 +283,24 @@ static void marker_report(void) {
         describe(words[2 * k + 1], b, sizeof b);
         rt_log("vk:   %s: last started %s", what[k], a);
         rt_log("vk:   %s: last finished %s", what[k], b);
-        // every mark between them: the first not finished is the suspect (13/11/2026: 79 marks apart, only the two
-        // ends were named)
+        // The marks after the last finished one, in the order the GPU runs them: the first is the suspect (13/11/2026:
+        // 79 marks apart, only the two ends were named).
         uint32_t fin = words[2 * k + 1], st = words[2 * k];
-        for (uint32_t id = fin + 1; fin && id < st && id - fin <= 200; id++) {
+        if (!fin || fin == st || ring[fin % RING].id != fin) continue;
+        int same = ring[st % RING].id == st && ring[st % RING].cb == ring[fin % RING].cb && st > fin;
+        uint32_t last = same ? st : __atomic_load_n(&seq, __ATOMIC_RELAXED);
+        int n = 0;
+        uint32_t past = ring[fin % RING].past;
+        for (uint32_t id = past > fin ? past : fin; n < 200 && (id = next_in_cb(ring, RING, fin, id, last)); n++) {
             describe(id, a, sizeof a);
-            rt_log("vk:     between: %s", a);
+            rt_log("vk:     not finished, in order: %s", a);
         }
+        if (!same) rt_log("vk:     the last started mark is in another command buffer: the %d above end theirs", n);
     }
+    // Why: issue #557 (GTX 1080) lost the device with both rings at started == finished, so the two lines above named
+    // finished work as if it were the hang. Queue work without marks is left: sparse binds, the prologue, the present.
+    if (!crumbs_idle(words)) return;
+    rt_log("vk:   every marked upload batch, pass and dispatch had finished: the hang is in queue work without marks "
+           "(sparse binds, prologues, presents)");
+    vk_sparse_last_bind_log();
 }

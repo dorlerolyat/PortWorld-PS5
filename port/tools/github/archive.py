@@ -6,7 +6,7 @@
 discussion and release as JSON in a dated item, each release's files in an item of their own, and the pages changed
 since the last run to the Wayback Machine.
 
-Why: on 13/11/2026 another Switch 2 recomp vanished from GitHub with its author's account, issues and
+Why: on 13/11/2026 Hookshot, another Switch 2 recomp, vanished from GitHub with its author's account, issues and
 releases included; only what others had saved on archive.org was left. A takedown or a suspended account here would
 take the issues, discussions and releases with it.
 
@@ -32,9 +32,10 @@ import urllib.request
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import ghapi
 import internetarchive as ia
 
-REPO = os.environ.get("GITHUB_REPOSITORY", "")
+REPO = os.environ.get("GITHUB_REPOSITORY", "adriadam10/mkw-recomp")
 SLUG = REPO.replace("/", "-")
 URL = f"https://github.com/{REPO}"
 # The Wayback Machine takes about six captures a minute from one account (SPN2); one every 12 s stays under it
@@ -69,22 +70,14 @@ query($owner: String!, $name: String!, $after: String) {
 
 
 def api(path: str) -> list | dict:
-    out = subprocess.run(
-        ["gh", "api", "--paginate", "--slurp", f"repos/{REPO}/{path}"], capture_output=True, text=True, check=True
-    ).stdout
-    pages = json.loads(out)
-    return [x for p in pages for x in p] if pages and isinstance(pages[0], list) else pages[0]
+    return ghapi.rest(f"repos/{REPO}/{path}")
 
 
 def discussions() -> list[dict]:
     owner, name = REPO.split("/")
     found, after = [], None
     while True:
-        args = ["gh", "api", "graphql", "-f", f"query={DISCUSSIONS}", "-f", f"owner={owner}", "-f", f"name={name}"]
-        if after:
-            args += ["-f", f"after={after}"]
-        page = json.loads(subprocess.run(args, capture_output=True, text=True, check=True).stdout)
-        d = page["data"]["repository"]["discussions"]
+        d = ghapi.graphql(DISCUSSIONS, owner=owner, name=name, after=after)["repository"]["discussions"]
         found += d["nodes"]
         if not d["pageInfo"]["hasNextPage"]:
             return found
@@ -117,7 +110,7 @@ def metadata(title: str, description: str) -> dict:
         "title": title,
         "description": description,
         "source": URL,
-        "subject": ["github", "recompilation", "portworld"],
+        "subject": ["github", "recompilation", "mkw-recomp"],
     }
 
 

@@ -36,7 +36,7 @@ bool warp_equal(bool p) {
     return yes == 0u || yes == wmask;
 }"""
 
-# SHFL as GenerateShuffle* (MIT): c = clamp (bits 0-4) | segment mask (bits 8-12);
+# SHFL as Ryujinx HelperFunctionManager.cs GenerateShuffle* (MIT): c = clamp (bits 0-4) | segment mask (bits 8-12);
 # an out-of-range source lane keeps the thread's own value and clears the validity predicate.
 SHFL_FN = """uint shfl(uint v, uint src, uint c, uint mode, out bool ok) {
     uint lane = gl_SubgroupInvocationID & 31u, seg = (c >> 8) & 31u, lo = lane & seg, hi = (c & 31u & ~seg) | lo;
@@ -92,7 +92,7 @@ HMMA_FN = """void hmma(uint a0, uint a1, uint a2, uint a3, uint b0, uint b1, uin
 
 # FMNMX returns the other operand when one is NaN and .SAT turns NaN into 0; GLSL's min, max and clamp leave NaN
 # undefined (RADV propagates it). GLSL.std.450 NMin, NMax and NClamp say exactly that and lower to one min or max:
-# -18.5 % ACO instructions in another translator (MIT).
+# SavageWindRecomp (MIT) runtime/nvn/maxwell/translate.c, -18.5 % ACO instructions there.
 NMINMAX_FN = """spirv_instruction(set = "GLSL.std.450", id = 79) float nmin(float a, float b);
 spirv_instruction(set = "GLSL.std.450", id = 80) float nmax(float a, float b);
 spirv_instruction(set = "GLSL.std.450", id = 81) float nclamp(float x, float lo, float hi);
@@ -129,7 +129,7 @@ LOP3_FN = """uint lop3(uint a, uint b, uint c, uint l) {
 RZ, PT, URZ = 255, 7, 63
 MUFU = {"COS": "cos({})", "SIN": "sin({})", "EX2": "exp2({})", "LG2": "log2({})", "RCP": "(1.0 / {})",
         "RSQ": "inversesqrt({})", "SQRT": "sqrt({})"}  # fmt: skip
-# SM70+ MUFU.SIN/COS take turns: sin(2*pi*x)
+# SM70+ MUFU.SIN/COS take turns: sin(2*pi*x) (eden-nx2 NX2_NOTES.md row 95)
 TURNS = {"COS", "SIN"}
 # FMUL .Dn/.Mn: the product times 1/n or n (a power of two: exact, so a multiply by the constant)
 FMUL_SCALE = {"D2": " * 0.5", "D4": " * 0.25", "D8": " * 0.125", "M2": " * 2.0", "M4": " * 4.0", "M8": " * 8.0"}
@@ -151,7 +151,7 @@ BOP = {"AND": "&&", "OR": "||", "XOR": "!="}
 
 def lop3_forms() -> dict[int, str]:
     """LOP3 lookup table -> the shortest expression of a, b, c with ~ & | ^ that has it (breadth first over up to three
-    operators, operands possibly negated): masks a = 0xF0, b = 0xCC, c = 0xAA, the usual LOP3 decoding."""
+    operators, operands possibly negated): masks a = 0xF0, b = 0xCC, c = 0xAA as Ryujinx's LOP3 decoding."""
     leaves = {0xF0: "{a}", 0xCC: "{b}", 0xAA: "{c}", 0x0F: "~{a}", 0x33: "~{b}", 0x55: "~{c}", 0x00: "0u",
               0xFF: "0xffffffffu"}  # fmt: skip
     forms = dict(leaves)

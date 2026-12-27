@@ -1,4 +1,4 @@
-// nn::time functions MKW imports beyond ov_system.c's (which has the clocks and calendars).
+// nn::time functions MKW imports that totk-pc-recomp does not replace (ov_system.c has the clocks and calendars).
 // The host clock is the network clock (ov_system.c answers StandardNetworkSystemClock from it), so it is accurate and
 // the network clock never needs a correction from the ntc service.
 #include <stdlib.h>

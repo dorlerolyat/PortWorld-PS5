@@ -1,13 +1,15 @@
 """SM86 -> GLSL: the declarations before main() (version, extensions, helper functions, inputs and outputs,
 resource bindings and their reflection) and the task/mesh wrappers around the translated body."""
 
+from typing import NamedTuple
+
 from glsl.common import (HMMA_FN, LDSM_FN, LOP3_FN, MOVM_FN, NMINMAX_FN, PRMT_FN, SHFL_FN, SMEM_PORTABLE_WORDS,
-                         SMEM_WRAP_SENTINEL, WARP_FN)  # fmt: skip
+                         SMEM_WRAP_SENTINEL, WARP_FN, Unsupported)  # fmt: skip
 from glsl.thread import ThreadOps
 
 
 def interp(b, stage: str, attr: int) -> str:
-    """A PS input's interpolation from the SPH input map: constant -> flat,
+    """A PS input's interpolation from the SPH input map, as eden-nx2 translate_program.cpp:78-87: constant -> flat,
     screen linear -> noperspective. Declared smooth, the flat inputs that carry integers as float bits (the race
     bushes' material index in in_attr1.w) were interpolated and broke (01/11/2026); a component mix never occurs (census
     of the 7 262 PS: 992 flat, 2 439 linear attributes)."""
@@ -18,7 +20,7 @@ def interp(b, stage: str, attr: int) -> str:
     return {1: "flat ", 3: "noperspective "}.get(modes.pop(), "") if len(modes) == 1 else ""
 
 def sampler_type(glsl_type: str) -> int:
-    """SamplerType (gfx_shader.c GfxShaderRes.type): 1 1D, 3 2D, 4 3D, 5 cube | 0x100 array, 0x200
+    """Ryujinx SamplerType (gfx_shader.c GfxShaderRes.type): 1 1D, 3 2D, 4 3D, 5 cube | 0x100 array, 0x200
     multisample, 0x400 shadow."""
     base = glsl_type.removeprefix("sampler").removeprefix("u").removeprefix("image")
     ms = "MS" in base
@@ -95,7 +97,7 @@ def declarations(b, stage: str, shape: tuple[int, int, int, int] | None) -> list
             head.append(f"out float gl_ClipDistance[{b.clip}];")
         if stage == "vs" and not (b.task or b.mesh):
             # NVN's point size (SetPointSize) for the programs that write none; Vulkan leaves gl_PointSize undefined on
-            # point lists (VUID topology-08773). SupportBuffer.PointSize (MIT); the back end fills it.
+            # point lists (VUID topology-08773). Ryujinx's SupportBuffer.PointSize (MIT); the back end fills it.
             head.append("layout(std140, binding = 0) uniform Support { vec4 pad[87]; float point_size; } support;")
     # Bindings from 1 (0 is the back end's support buffer), set 0, in this order: constant banks, storage buffers,
     # textures, images; the reflection names each the way runtime/gfx/nvn/host/gfx_shader.c add_res() reads it.
@@ -112,7 +114,7 @@ def declarations(b, stage: str, shape: tuple[int, int, int, int] | None) -> list
             # block on the bank's own binding (`scalar`, uint w[16384]), the only aliased binding of the translation,
             # and NVIDIA (616-621, Turing to Blackwell) lost the device with "instruction pointer invalid" on draws of
             # vertex shaders whose only difference from a sound twin was one more such read (issue #22, programs
-            # c74a0d4e / 852f48d6); the same pattern faulted elsewhere ("four reads of c9 at a computed index").
+            # c74a0d4e / 852f48d6); the same pattern faulted in mkw-thwomp ("four reads of c9 at a computed index").
             head.append(f"layout(std430, binding = {nb}) readonly buffer CB{n}W {{ uint w[]; }} cb{n}w;")
             head.append(f"uint cb{n}w_at(uint i) {{ return i < uint(cb{n}w.w.length()) ? cb{n}w.w[i] : 0u; }}")
             refl["cbufs"].append({"binding": nb, "slot": n, "flags": 2})
@@ -136,11 +138,16 @@ def declarations(b, stage: str, shape: tuple[int, int, int, int] | None) -> list
                                "handle": idx, "array": 1, "separate": False, "flags": 4})  # fmt: skip
         nb += 1
     for bank, idx in sorted(b.txq_tex):
+        kind = b.textures[(bank, idx)].replace("Shadow", "")
         n = {"sampler1D": 1, "sampler2D": 2, "sampler3D": 3, "samplerCube": 2, "sampler2DArray": 3,
-             "samplerCubeArray": 3, "sampler1DArray": 2}.get(b.textures[(bank, idx)].replace("Shadow", ""), 2)  # fmt: skip
-        sz = f"textureSize(t{bank}_{idx}, l)"
+             "samplerCubeArray": 3, "sampler1DArray": 2, "sampler2DMS": 2, "sampler2DMSArray": 3}.get(kind, 2)  # fmt: skip
+        ms = "MS" in kind  # multisampled: no levels, so textureSize takes no lod and textureQueryLevels does not apply
+        sz = f"textureSize(t{bank}_{idx})" if ms else f"textureSize(t{bank}_{idx}, l)"
         v = sz if n == 3 else f"ivec3({sz}, 1)" if n == 2 else f"ivec3({sz}, 1, 1)"
         head.append(f"ivec3 txqsz_{bank}_{idx}(int l) {{ return {v}; }}")
+        if (bank, idx) in b.txq_levels:
+            lv = "1" if ms else f"textureQueryLevels(t{bank}_{idx})"
+            head.append(f"int txqlv_{bank}_{idx}() {{ return {lv}; }}")
     # Specialization constants of the fixed-address constant words (Builder.const); "spec" lists each k's [bank, byte].
     for (bank, byte), k in b.spec.items():
         head.append(f"layout(constant_id = {2 * k}) const bool SCU{k} = false;")
@@ -166,7 +173,7 @@ TASK_MAIN = """void main() {
 # Mesh programs: 32 invocations, outputs kept in shared memory while the program runs (MV_WORDS words in the SKEW
 # layout, index bytes, the primitive count), then emitted: 32 vertices with the position and generics 0-15, triangles.
 # The outputs start at zero: shared memory keeps the previous workgroup's bytes on AMD, and an index or vertex the
-# program leaves unwritten drew long triangles across the shadow map (RX 7700S).
+# program leaves unwritten drew long triangles across the shadow map (Hookshot ae4fb30, RX 7700S; GPL: the idea only).
 MESH_GENERICS = 16
 MESH_ZERO = """    for (uint k = gl_LocalInvocationIndex; k < MV_WORDS; k += 32u) mv[k] = 0u;
     for (uint k = gl_LocalInvocationIndex; k < MESH_PRIMS * 3u; k += 32u) mib[k] = 0u;
@@ -191,15 +198,19 @@ MESH_MAIN = (
 )
 
 
-def mesh_head(head: list[str]) -> list[str]:
+def mesh_head(
+    head: list[str], verts: int = 32, prims: int = 64, words: int = (4 + 4 * MESH_GENERICS) * 32,
+    generics: int = MESH_GENERICS,
+) -> list[str]:
     out = [head[0], "#extension GL_EXT_mesh_shader : require", *head[1:]]
-    out += ["layout(local_size_x = 32) in;", "layout(triangles, max_vertices = 32, max_primitives = 64) out;",
+    out += ["layout(local_size_x = 32) in;",
+            f"layout(triangles, max_vertices = {verts}, max_primitives = {prims}) out;",
             "#define WG_INDEX gl_WorkGroupID.x",
-            "const uint MESH_PRIMS = 64u;", f"const uint MV_WORDS = {(4 + 4 * MESH_GENERICS) * 32}u;",
+            f"const uint MESH_PRIMS = {prims}u;", f"const uint MV_WORDS = {words}u;",
             f"taskPayloadSharedEXT uint tp[{ThreadOps.TASK_WORDS}];", "shared uint mv[MV_WORDS];",
             "shared uint mib[MESH_PRIMS * 3u];", "shared uint mprims;"]  # fmt: skip
     out = [x for x in out if not x.startswith("layout(location") and "gl_ClipDistance" not in x]
-    return out + [f"layout(location = {g}) out vec4 out_attr{g}[];" for g in range(MESH_GENERICS)]
+    return out + [f"layout(location = {g}) out vec4 out_attr{g}[];" for g in range(generics)]
 
 
 def task_head(head: list[str]) -> list[str]:
@@ -225,15 +236,18 @@ CS_BUFFERS = [
     "#extension GL_EXT_buffer_reference : require",
     "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require",
     "layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32s { uint d[]; };",
-    "layout(push_constant) uniform MeshPass { U32s trec, mvo, mto, map; uint has_task; } mp;",
+    "layout(push_constant) uniform MeshPass { U32s trec, mvo, mto, map; uint has_task, output_layout; } mp;",
     "#define trec mp.trec",
     "#define mvo mp.mvo",
     "#define mto mp.mto",
     "#define mmap mp.map",
 ]
 
+# The payload starts at zero, as MESH_ZERO's outputs do: shared memory keeps the previous workgroup's bytes on AMD, and
+# every word goes to the task record whether the program wrote it or not.
 TASK_MAIN_CS = f"""void main() {{
     if (gl_LocalInvocationIndex == 0u) task_count = 0u;
+    for (uint k = gl_LocalInvocationIndex; k < {TASK_REC - 1}u; k += 32u) tp[k] = 0u;
     barrier();
     sm_main();
     barrier();
@@ -276,16 +290,168 @@ MESH_CS_VS = "\n".join(
 MESH_CS_VS_KEY = "6d6b772d6d6573682d63732d76732d31" * 2   # "mkw-mesh-cs-vs-1" twice, as hex: not a program key
 
 
-def mesh_head_cs(head: list[str]) -> list[str]:
+def mesh_head_cs(head: list[str], words: int = MESH_VWORDS * 32, prims: int = 64) -> list[str]:
     """mesh_head as a compute shader: tp is shared memory filled from the task's record."""
-    out = [*head, "layout(local_size_x = 32) in;", "const uint MESH_PRIMS = 64u;",
-           f"const uint MV_WORDS = {(4 + 4 * MESH_GENERICS) * 32}u;",
+    out = [*head, "layout(local_size_x = 32) in;", f"const uint MESH_PRIMS = {prims}u;",
+           f"const uint MV_WORDS = {words}u;",
            # the runtime knows whether a task program comes first (the pipeline's pair), the translator does not
            "#define HAS_TASK (mp.has_task != 0u)",
            "#define WG_INDEX (HAS_TASK ? mmap.d[gl_WorkGroupID.x] & 31u : gl_WorkGroupID.x)",
            f"shared uint tp[{ThreadOps.TASK_WORDS}];", "shared uint mv[MV_WORDS];", "shared uint mib[MESH_PRIMS * 3u];",
            "shared uint mprims;", *CS_BUFFERS]  # fmt: skip
     return [x for x in out if not x.startswith("layout(location") and "gl_ClipDistance" not in x]
+
+
+class MeshOutput(NamedTuple):
+    """What a mesh program writes and how to gather it, for both of its forms (mesh_output, mesh_output_cs)."""
+
+    threads: int
+    verts: int  # vertices the program writes
+    prims: int
+    words: int  # of shared memory
+    outverts: int  # vertices drawn: three a primitive when it has values of its own
+    values: list[str]  # each component of a drawn vertex, from the program's vertex v and primitive p
+    per_primitive: bool
+
+
+def mesh_layout(sph: tuple[int, ...], ctl: bytes, gsph: bytes) -> MeshOutput:
+    """Unpack the ISBE output attribute regions in tiles of 32. The optional passthrough GS
+    header selects per-primitive components, packed after all vertex tiles (Mesa NVK ISBE layout).
+    A conventional triangle draw needs separate vertices where adjacent primitives have different flat data.
+    """
+    threads = int.from_bytes(ctl[0x58:0x5A], "little")
+    verts = int.from_bytes(ctl[0x60:0x62], "little")
+    prims = int.from_bytes(ctl[0x62:0x64], "little")
+    if not (1 <= threads <= 32 and 1 <= verts <= 256 and 1 <= prims <= 256 and ctl[0x5F] == 3):
+        raise Unsupported(f"mesh output shape {threads}/{verts}/{prims}, topology {ctl[0x5F]}")
+    if any(ctl[0x64:0x68]) and len(gsph) < 80:
+        raise Unsupported("missing per-primitive mesh header; extract the shader archive again")
+    vm = sum(w << (32 * i) for i, w in enumerate(sph[13:18]))
+    pm = int.from_bytes(gsph[52:72], "little")
+    if (vm >> 12) & 15 != 15 or (vm | pm).bit_length() > 16 + 4 * MESH_GENERICS:
+        raise Unsupported("mesh output outside position and supported generics")
+    stride = ((vm | pm).bit_length() - 12 + 3) // 4 * 4
+    vwords = ((verts + 31) // 32) * 32 * vm.bit_count()
+    words = vwords + ((prims + 31) // 32) * 32 * pm.bit_count()
+    values = []
+    for k in range(stride):
+        bit = 1 << (12 + k)
+        mask, idx, base = (pm, "p", vwords) if pm & bit else (vm, "v", 0)
+        value = "0u"
+        if mask & bit:
+            rank = (mask & (bit - 1)).bit_count()
+            value = f"mv[{base + 32 * rank}u + ({idx} >> 5u) * {32 * mask.bit_count()}u + ({idx} & 31u)]"
+        values.append(value)
+    return MeshOutput(threads, verts, prims, words, 3 * prims if pm else verts, values, bool(pm))
+
+
+# The texts of mesh_output and mesh_output_cs, @NAME@ filled in per program (fill): constants of their own so the C
+# translator has the same bytes (sm86/native/emit_constants.py).
+MESH_WRITE_PRIMITIVE = """for (uint p = lane; p < np; p += 32u) {
+        for (uint k = 0u; k < 3u; k++) store_vertex(3u * p + k, mib[3u * p + k], p);
+        gl_PrimitiveTriangleIndicesEXT[p] = uvec3(3u * p, 3u * p + 1u, 3u * p + 2u);
+    }"""
+MESH_WRITE_VERTEX = """for (uint v = lane; v < nv; v += 32u) store_vertex(v, v, 0u);
+    for (uint p = lane; p < np; p += 32u) {
+        uvec3 i = uvec3(mib[3u * p], mib[3u * p + 1u], mib[3u * p + 2u]);
+        gl_PrimitiveTriangleIndicesEXT[p] = mix(uvec3(0u), i, lessThan(i, uvec3(@VERTS@u)));
+    }"""
+MESH_OUTPUT_MAIN = f"""void store_vertex(uint dst, uint v, uint p) {{
+    if (v >= @VERTS@u) v = 0u;
+@STORE@
+}}
+void main() {{
+    uint lane = gl_LocalInvocationIndex;
+    if (lane == 0u) mprims = 0u;
+{MESH_ZERO}    barrier();
+    if (lane < @THREADS@u) sm_main();
+    barrier();
+    uint np = min(mprims, MESH_PRIMS), nv = @COUNT@;
+    SetMeshOutputsEXT(nv, np);
+    @WRITE@
+}}
+"""
+MESH_WRITE_PRIMITIVE_CS = """for (uint p = lane; p < nprim; p += 32u) {
+        for (uint k = 0u; k < 3u; k++) {
+            uint corner = 3u * p + k, index = 0u;
+            if (p < np && corner < nv) {
+                index = corner;
+                store_vertex((g * nv + corner) * stride, mib[corner], p);
+            }
+            mto.d[g * nprim * 3u + corner] = g * nv + index;
+        }
+    }"""
+MESH_WRITE_VERTEX_CS = """for (uint v = lane; v < nv; v += 32u) store_vertex((g * nv + v) * stride, v, 0u);
+    for (uint p = lane; p < nprim; p += 32u)
+        for (uint k = 0u; k < 3u; k++) {
+            uint i = 3u * p + k;
+            mto.d[g * nprim * 3u + i] = g * nv + (p < np && mib[i] < nv ? mib[i] : 0u);
+        }"""
+MESH_OUTPUT_MAIN_CS = f"""void store_vertex(uint dst, uint v, uint p) {{
+    if (v >= @VERTS@u) v = 0u;
+@STORE@
+}}
+void main() {{
+    uint g = gl_WorkGroupID.x, lane = gl_LocalInvocationIndex;
+    if (lane == 0u) mprims = 0u;
+{MESH_ZERO}    if (HAS_TASK) {{
+        uint task = mmap.d[g] >> 5u;
+        for (uint k = lane; k < {TASK_REC - 1}u; k += 32u) tp[k] = trec.d[task * {TASK_REC}u + k];
+    }}
+    barrier();
+    if (lane < @THREADS@u) sm_main();
+    barrier();
+    // The previous host sent zero in the padding word and allocated 32 vertices and 64 triangles.
+    bool current = mp.output_layout == 1u;
+    uint nv = current ? @OUTVERTS@u : 32u, nprim = current ? @PRIMS@u : 64u;
+    uint stride = current ? @STRIDE@u : {MESH_VWORDS}u, np = min(mprims, MESH_PRIMS);
+    @WRITE@
+}}
+"""
+
+
+def fill(text: str, write: str, **values: str | int) -> str:
+    text = text.replace("@WRITE@", write)
+    for name, value in values.items():
+        text = text.replace(f"@{name}@", str(value))
+    return text
+
+
+# What every device with VK_EXT_mesh_shader can output: the least the specification lets its limits be
+MESH_MAX_VERTICES = 256
+MESH_MAX_BYTES = 32768
+MESH_MAX_SHARED = 28672  # maxMeshPayloadAndSharedMemorySize: mv, mib and mprims with the task's payload
+
+
+def mesh_output(head: list[str], sph: tuple[int, ...], ctl: bytes, gsph: bytes) -> tuple[list[str], str] | None:
+    """The mesh shader form of mesh_output_cs. MESH_MAIN emits 32 vertices with the components in a row and nothing per
+    primitive, so on NVIDIA (the drivers that keep the mesh shaders native) the whirlpools of the sea, whose depth is a
+    value of the primitive, were never pressed into the water (#808). None when the output does not fit in a mesh
+    shader's limits: two of DecalTrail's programs, 192 primitives with values of their own, keep MESH_MAIN."""
+    m = mesh_layout(sph, ctl, gsph)
+    generics = len(m.values) // 4 - 1
+    output = m.outverts * len(m.values) * 4 + m.prims * 12
+    shared = (m.words + 3 * m.prims + 1 + ThreadOps.TASK_WORDS) * 4
+    if m.outverts > MESH_MAX_VERTICES or output > MESH_MAX_BYTES or shared > MESH_MAX_SHARED:
+        return None
+    rows = [", ".join(m.values[k : k + 4]) for k in range(0, len(m.values), 4)]
+    store = "\n".join(
+        [f"    gl_MeshVerticesEXT[dst].gl_Position = uintBitsToFloat(uvec4({rows[0]}));"]
+        + [f"    out_attr{g}[dst] = uintBitsToFloat(uvec4({rows[g + 1]}));" for g in range(generics)]
+    )
+    tail = fill(MESH_OUTPUT_MAIN, MESH_WRITE_PRIMITIVE if m.per_primitive else MESH_WRITE_VERTEX, STORE=store,
+                COUNT="3u * np" if m.per_primitive else "np == 0u ? 0u : @VERTS@u", VERTS=m.verts, THREADS=m.threads)
+    return mesh_head(head, m.outverts, m.prims, m.words, generics), tail
+
+
+def mesh_output_cs(head: list[str], sph: tuple[int, ...], ctl: bytes, gsph: bytes) -> tuple[list[str], str, str]:
+    """The compute form: mesh_layout's vertices and indices stored in buffers for an indexed draw."""
+    m = mesh_layout(sph, ctl, gsph)
+    prims, words, outverts, stride = m.prims, m.words, m.outverts, len(m.values)
+    store = "\n".join(f"    mvo.d[dst + {k}u] = {value};" for k, value in enumerate(m.values))
+    tail = fill(MESH_OUTPUT_MAIN_CS, MESH_WRITE_PRIMITIVE_CS if m.per_primitive else MESH_WRITE_VERTEX_CS, STORE=store,
+                VERTS=m.verts, THREADS=m.threads, OUTVERTS=outverts, PRIMS=prims, STRIDE=stride)
+    return mesh_head_cs(head, words, prims), tail, f"{outverts},{prims},{stride}"
 
 
 def task_head_cs(head: list[str]) -> list[str]:

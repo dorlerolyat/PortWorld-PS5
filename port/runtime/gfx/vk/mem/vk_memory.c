@@ -3,11 +3,14 @@
 // vk_mem_gen.c (page write generations for re-uploads), vk_mem_shadow.c, vk_mem_mirror.c, vk_mem_dirty.c,
 // vk_mem_log.c (census, memory mode) and vk_mem_upload.c (the upload batch that vk_texture.c records into).
 //
-// Virtual pools (request checks, unmap semantics, 64 KiB pages); generation stamps (a texture is stale when a covered
-// page carries a generation newer than its upload); every write-watch query resets the OS bits, so each query stamps
-// the pages it saw with a new generation shared by all users; deferred destruction. Virtual pools are a GPU-side page
-// table over device-local memory and dirty pages come from the write watch (mem_written_pages).
-// Copyright (c) 2026 jhaizhou; Copyright (c) 2026 Peiikai. MIT License.
+// Behaviour ported from MacNativeGames games/totk/third_party/d2r_gfx/gfx/nvn/totk_vpool.c (request checks, unmap
+// semantics, 64 KiB pages) and nvn_dirty.c (generation stamps: a texture is stale when a covered page carries a
+// generation newer than its upload), @ b75be8cf (MIT, Copyright (c) 2026 jhaizhou; origin d2r-mobile); and from LAS
+// Recomp runtime/nvn/vulkan/exec.c:2094-2131 (vk_pages_changed: every write-watch query resets the OS bits, so each
+// query stamps the pages it saw with a new generation shared by all users) and textures.c:240-270 (deferred
+// destruction) @ da35b83a (MIT, Copyright (c) 2026 Peiikai). MNG aliases host VM (mach_vm_remap) and protects pages
+// (fault handler); here virtual pools are a GPU-side page table over device-local memory and dirty pages come from
+// GetWriteWatch (mem_written_pages), so neither is needed.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,13 +36,49 @@ uint64_t mirror_gen;
 pidx pool_index;                // POOL_IMPORT, POOL_PHYS and POOL_VIRT records by GPU address
 static PoolRec **phys_list;            // physical pools by key, for MapVirtual requests
 static int nphys, cap_phys;
-int32_t n_imports, n_import_failures, n_pool_reinit;
+int32_t n_imports, n_import_failures;
 
 static void index_put(PoolRec *r) {
     __atomic_add_fetch(&pool_gen, 1, __ATOMIC_RELEASE);
     pidx_ent e = {.lo = r->lo, .hi = r->lo + r->size, .base = r->lo, .buf = r, .gpu = r->lo, .key = r->key};
-    pidx_remove(&pool_index, r->key, NULL);   // an object initialized again without Finalize (cleaned up in vk_pool_init)
+    pidx_remove(&pool_index, r->key, NULL);   // an object initialized again without Finalize
     if (!pidx_insert(&pool_index, &e)) rt_fatal("vk: out of memory for the pool index");
+}
+
+// For the "mem: vram" line: the live pool records by state, to tell a leak from pools the game keeps. Shadowed
+// (GPU copy), imported or placed, lazy never backed, physical, virtual; and the CPU-visible records whose range
+// overlaps an earlier one (a pool the game stopped using without Finalize while its storage went to a new pool), with
+// the bytes of their GPU copies, and the shadow bytes by age (since the pool was set up).
+void vk_pool_census_log(void) {
+    int64_t n[5] = {0}, b[5] = {0}, ov_n = 0, ov_b = 0, age[3] = {0};
+    uint32_t now = (uint32_t)plat_now_ms();   // born_ms is 32-bit: the difference wraps correctly
+    uint64_t maxhi = 0;
+    // Not waiting: a failed shadow or chunk allocation logs this from lazy_back, which holds pool_lock exclusively (mem1,
+    // mem3, mem4, 24/11/2026: the thread waited for itself and the game froze at the first race's start).
+    if (!plat_mutex_trylock_shared(&pool_lock)) {
+        rt_log("mem: vram pools: skipped (the pool index is locked)");
+        return;
+    }
+    for (int i = 0; i < pool_index.n; i++) {   // sorted by lo
+        PoolRec *r = pool_index.e[i].buf;
+        int k = r->kind == POOL_PHYS ? 3 : r->kind == POOL_VIRT ? 4 : r->smap ? 0 : r->lazy && !r->buf ? 2 : 1;
+        n[k]++, b[k] += (int64_t)r->size;
+        uint32_t ms = now - r->born_ms;
+        if (k == 0) age[ms < 60000 ? 0 : ms < 600000 ? 1 : 2] += (int64_t)r->size;
+        if (r->kind != POOL_IMPORT) continue;
+        if (r->lo < maxhi) ov_n++, ov_b += r->smap ? (int64_t)(r->import_hi - r->import_lo) : 0;
+        if (r->lo + r->size > maxhi) maxhi = r->lo + r->size;
+    }
+    plat_mutex_unlock_shared(&pool_lock);
+    int64_t rn, rb;
+    nvn_pool_reinit_stats(&rn, &rb);
+    const double M = 1048576.0;
+    rt_log("mem: vram pools: shadowed %lld %.0f MiB (set up < 1 min %.0f, < 10 min %.0f, older %.0f), imported %lld %.0f "
+           "MiB, lazy unbacked %lld %.0f MiB, physical %lld %.0f MiB, virtual %lld %.0f MiB; overlapping an earlier pool "
+           "%lld (shadows %.0f MiB); retiring %d; initialized again while live %lld (%.0f MiB)",
+           (long long)n[0], b[0] / M, age[0] / M, age[1] / M, age[2] / M, (long long)n[1], b[1] / M, (long long)n[2],
+           b[2] / M, (long long)n[3], b[3] / M, (long long)n[4], b[4] / M, (long long)ov_n, ov_b / M, retiring_count(),
+           (long long)rn, rb / M);
 }
 
 static PoolRec *phys_find(const pool_t *key) {
@@ -49,15 +88,6 @@ static PoolRec *phys_find(const pool_t *key) {
 int vk_pool_init(pool_t *p) {
     VkCtx *c = vk_ctx();
     if (!c) { rt_log("vk: MemoryPoolInitialize before vk_init"); return 0; }
-    int already = 0;
-    plat_mutex_lock_shared(&pool_lock);
-    for (int i = 0; i < pool_index.n; i++)
-        if (pool_index.e[i].key == p) { already = 1; break; }
-    plat_mutex_unlock_shared(&pool_lock);
-    if (already) {   // p290: re-initialized without Finalize: unpin and release the previous PoolRec first
-        plat_inc32(&n_pool_reinit);
-        vk_pool_fini(p);
-    }
     // The GPU never sees a GPU_NO_ACCESS pool, except a physical one (0x189; 1.4.3 also 0x18c, CPU-visible) through the
     // virtual pools that map it. Either gets device-local memory: 1.4.3's CPU never writes its 0x18c pool's storage
     // (unchanged over 3600 frames of the intro), so the guest storage and the GPU copy need no sync.
@@ -68,6 +98,8 @@ int vk_pool_init(pool_t *p) {
     r->flags = p->flags;
     r->lo = (uintptr_t)p->mem;
     r->size = p->size;
+    r->born_ms = plat_now_ms();
+    vk_mem_spill_start();
     int ok;
     if (p->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) {
         r->kind = POOL_VIRT;
@@ -131,16 +163,22 @@ int vk_pool_needs_drain(const pool_t *p) {
     return need;
 }
 
-// (Port World) p206: classify a guest virtual address for PS5 memory audit / cold-unit safety:
-// 0 = CPU heap/alias (no NVN pool), 1 = GPU-imported (pinned by RADV), 2 = lazy NVN pool (CPU-only, not imported),
-// 3 = physical pool (0x18c, GPU_NO_ACCESS).
-int vk_mem_guest_kind(uint64_t addr) {
-    plat_mutex_lock_shared(&pool_lock);
-    const pidx_ent *e = pidx_find(&pool_index, (uintptr_t)addr, 0);
-    const PoolRec *r = e ? e->buf : NULL;
-    int k = !r ? 0 : r->kind == POOL_PHYS ? 3 : (r->kind == POOL_IMPORT && r->mem) ? 1 : r->kind == POOL_IMPORT ? 2 : 0;
-    plat_mutex_unlock_shared(&pool_lock);
-    return k;
+// The upload batches and the submission that may name a finalized pool's storage are done: the completion thread frees
+// it (the driver's free is not the caller's to pay: a submission or another thread's finalize collects these).
+static void pool_done(void *arg) {
+    mirror_retire_due(arg);
+    vk_completion_add(0, mirror_retire, arg);
+}
+
+// The storage of a finalized pool goes once submission `fence` and every upload batch recorded so far are done, with
+// no wait here: six of the game's job workers at once waited for the GPU to finish a course's texture uploads, one
+// finalize after another, and its main thread for them (profile of a load, GTX 1050 Ti, 25/12/2026). That wait is
+// gone from the profile; the ~200 ms frames after "OK" are not, the workers then wait for something else.
+static void pool_retire_after(PoolRec *r, uint64_t fence) {
+    mirror_retiring(r);
+    uint64_t prev = vk_mem_defer_fence(fence);
+    vk_defer_call(pool_done, r);
+    vk_mem_defer_fence(prev);
 }
 
 void vk_pool_fini(pool_t *p) {
@@ -182,7 +220,7 @@ void vk_pool_fini(pool_t *p) {
         vkQueueWaitIdle(c->gfx_queue);
         vk_queue_unlock();
     } else if (r->used && r->kind != POOL_VIRT) {
-        vk_upload_flush(1);
+        vk_upload_flush(0);   // sent, so the storage does not wait for the next submission too
     }
     vk_mem_collect();
     // A mirrored pool's record and buffers outlive the submission being recorded, whose sync copies and write-backs may
@@ -190,7 +228,7 @@ void vk_pool_fini(pool_t *p) {
     // A shadow or physical pool's storage goes once the GPU is done with what was submitted: the game used the pool last
     // before its wait, so neither the submission being recorded nor a queued one names it. Waiting for the next
     // submission instead held freed storage while loading, and a staging buffer found the host heap full (rt-b0).
-    if (r->mbuf) mirror_retiring(r), vk_completion_add(vk_sync_issued() + 1, mirror_retire, r);
+    if (r->mbuf) pool_retire_after(r, vk_sync_issued() + 1);
     else if (r->used && !guest_storage && r->kind != POOL_VIRT) {
         if (vk_guard_on()) {
             uint64_t part, f = vk_sync_issued_pair(&part);
@@ -199,9 +237,9 @@ void vk_pool_fini(pool_t *p) {
                 if (r->chunks[i].alloc)
                     vk_guard_tie("physical pool chunk", (uint64_t)(uintptr_t)r->chunks[i].buf, r->lo + i * phys_chunk(),
                                  r->chunks[i].use, part);
-            mirror_retiring(r), vk_completion_add(f, mirror_retire, r);
+            pool_retire_after(r, f);
         } else {
-            mirror_retiring(r), vk_completion_add(vk_sync_issued(), mirror_retire, r);
+            pool_retire_after(r, vk_sync_issued());
         }
     }
     else destroy_rec(c, r);
@@ -220,7 +258,7 @@ static void phys_seen(PoolRec *ph, uint64_t off, uint64_t size) {
 int vk_pool_map_virtual(pool_t *v, int n, const void *requests) {
     const nvn_mapping_t *rq = requests;
     static int sparse_trace = -1;
-    if (sparse_trace < 0) sparse_trace = cfg_get("PW_SPARSE_TRACE") != NULL;
+    if (sparse_trace < 0) sparse_trace = cfg_get("MKW_SPARSE_TRACE") != NULL;
     for (int i = 0; i < n; i++) {
         if (!rq[i].physical_pool) continue;
         plat_mutex_lock_shared(&pool_lock);
@@ -273,7 +311,7 @@ int vk_pool_map_virtual(pool_t *v, int n, const void *requests) {
 // Per-thread copies of resolved import and physical pools that overlap no other index entry (so pidx_find picks them for
 // any range inside), valid while pool_gen is unchanged: the replay resolves a few dozen pools thousands of times per
 // frame (16 vertex streams and every buffer binding of each draw). Direct-mapped by the 4 KiB page of the address, so
-// a hit is one compare however many pools a frame touches. PW_RESOLVE_CHECK=1 compares every hit with the locked
+// a hit is one compare however many pools a frame touches. MKW_RESOLVE_CHECK=1 compares every hit with the locked
 // lookup and stops on a difference.
 int rec_class(const PoolRec *r) {
     if (r->kind != POOL_IMPORT) return VK_MCLS_DEVICE;
@@ -290,7 +328,7 @@ static ResolveHit *rhit_slot(uint64_t addr) { return &rhit[(addr >> 12 ^ addr >>
 static int resolve_check_on(void) {
     static int on = -1;
     if (on < 0) {
-        const char *e = cfg_get("PW_RESOLVE_CHECK");
+        const char *e = cfg_get("MKW_RESOLVE_CHECK");
         on = e && *e && strcmp(e, "0");
     }
     return on;
@@ -311,8 +349,7 @@ int vk_mem_resolve(uint64_t addr, uint64_t size, VkMemSpan *out) {
         out->pool = h->pool;
         if (h->alloc) out->alloc_offset = out->offset;
         if (vk_guard_on() && h->pool) vk_guard_note(&((PoolRec *)h->pool)->use);
-        if (shadow_on && h->pool && ((PoolRec *)h->pool)->smap && !__atomic_load_n(&((PoolRec *)h->pool)->stouched, __ATOMIC_ACQUIRE))
-            shadow_touch(h->pool);
+        if (shadow_live && h->pool && ((PoolRec *)h->pool)->smap && !((PoolRec *)h->pool)->stouched) shadow_touch(h->pool);
         if (race_on > 0 && h->pool && ((PoolRec *)h->pool)->smap) race_note(h->pool, addr, end);
         if (resolve_check_on()) {
             VkMemSpan s;
@@ -323,7 +360,7 @@ int vk_mem_resolve(uint64_t addr, uint64_t size, VkMemSpan *out) {
         return 1;
     }
     int ok = resolve_locked(addr, size, out);
-    if (ru_cap) ru_note_mem(addr, size, out, ok);   // PW_REUSE: what a captured draw resolved
+    if (ru_cap) ru_note_mem(addr, size, out, ok);   // MKW_REUSE: what a captured draw resolved
     return ok;
 }
 
@@ -368,7 +405,7 @@ static int resolve_locked(uint64_t addr, uint64_t size, VkMemSpan *out) {
         out->buffer = r->buf;
         out->offset = addr - r->import_lo;
         out->avail = r->import_hi - addr;
-        if (r->smap && !__atomic_load_n(&r->stouched, __ATOMIC_ACQUIRE)) shadow_touch(r);
+        if (r->smap && !r->stouched) shadow_touch(r);
         if (race_on > 0 && r->smap) race_note(r, addr, addr + size);
         if (vk_guard_on()) vk_guard_note(&r->use);
         ok = 1;
@@ -409,15 +446,15 @@ static int resolve_locked(uint64_t addr, uint64_t size, VkMemSpan *out) {
             if (vk_guard_on()) vk_guard_note(&ph->use), vk_guard_note(&ph->chunks[ci].use);
             out->cls = VK_MCLS_DEVICE;
             ok = out->avail >= size;
-            if (ok && !__atomic_load_n(&ph->used, __ATOMIC_RELAXED)) plat_xchg32(&ph->used, 1);   // read first: the flag is only ever set
+            if (ok && !ph->used) plat_xchg32(&ph->used, 1);   // read first: the flag is only ever set
         }
     }
-    if (ok && !__atomic_load_n(&r->used, __ATOMIC_RELAXED)) plat_xchg32(&r->used, 1);
+    if (ok && !r->used) plat_xchg32(&r->used, 1);
     if (!r)
         for (int i = 0; i < GONE_N; i++)
             if (addr >= gone[i].lo && addr < gone[i].hi) {
                 if (vk_guard_on() && vk_guard_use())
-                    rt_fatal("vk: PW_GPU_GUARD: %#llx+%#llx resolved in a pool finalized with this submission still "
+                    rt_fatal("vk: MKW_GPU_GUARD: %#llx+%#llx resolved in a pool finalized with this submission still "
                              "queued", (unsigned long long)addr, (unsigned long long)size);
                 if (plat_inc32(&n_gone_hits) <= 8)
                     rt_log("vk: %#llx+%#llx resolved in a pool finalized with the replay still queued: nothing bound",
@@ -441,6 +478,8 @@ int vk_mem_virt_phys(uint64_t addr, uint64_t *phys) {
     plat_mutex_unlock_shared(&pool_lock);
     return *phys != 0;
 }
+
+uint64_t vk_mem_pool_gen(void) { return __atomic_load_n(&pool_gen, __ATOMIC_ACQUIRE); }   // MKW_SEG (vk_seg.h)
 
 uint64_t vk_mem_gen(void) {
     return __atomic_load_n(&pool_gen, __ATOMIC_ACQUIRE) + __atomic_load_n(&mirror_gen, __ATOMIC_ACQUIRE);
@@ -470,6 +509,7 @@ void vk_mem_shutdown(void) {
     vk_queue_lock();
     vkDeviceWaitIdle(c->device);
     vk_queue_unlock();
+    vk_mem_prio_stop();   // its walk reads the textures
     vk_texture_shutdown();
     upload_shutdown(c);
     plat_mutex_lock(&pool_lock);
@@ -477,6 +517,7 @@ void vk_mem_shutdown(void) {
     pool_index.n = 0;
     shadow_reset();
     mirror_reset(c);
+    zc_shutdown(c);
     __atomic_add_fetch(&pool_gen, 1, __ATOMIC_RELEASE);
     nphys = 0;
     plat_mutex_unlock(&pool_lock);

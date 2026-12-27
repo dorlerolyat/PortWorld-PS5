@@ -1,4 +1,4 @@
-// Classic Grand Prix (PW_CLASSIC_GP, Hacks tab): every race of a Grand Prix cup is laps on one course.
+// Classic Grand Prix (MKW_CLASSIC_GP, Hacks tab): every race of a Grand Prix cup is laps on one course.
 //
 // A cup (Gyml/GrandprixCupSettingGParam/<cup>...bgyml in the RomFS archive general_format.Product_<version>.sarc.zs,
 // its CourseList of 4 dictionaries) races a 3-lap course first and then three intermissions (CourseGParam
@@ -18,7 +18,7 @@
 // (classic4) and switched on, off and on again during the Mushroom Cup's first race (classiclive2), the second race is
 // Crown City for 3 laps; switched in the archive only after start (classiclive1), it stays the intermission.
 //
-// Classic VS (PW_CLASSIC_VS, Hacks tab): a VS race after the first, whatever the Courses rule (Tour, Choose,
+// Classic VS (MKW_CLASSIC_VS, Hacks tab): a VS race after the first, whatever the Courses rule (Tour, Choose,
 // Random), drives the route from the course before to the next one: an intermission from that course's area's
 // CourseEx list (its routes to its neighbours, 202 in 1.8.0). Classic VS puts in each route's place its destination's
 // course, as for the cups, so every VS race is laps on one course. The loading screen then shows the next course
@@ -28,6 +28,7 @@
 #include <string.h>
 #ifndef _WIN32
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 #include "cfg.h"
@@ -160,9 +161,21 @@ static const ClassicCourse *classic_dest(const ClassicCourse *c, int nc, const C
     return to && !to->inter ? to : NULL;
 }
 
+// MKW_GP_COURSE=<course file name, Race_Cinema_A_00> (diagnosis, default the cup's own): the first race of every Grand
+// Prix cup is on that course, so MKW_QUICK_RACE=gp reaches it and drives on it by itself. Its id, 0 when it is unset or
+// not a course of this archive.
+static uint32_t gp_first_course(const ClassicCourse *c, int nc) {
+    const char *want = cfg_get("MKW_GP_COURSE");
+    if (!want || !*want) return 0;
+    uint32_t id = murmur3(want, strlen(want));
+    if (classic_course(c, nc, id)) return id;
+    rt_log("grand prix: MKW_GP_COURSE=%s is not a course of this game", want);
+    return 0;
+}
+
 // The intermissions in s (the decompressed archive, n bytes) and their destinations' courses, into rec
-// (CLASSIC_SLOTS entries): their number. Those of the Grand Prix cups (PW_CLASSIC_GP) and every area's routes to its
-// neighbours (CourseAreaGParam CourseEx, PW_CLASSIC_VS: a VS race after the first drives the route from the course
+// (CLASSIC_SLOTS entries): their number. Those of the Grand Prix cups (MKW_CLASSIC_GP) and every area's routes to its
+// neighbours (CourseAreaGParam CourseEx, MKW_CLASSIC_VS: a VS race after the first drives the route from the course
 // before to the one chosen). write[kind]: those courses go into s too.
 static int classic_patch(uint8_t *s, size_t n, ClassicSlot *rec, const int write[2]) {
     ClassicCourse *course = calloc(CLASSIC_COURSES, sizeof *course);
@@ -217,11 +230,17 @@ static int classic_patch(uint8_t *s, size_t n, ClassicSlot *rec, const int write
         for (int j = 0; j < ncups && !in_gp; j++) in_gp = strlen(cups[j]) == sl && !strncmp(cups[j], st, sl);
         if (!in_gp) continue;
         uint8_t *list = byml_get(b, len, u32(b + 12), "CourseList"), t;
+        uint32_t first = gp_first_course(course, ncourse);
         for (uint32_t j = 0;; j++) {
             uint32_t at = byml_elem(b, len, list, j, &t);
             if (!at) break;
             uint8_t *id = t == 0xC1 ? byml_get(b, len, u32(b + at), "CourseId") : NULL;
             if (!id || (id[3] != 0xD3 && id[3] != 0xD1)) continue;
+            if (!j && first) {
+                memcpy(id + 4, &first, 4);
+                rt_log("grand prix: %.*s starts on %s (MKW_GP_COURSE)", (int)sl, st, cfg_get("MKW_GP_COURSE"));
+                continue;
+            }
             const ClassicCourse *from = classic_course(course, ncourse, u32(id + 4));
             if (!from || !from->inter) continue;
             const ClassicCourse *to = classic_dest(course, ncourse, area, narea, from->id);
@@ -268,11 +287,11 @@ static int classic_patch(uint8_t *s, size_t n, ClassicSlot *rec, const int write
 static struct {
     ClassicSlot slot[CLASSIC_SLOTS];
     int nslot, busy;
-    int on[2];     // what the game's copies hold: PW_CLASSIC_GP, PW_CLASSIC_VS
+    int on[2];     // what the game's copies hold: MKW_CLASSIC_GP, MKW_CLASSIC_VS
     int want[2];   // what the running scan writes
 } g_live;
 
-static const char *const kKey[2] = {"PW_CLASSIC_GP", "PW_CLASSIC_VS"};
+static const char *const kKey[2] = {"MKW_CLASSIC_GP", "MKW_CLASSIC_VS"};
 
 // The number of slots in the group that starts at slot i, 0 when i does not start one of at least LIVE_MIN.
 static int live_group(const ClassicSlot *sl, int n, int i) {
@@ -310,6 +329,18 @@ static int live_words(const uint32_t *w, uint64_t nw, uint64_t base, const Class
     return nhit;
 }
 
+// live_words over a copy of [a, a + n) in buf (n bytes): the game frees memory while the scan runs, and reading a page
+// that went away after its state was asked closed the game (#1318, #1325). What cannot be copied whole is tried in
+// halves, down to a page, so only what is gone is left out.
+static int live_scan_copy(uint64_t a, uint64_t n, uint32_t *buf, const ClassicSlot *sl, int ns, const uint8_t *bits,
+                          LiveHit *hit, int nhit) {
+    if (plat_mem_read(a, buf, n)) return live_words(buf, n / 4, a, sl, ns, bits, hit, nhit);
+    if (n <= 4096) return nhit;
+    uint64_t half = (n / 2 + 4095) & ~4095ull;
+    nhit = live_scan_copy(a, half, buf, sl, ns, bits, hit, nhit);
+    return live_scan_copy(a + half, n - half, buf, sl, ns, bits, hit, nhit);
+}
+
 // The scan takes seconds: a candidate may have been freed or reused before it is written.
 static int live_still_matches(const LiveHit *h, const ClassicSlot *sl) {
     int original = 1, classic = 1;
@@ -317,7 +348,8 @@ static int live_still_matches(const LiveHit *h, const ClassicSlot *sl) {
         uint64_t at = h->at + (uint64_t)k * (uint64_t)h->stride, end;
         int state = plat_mem_state(at, at + 4, &end);
         if ((state != PLAT_PROT_RW && state != PLAT_PROT_READ) || end < at + 4) return 0;
-        uint32_t value = __atomic_load_n((const uint32_t *)(uintptr_t)at, __ATOMIC_RELAXED);
+        uint32_t value;
+        if (!plat_mem_read(at, &value, 4)) return 0;
         original &= value == sl[h->first + k].orig;
         classic &= value == sl[h->first + k].classic;
     }
@@ -338,6 +370,8 @@ static void live_scan(void *arg) {
                 bits[(v & 0xffff) >> 3] |= (uint8_t)(1 << (v & 7));
             }
     uint64_t t0 = plat_now_ns(), scanned = 0;
+    uint32_t *buf = malloc(2ull << 20);
+    if (!buf) rt_fatal("classic: out of memory");
     const RtGuestLayout *L = mem_layout();
     RtRange region[2] = {L->heap, L->alias};
     for (int r = 0; r < 2; r++) {
@@ -347,26 +381,34 @@ static void live_scan(void *arg) {
             int st = plat_mem_state(a, end, &b);
             if (b <= a) break;
             for (uint64_t c = a; (st == PLAT_PROT_RW || st == PLAT_PROT_READ) && c < b; c += 2ull << 20) {
-                uint64_t ce = c + (2ull << 20) < b ? c + (2ull << 20) : b, lo = c;
+                uint64_t ce = c + (2ull << 20) < b ? c + (2ull << 20) : b;
 #ifndef _WIN32
-                unsigned char vec[512];   // only the pages in memory: the rest of the heap was never touched
-                if (mincore((void *)(uintptr_t)c, ce - c, vec)) continue;
-                for (uint64_t at = c; at <= ce; at += 4096) {
-                    if (at < ce && vec[(at - c) / 4096] & 1) continue;
+                uint64_t lo = c;
+                // Only the pages in memory: the rest of the heap was never touched. mincore counts the kernel's pages
+                // (16 KiB on Apple silicon) from one of them: c is a guest page, so the first may start before it.
+                const uint64_t ps = (uint64_t)sysconf(_SC_PAGESIZE), c0 = c & ~(ps - 1);
+                unsigned char vec[(2u << 20) / 4096 + 1];
+                if (ps < 4096 || (ps & (ps - 1)) || mincore((void *)(uintptr_t)c0, ce - c0, vec)) continue;
+                for (uint64_t p = c0;; p += ps) {
+                    int last = p >= ce;
+                    if (!last && vec[(p - c0) / ps] & 1) continue;
+                    uint64_t at = last ? ce : p > c ? p : c;
                     if (at > lo) {
                         scanned += at - lo;
-                        nhit = live_words((const uint32_t *)(uintptr_t)lo, (at - lo) / 4, lo, sl, n, bits, hit, nhit);
+                        nhit = live_scan_copy(lo, at - lo, buf, sl, n, bits, hit, nhit);
                     }
-                    lo = at + 4096;
+                    if (last) break;
+                    lo = p + ps < ce ? p + ps : ce;
                 }
 #else
                 scanned += ce - c;
-                nhit = live_words((const uint32_t *)(uintptr_t)c, (ce - c) / 4, c, sl, n, bits, hit, nhit);
+                nhit = live_scan_copy(c, ce - c, buf, sl, n, bits, hit, nhit);
 #endif
             }
             a = b;
         }
     }
+    free(buf);
     int applied[2] = {0, 0};
     for (int h = 0; h < nhit; h++) {
         int kind = sl[hit[h].first].kind;
@@ -375,8 +417,9 @@ static void live_scan(void *arg) {
         if (!live_still_matches(&hit[h], sl)) continue;
         for (int k = 0; k < hit[h].count; k++) {
             const ClassicSlot *s = &sl[hit[h].first + k];
-            __atomic_store_n((uint32_t *)(uintptr_t)(hit[h].at + (uint64_t)k * (uint64_t)hit[h].stride),
-                             want[kind] ? s->classic : s->orig, __ATOMIC_RELAXED);
+            uint64_t a = hit[h].at + (uint64_t)k * (uint64_t)hit[h].stride;
+            __atomic_store_n((uint32_t *)(uintptr_t)a, want[kind] ? s->classic : s->orig, __ATOMIC_RELAXED);
+            mem_mark(a, 4);   // the game's memory written on the host (MKW_PAGE_MARKS)
         }
         applied[kind]++;
     }

@@ -8,27 +8,32 @@
 // the game runs yet. The settings pages and the fonts are the in-game menu's (ui/menu/settings_tabs.cpp,
 // ui/menu/menu_look.cpp); the look is the start screen's own (launcher_look.cpp), so the in-game menu keeps its own, and
 // the logo and the motion are in launcher_logo.cpp. The Play button and the setup's step list are drawn here. The idea
-// and the page set: Copyright (c) 2026 Revivedx and the Savage Wind Recomp contributors. MIT License.
+// and the page set follow SavageWindRecomp's runtime/ui/launcher.mm (https://github.com/Revivedx/SavageWindRecomp @
+// 5173d27, MIT, Copyright (c) 2026 Revivedx and the Savage Wind Recomp contributors).
 //
-// Test hooks: PW_LAUNCHER_SHOT=<frame>[:<page>[:<tab>[:<scroll 0..1>]]] saves that frame as PW_LAUNCHER_SHOT_OUT (default
-// launcher.png) and quits; page main, settings (tab 0..6), files, mods, players or tools. The user's input is ignored while it
+// Test hooks: MKW_LAUNCHER_SHOT=<frame>[:<page>[:<tab>[:<scroll 0..1>]]] saves that frame as MKW_LAUNCHER_SHOT_OUT (default
+// launcher.png) and quits; page main, settings (tab 0..7), files, mods, players or tools. The user's input is ignored while it
 // runs.
-// PW_LAUNCHER_SETUP=<folder>[:link] starts the setup from that folder at once, on the game files page.
-// PW_LAUNCHER_MODS_PICK=<zip|folder> picks it on the Mods page, as its dialogs do; PW_LAUNCHER_MODS_TOGGLE=<mod>
-// toggles that mod once, as its checkbox does; PW_LAUNCHER_MODS_PICKWINNER=<archive> cycles the first conflict of
-// that archive once, as its winner button does; PW_LAUNCHER_MODS_DELETE=<mod> deletes it once, as its confirmed
-// modal does; PW_LAUNCHER_MODS_CONFLICT_OK=1 presses the picker's OK, PW_LAUNCHER_MODS_MODAL=1 opens it;
-// PW_LAUNCHER_MODS_IMPORT=1 runs the import of the picked zip or folder; PW_LAUNCHER_NO_MERGE=1
+// MKW_LAUNCHER_SETUP=<folder>[:link] starts the setup from that folder at once, on the game files page.
+// MKW_LAUNCHER_MODS_PICK=<zip|folder> picks it on the Mods page, as its dialogs do; MKW_LAUNCHER_MODS_TOGGLE=<mod>
+// toggles that mod once, as its checkbox does; MKW_LAUNCHER_MODS_PICKWINNER=<archive> cycles the first conflict of
+// that archive once, as its winner button does; MKW_LAUNCHER_MODS_DELETE=<mod> deletes it once, as its confirmed
+// modal does; MKW_LAUNCHER_MODS_CONFLICT_OK=1 presses the picker's OK, MKW_LAUNCHER_MODS_MODAL=1 opens it;
+// MKW_LAUNCHER_MODS_IMPORT=1 runs the import of the picked zip or folder; MKW_LAUNCHER_NO_MERGE=1
 // skips the page-entry merge (pre-merged shots).
-// PW_LAUNCHER_SHORTCUT=1 makes the desktop shortcut at start, as its button does. PW_LAUNCHER_PLAY=1 presses Play once
-// the game files are there (with PW_GPU=x the game's process then stops at once: the save copy before mods, alone).
-// PW_LAUNCHER_EXIT_AFTER_SETUP=1 quits when that setup ends, after saving the page as <shot out>-end.png (its result
-// is in the log); PW_LAUNCHER_SHOT then takes its shot without quitting. During a shot the update check runs only
-// with PW_UPDATE_AS (tools/prepare/update.py: compare as that version). PW_LAUNCHER_UPDATE=1 takes the update offered
-// at once, as its button does, and PW_LAUNCHER_RESTART=1 its Restart with it once it is set up beside;
-// PW_LAUNCHER_BACKUP=1 and PW_LAUNCHER_UNDO=1 press the Tools page's Back up and Undo
-// update once (Undo confirmed too; PW_LAUNCHER_UNDO=ask leaves its dialog open, for a shot). The last run's notice (launcher_lastrun.h) is read during a shot only with
-// PW_LAUNCHER_LASTRUN=1.
+// MKW_LAUNCHER_SHOT_EVERY=<frames> saves <shot out>-<frame>.png every that many frames while the input still works: a
+// run driven by a virtual pad (tools/run/vpad.py) inside gamescope, where nobody watches the window.
+// MKW_LAUNCHER_BROWSE=folder|file[:<dir>] opens the start screen's own browser (launcher_browse.h) for step 1 at once,
+// as its buttons do; what it picks becomes the copy.
+// MKW_LAUNCHER_SHORTCUT=1 makes the desktop shortcut at start, as its button does. MKW_LAUNCHER_PLAY=1 presses Play once
+// the game files are there (with MKW_GPU=x the game's process then stops at once: the save copy before mods, alone).
+// MKW_LAUNCHER_EXIT_AFTER_SETUP=1 quits when that setup ends, after saving the page as <shot out>-end.png (its result
+// is in the log); MKW_LAUNCHER_SHOT then takes its shot without quitting. During a shot the update check runs only
+// with MKW_UPDATE_AS (tools/prepare/update.py: compare as that version). MKW_LAUNCHER_UPDATE=1 takes the update offered
+// at once, as its button does, and MKW_LAUNCHER_RESTART=1 its Restart with it once it is set up beside;
+// MKW_LAUNCHER_BACKUP=1 and MKW_LAUNCHER_UNDO=1 press the Tools page's Back up and Undo
+// update once (Undo confirmed too; MKW_LAUNCHER_UNDO=ask leaves its dialog open, for a shot). The last run's notice (launcher_lastrun.h) is read during a shot only with
+// MKW_LAUNCHER_LASTRUN=1.
 #include <SDL3/SDL.h>
 #include <ctype.h>
 #include <math.h>
@@ -47,24 +52,35 @@
 #include "ui/launcher/launcher_logo.h"
 #include "ui/launcher/launcher_look.h"
 #include "ui/launcher/launcher_players.h"
+#include "ui/launcher/launcher_renderer.h"
 #include "ui/launcher/launcher_setup.h"
 #include "ui/launcher/launcher_tools.h"
+#include "ui/launcher/launcher_browse.h"
 #include "ui/launcher/launcher_finddumps.h"
 #include "ui/launcher/launcher_lastrun.h"
 #include "ui/launcher/launcher_update.h"
 #include "ui/launcher/mods.h"
 #include "ui/launcher/mods_browse.h"
+#include "ui/launcher/mod_page.h"
 #include "ui/menu/menu_look.h"
 #include "ui/menu/option_rows.h"
 #include "ui/menu/settings_tabs.h"
+#include "ui/shell/host/shell.h"
 
 extern "C" {
+#include "benchmark.h"
 #include "cfg.h"
 #include "gamelib.h"
 #include "input.h"
+#include "input_sdl.h"
+#ifdef __linux__
+#include "linux_power.h"
+#endif
 #include "platform/platform.h"
+#include "wheel.h"
 #include "sysinfo.h"
 #include "ui_text.h"
+#include "vk_gpu_check.h"
 void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 extern const char rt_port_version[];
 void app_icon_set(SDL_Window *w);   // build/obj/rt/app_icon.c, drawn by tools/build/icon.py
@@ -83,10 +99,12 @@ static struct {
     Page page;
     int focus_main;                 // the main page's first button takes the cursor
     int result;                     // LAUNCHER_PLAY or LAUNCHER_QUIT once chosen; -1 running
+    int bench;                      // the Tools page asked for the benchmark: the main page plays
     int play_after_setup;           // Play with code mods changed: the setup builds the game code, then the game
     int gb_open;                    // a 1-Click link: the Mods page's GameBanana tab first (launcher_gb_install)
     int save_pending;
     // test hook
+    char no_window[512];            // why open_window failed, for the player
     long shot_at;
     Page shot_page;
     int shot_tab;
@@ -94,7 +112,7 @@ static struct {
     Uint32 picked_event;            // dialogs can finish on another thread: consume their result on the UI thread
     int picking;
     int steam_art;                  // Add to Steam pressed: the library images are drawn before the next frame
-    int directory_restart;
+    int directory_restart;          // start this program again on Quit: another game folder, or the new interface
     char source[1024];              // the player's copy: a folder, or a .nup file, from the dialogs
     int link_romfs;                 // 0 copy it into the game folder, 1 use it where it is
     int tools;                      // the setup tools are there
@@ -201,33 +219,81 @@ static bool pad_power(int i, InputPower *w, char *text, int size) {
     snprintf(w->name, sizeof w->name, "%s", n ? n : "");
     int pct = -1;
     SDL_PowerState st = SDL_GetGamepadPowerInfo(g, &pct);
-    input_power_from_sdl(st, pct, SDL_GetGamepadID(g), i, w);
+#ifdef __linux__
+    int xi = 0;   // this pad's order among Xbox-named pads: other makes in earlier slots shift no index
+    for (int j = 0; j < i; j++) {
+        const char *m = L.pad_open[j] ? SDL_GetGamepadName(L.pad_open[j]) : nullptr;
+        if (linux_power_is_xbox(m)) xi++;
+    }
+#else
+    int xi = i;
+#endif
+    input_power_from_sdl(st, pct, SDL_GetGamepadID(g), xi, w);
     input_power_text(w, text, size);
     return true;
 }
 
-// The GitHub repository the releases and the issues are in: PW_UPDATE_REPO (tests, forks). None by default until
-// Port World's own exists: no update check and no GitHub links (another project's releases must never install here).
+// The GitHub repository the releases and the issues are in: MKW_UPDATE_REPO (tests, forks), else upstream's.
 static const char *repo(void) {
-    const char *r = getenv("PW_UPDATE_REPO");
-    return r && *r ? r : "";
+    const char *r = getenv("MKW_UPDATE_REPO");
+    return r && *r ? r : "adriadam10/mkw-recomp";
 }
 
-// The Vulkan devices for the Screen tab's GPU row: an instance only to list them.
+// Whether a GPU here can run the game (vk_gpu_check.h): the setup takes many minutes and the game's window used to
+// close at its first frame with "no usable Vulkan device" in the log only. Debian 11's and Ubuntu 20.04's own Mesa
+// (20.3, 21.2) offer Vulkan 1.2 on AMD and Intel (containers of both, 18/11/2026); Mesa's RADV and ANV have 1.3 since
+// 22.0, NVIDIA's driver since 510. Checked again when the Screen tab's GPU (MKW_GPU_INDEX, MKW_GPU_NAME) changes.
+static VkGpuReport g_gpu;
+static char g_gpu_key[96] = "\x01";   // the GPU settings the report was made with ("\x01": not made yet)
 
+// The GPU settings as pick_device reads them (cfg_get: MKW_GPU_NAME has no settings row).
+static void gpu_key(char *out, size_t cap) {
+    const char *i = cfg_get("MKW_GPU_INDEX"), *n = cfg_get("MKW_GPU_NAME");
+    snprintf(out, cap, "%s|%s", i ? i : "", n ? n : "");
+}
+
+// The Vulkan devices for the Screen tab's GPU row and the check above: an instance only to list them. No instance at
+// all (no Vulkan driver): a report of no devices.
 static void list_gpus(void) {
+    gpu_key(g_gpu_key, sizeof g_gpu_key);
     VkApplicationInfo ai = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
     ai.apiVersion = VK_API_VERSION_1_3;
     VkInstanceCreateInfo ci = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ci.pApplicationInfo = &ai;
     VkInstance inst;
-    if (vkCreateInstance(&ci, nullptr, &inst) != VK_SUCCESS) return;
-    settings_list_gpus(inst);
-    vkDestroyInstance(inst, nullptr);
+    memset(&g_gpu, 0, sizeof g_gpu);
+    g_gpu.best = -1;
+    if (vkCreateInstance(&ci, nullptr, &inst) == VK_SUCCESS) {
+        settings_list_gpus(inst);
+        vk_gpu_report(inst, &g_gpu);
+        vkDestroyInstance(inst, nullptr);
+    }
+    if (g_gpu.best >= 0 && g_gpu.gpu[g_gpu.best].type != VK_PHYSICAL_DEVICE_TYPE_CPU)
+        rt_log("launcher: the game would run on %s", g_gpu.gpu[g_gpu.best].name);
+    else if (g_gpu.best >= 0) rt_log("launcher: only a software renderer can run the game: %s", g_gpu.gpu[g_gpu.best].name);
+    else rt_log("launcher: no GPU here can run the game (%d listed)", g_gpu.n);
+    for (int i = 0; i < g_gpu.n; i++)
+        if (g_gpu.gpu[i].why != VK_GPU_OK)
+            rt_log("launcher:   %s (Vulkan %u.%u, %s): %s%s", g_gpu.gpu[i].name, VK_API_VERSION_MAJOR(g_gpu.gpu[i].api),
+                   VK_API_VERSION_MINOR(g_gpu.gpu[i].api), g_gpu.gpu[i].driver[0] ? g_gpu.gpu[i].driver : "driver unknown",
+                   g_gpu.gpu[i].why == VK_GPU_OLD   ? "Vulkan below 1.3"
+                   : g_gpu.gpu[i].why == VK_GPU_EXT ? "missing extension "
+                   : g_gpu.gpu[i].why == VK_GPU_QUEUE ? "no graphics and compute queue"
+                                                      : "not the one MKW_GPU_INDEX or MKW_GPU_NAME names",
+                   g_gpu.gpu[i].why == VK_GPU_EXT ? g_gpu.gpu[i].ext : "");
+}
+
+// The GPU the game would use cannot run it (none, or only a CPU renderer): the main page's warning and the files
+// page's card. The report is made again when the GPU settings change.
+static bool gpu_bad(void) {
+    char key[sizeof g_gpu_key];
+    gpu_key(key, sizeof key);
+    if (strcmp(key, g_gpu_key)) list_gpus();
+    return g_gpu.best < 0 || g_gpu.gpu[g_gpu.best].type == VK_PHYSICAL_DEVICE_TYPE_CPU;
 }
 
 static void parse_test(void) {
-    const char *e = getenv("PW_LAUNCHER_SHOT");
+    const char *e = getenv("MKW_LAUNCHER_SHOT");
     if (!e || !*e) return;
     L.shot_at = atol(e);
     const char *p = strchr(e, ':');
@@ -515,7 +581,7 @@ static void update_card(float w) {
         snprintf(text, sizeof text, menu_text(UI_LAUNCH_UPDATE_DETAIL), rt_port_version,
                  (int)((u.bytes + (1 << 19)) >> 20));
         ImGui::TextColored(col4(LOOK_HEADING), "%s", text);
-        if (ImGui::Button(menu_text(UI_LAUNCH_UPDATE_NOW)) || getenv("PW_LAUNCHER_UPDATE")) update_fetch_start(L.exe_dir);
+        if (ImGui::Button(menu_text(UI_LAUNCH_UPDATE_NOW)) || getenv("MKW_LAUNCHER_UPDATE")) update_fetch_start(L.exe_dir);
         ImGui::SameLine();
         if (ImGui::Button(menu_text(UI_LAUNCH_WHATS_NEW))) {
             snprintf(text, sizeof text, "https://github.com/%s/releases/tag/%s", repo(), u.tag);
@@ -533,7 +599,7 @@ static void update_card(float w) {
             snprintf(text, sizeof text, menu_text(UI_LAUNCH_UPDATE_PREPARE_FAILED), u.error);
             ImGui::TextColored(col4(LOOK_HEADING), "%s", text);
         }
-        bool press = ImGui::Button(menu_text(UI_LAUNCH_UPDATE_RESTART)) || getenv("PW_LAUNCHER_RESTART");
+        bool press = ImGui::Button(menu_text(UI_LAUNCH_UPDATE_RESTART)) || getenv("MKW_LAUNCHER_RESTART");
         if (press && update_apply(L.exe_dir))
             L.relaunch = 1, L.result = LAUNCHER_QUIT;
     } else {
@@ -547,9 +613,9 @@ static void update_card(float w) {
 }
 
 // After the game is set up, once: the desktop shortcut offered on the main page until it is made or put off. The
-// button stays on the Tools page; PW_SHORTCUT_ASKED (no settings row, like PW_PLAYER) keeps the answer.
+// button stays on the Tools page; MKW_SHORTCUT_ASKED (no settings row, like MKW_PLAYER) keeps the answer.
 static bool shortcut_asked(void) {
-    const char *v = cfg_get("PW_SHORTCUT_ASKED");
+    const char *v = cfg_get("MKW_SHORTCUT_ASKED");
     return v && *v && strcmp(v, "0");
 }
 
@@ -659,16 +725,25 @@ static void steam_art_draw(void) {
     tool_start(L.exe_dir, JOB_STEAM, "prepare/steam.py", args);
 }
 
-// Add to Steam's result in words ("" while it has none): added, added with Steam to restart, or why it failed.
+// Add to Steam's result in words ("" while it has none): added, or why it failed (Steam open: steam.py writes nothing
+// then, since Steam writes its own list over the file while it runs).
 static void steam_note(const ToolState &job, char *note, size_t cap, bool *failed) {
-    int users = 0, running = 0;
+    int users = 0, skipped = 0;
     *failed = job.job == JOB_STEAM && job.phase == TOOL_FAILED;
     note[0] = 0;
-    if (job.job == JOB_STEAM && job.phase == TOOL_DONE && sscanf(job.line, "%d %d", &users, &running) == 2)
-        snprintf(note, cap, "%s", menu_text(running ? UI_TOOLS_STEAM_RESTART : UI_TOOLS_STEAM_DONE));
-    else if (*failed)
+    if (job.job == JOB_STEAM && job.phase == TOOL_DONE && sscanf(job.line, "%d %d", &users, &skipped) >= 1) {
+        if (skipped) {
+            *failed = true;
+            snprintf(note, cap, menu_text(UI_TOOLS_STEAM_PARTIAL), users, users + skipped);
+        } else {
+            snprintf(note, cap, "%s", menu_text(UI_TOOLS_STEAM_DONE));
+        }
+    } else if (*failed && !strncmp(job.line, "running", 7)) {
+        snprintf(note, cap, "%s", menu_text(UI_TOOLS_STEAM_RUNNING));
+    } else if (*failed) {
         snprintf(note, cap, menu_text(UI_TOOLS_FAILED),
                  !strncmp(job.line, "nosteam", 7) ? menu_text(UI_TOOLS_STEAM_NONE) : job.line);
+    }
 }
 
 // The card's Add to Steam was pressed this start: the card stays, with its result, until the start screen closes.
@@ -681,6 +756,10 @@ static void same_line_if_fits(const char *label, float right) {
     float x = ImGui::GetItemRectMax().x + gap;
     if (x + need <= right) ImGui::SameLine(0, gap);
 }
+
+// Whether the card under the column that ends at y, h tall, clears the lines fixed at the window's bottom (top: the
+// highest one's). In the start screen's own window (1152x648) it did not: its last button lay on the game files' line.
+static bool card_fits(float y, float h, float top, float gap) { return y + h + gap <= top; }
 
 static void shortcut_card(float w) {
     ToolState job = tool_state();
@@ -708,10 +787,46 @@ static void shortcut_card(float w) {
     if (make) make_shortcut();
     if (steam) steam_add(), steam_card = true;
     if (make || later || steam) {
-        cfg_set("PW_SHORTCUT_ASKED", "1");
+        cfg_set("MKW_SHORTCUT_ASKED", "1");
         opt_save_soon();
     }
 }
+
+// The new start screen and menu (ui/shell, mkw.ini [ui] shell = native) offered on the main page until it is tried or
+// put off; Settings, General, Interface switches between the two at any time (this program starts again on the one
+// chosen at once: shell_switch_wanted). Try it starts this program again on it.
+static bool newui_asked(void) {
+    const char *v = cfg_get("MKW_NEWUI_ASKED");
+    return (v && *v && strcmp(v, "0")) || !strcmp(cfg_value("MKW_SHELL"), "native");
+}
+
+static void newui_card(float w) {
+    card_begin(w);
+    float right = ImGui::GetCursorScreenPos().x + w - 2 * card_pad();
+    ImGui::TextUnformatted(menu_text(UI_LAUNCH_NEWUI_TITLE));
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + w - 2 * card_pad());
+    ImGui::TextColored(col4(LOOK_HEADING), "%s", menu_text(UI_LAUNCH_NEWUI_BODY));
+    char where[256];   // where to go back, in the menu's own words
+    snprintf(where, sizeof where, "%s > %s > %s", menu_text(UI_LAUNCH_SETTINGS), menu_text(UI_MENU_TAB_GENERAL),
+             menu_text(UI_MENU_SHELL));
+    ImGui::TextColored(col4(LOOK_DIM), "%s", where);
+    ImGui::PopTextWrapPos();
+    bool try_it = ImGui::Button(menu_text(UI_LAUNCH_NEWUI_TRY));
+    same_line_if_fits(menu_text(UI_LAUNCH_NOT_NOW), right);
+    bool later = ImGui::Button(menu_text(UI_LAUNCH_NOT_NOW));
+    card_end(LOOK_ACCENT_HOT, with_alpha(LOOK_ACCENT, 40));
+    if (!try_it && !later) return;
+    cfg_set("MKW_NEWUI_ASKED", "1");
+    if (!try_it) {
+        opt_save_soon();
+        return;
+    }
+    cfg_set("MKW_SHELL", "native");
+    if (!cfg_save()) rt_log("launcher: the new interface was chosen but mkw.ini could not be written");
+    rt_log("launcher: the new interface, starting again on it");
+    L.directory_restart = 1, L.result = LAUNCHER_QUIT;   // the same program again: main.c picks the start screen
+}
+
 
 // How the last game ended (launcher_lastrun.h), when it did not end well: a known problem with the button to its
 // issue, one an update fixes (the update's own card offers it), or an unknown error with the bug form. Close hides it.
@@ -723,7 +838,7 @@ static void lastrun_row(float bw) {
     if (r.kind == LASTRUN_KNOWN) {
         snprintf(text, sizeof text, menu_text(UI_LAUNCH_LASTRUN_KNOWN), r.issue);
         snprintf(button, sizeof button, menu_text(UI_LAUNCH_LASTRUN_OPEN), r.issue);
-        if (*repo()) snprintf(url, sizeof url, "https://github.com/%s/issues/%d", repo(), r.issue);
+        snprintf(url, sizeof url, "https://github.com/%s/issues/%d", repo(), r.issue);
     } else if (r.kind == LASTRUN_FIXED) {
         snprintf(text, sizeof text, menu_text(UI_LAUNCH_LASTRUN_FIXED), r.tag);
     } else {
@@ -749,6 +864,38 @@ static void state_line(bool ok, const char *text) {
     ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(p.x + r, p.y + lh * 0.5f), r, ok ? LOOK_OK : LOOK_WARN, 20);
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + r * 2 + 10 * L.scale);
     ImGui::TextColored(col4(ok ? LOOK_OK : LOOK_WARN), "%s", text);
+}
+
+// gpu_bad's card on the files page: why each GPU cannot run the game, what to install, and that the setup can go on
+// (what it prepares does not depend on the driver).
+static void gpu_card(float w) {
+    card_begin(w);
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + w - 32 * L.scale);
+    ImGui::TextColored(col4(LOOK_WARN), "%s", menu_text(UI_LAUNCH_GPU_NONE));
+    if (!g_gpu.n) ImGui::TextWrapped("%s", menu_text(UI_LAUNCH_GPU_NO_DRIVER));
+    bool driver = !g_gpu.n || g_gpu.best >= 0;   // what to install: a driver's fault, not only the GPU setting's
+    for (int i = 0; i < g_gpu.n; i++) {
+        const VkGpuInfo &g = g_gpu.gpu[i];
+        char line[600], have[200];
+        snprintf(have, sizeof have, "Vulkan %u.%u%s%s", VK_API_VERSION_MAJOR(g.api), VK_API_VERSION_MINOR(g.api),
+                 g.driver[0] ? ", " : "", g.driver);
+        if (i == g_gpu.best) snprintf(line, sizeof line, menu_text(UI_LAUNCH_GPU_SOFTWARE), g.name);
+        else if (g.why == VK_GPU_OLD) snprintf(line, sizeof line, menu_text(UI_LAUNCH_GPU_OLD), g.name, have);
+        else if (g.why == VK_GPU_EXT) snprintf(line, sizeof line, menu_text(UI_LAUNCH_GPU_EXT), g.name, have, g.ext);
+        else if (g.why == VK_GPU_QUEUE) snprintf(line, sizeof line, menu_text(UI_LAUNCH_GPU_QUEUE), g.name);
+        else if (g.why == VK_GPU_SKIPPED) snprintf(line, sizeof line, menu_text(UI_LAUNCH_GPU_SKIPPED), g.name);
+        else continue;   // a usable one other than best: not the case gpu_bad shows
+        driver |= g.why == VK_GPU_OLD || g.why == VK_GPU_EXT;
+        ImGui::Bullet();
+        ImGui::TextWrapped("%s", line);
+    }
+#ifdef _WIN32
+    if (driver) ImGui::TextWrapped("%s", menu_text(UI_LAUNCH_GPU_HELP_WIN));
+#else
+    if (driver) ImGui::TextWrapped("%s", menu_text(UI_LAUNCH_GPU_HELP));
+#endif
+    ImGui::PopTextWrapPos();
+    card_end(LOOK_WARN, with_alpha(LOOK_WARN, 22));
 }
 
 // Where the game will read its files (main.c portable_paths, handed over by launcher_set_romfs and _exefs).
@@ -787,14 +934,12 @@ static void files_state_text(bool ready, char *out, size_t cap) {
     else snprintf(out, cap, "%s", menu_text(ready ? UI_LAUNCH_FILES_READY : UI_LAUNCH_FILES_MISSING));
 }
 
-// The game files' state at the lower left, a dot in its colour; it opens the Game files page.
-static bool status_link(bool ready) {
+// A state at the lower left, a dot in its colour (ready: the good one, else the warning's); a link to the Game files page.
+static bool state_link(const char *id, const char *text, bool ready) {
     float s = L.scale, lh = ImGui::GetTextLineHeight(), r = lh * 0.24f, chev = 4 * s;
-    char text[160];
-    files_state_text(ready, text, sizeof text);
     float tw = ImGui::CalcTextSize(text).x;
     ImVec2 a = ImGui::GetCursorScreenPos(), size(r * 2 + 10 * s + tw + 12 * s + chev, lh);
-    Hot h = hot_button("##status", size);
+    Hot h = hot_button(id, size);
     if (h.cursor) focus_ring(a, ImVec2(a.x + size.x, a.y + size.y));
     ImDrawList *dl = ImGui::GetWindowDrawList();
     ImU32 c = ready ? mix(LOOK_HEADING, LOOK_TEXT, h.t) : LOOK_WARN;
@@ -844,13 +989,15 @@ static void page_main(float w, float h) {
         L.focus_main = 0;
     }
     v0 = dl->VtxBuffer.Size;
-    static bool play_test = getenv("PW_LAUNCHER_PLAY") != nullptr;   // (test) once, as the button does
+    static bool play_test = getenv("MKW_LAUNCHER_PLAY") != nullptr;   // (test) once, as the button does
     float chip_w = fminf(170 * s, cw * 0.4f);
     bool play = play_button(menu_text(UI_LAUNCH_PLAY), ImVec2(cw - chip_w - gap, play_h), ready);
     ImGui::SameLine(0, gap);
     if (profile_chip(ImVec2(chip_w, play_h))) L.page = PAGE_PLAYERS;
-    if (play || (play_test && ready)) {
+    if (play) bench_ask(0);
+    if (play || (play_test && ready) || L.bench) {
         play_test = false;
+        L.bench = 0;
         char state[PLAT_PATH_MAX + 32];
         snprintf(state, sizeof state, "%s/setup-state.json", cfg_game_dir());
         if (mods_code_changed() && L.tools && plat_file_exists(state)) {   // a set-up folder (not build/mkw)
@@ -896,9 +1043,17 @@ static void page_main(float w, float h) {
     intro_apply(dl, v0, intro(7));
     ImGui::PopStyleVar();
     v0 = dl->VtxBuffer.Size;
-    if (files && (!shortcut_asked() || steam_card)) {
+    // not offered when Steam started the start screen (Big Picture, Gaming Mode, a library entry): the game is in Steam
+    // already, and a desktop shortcut means nothing in Gaming Mode
+    float uw = fminf(460 * s, w - left - cw - 2 * edge);   // the cards at the upper right
+    float status_y = h - 48 * s - lh, bottom = gpu_bad() ? status_y - lh - 10 * s : status_y;
+    bool offer = files && ((!shortcut_asked() && !cfg_steam_started()) || steam_card);
+    // at its tallest in the column, not as last drawn: wider at the right it is shorter, and it would jump back and forth
+    float card_h = 2 * card_pad() + lh + 3 * ImGui::GetFrameHeightWithSpacing() + (steam_card ? 3 * lh : 0);
+    bool aside = offer && uw >= 360 * s && !card_fits(ImGui::GetCursorScreenPos().y, card_h, bottom, 8 * s);
+    if (offer && !aside) {
         shortcut_card(cw);
-    } else if (L.shortcut_note[0]) {
+    } else if (!offer && L.shortcut_note[0]) {
         ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + cw);
         ImGui::TextColored(col4(LOOK_DIM), "%s", L.shortcut_note);
         ImGui::PopTextWrapPos();
@@ -906,13 +1061,33 @@ static void page_main(float w, float h) {
     ImGui::EndGroup();
     // the update at the upper right, apart from the column it would push down; a card narrower than its own buttons
     // would wrap them, so on a window too narrow for both it is not drawn here (the files page shows it regardless)
-    float uw = fminf(460 * s, w - left - cw - 2 * edge);
     if (uw >= 360 * s) {
         ImGui::SetCursorScreenPos(ImVec2(w - edge - uw, 40 * s));
         update_card(uw);
+        // the new interface's offer under it (or in its place), apart from the column's own cards
+        if (files && !newui_asked()) {
+            float y = ImGui::GetCursorScreenPos().y;
+            ImGui::SetCursorScreenPos(ImVec2(w - edge - uw, y > 40 * s + 1 ? y + 12 * s : y));
+            newui_card(uw);
+        }
+        if (aside) {   // the shortcut's offer, when the column has no room for it
+            float y = ImGui::GetCursorScreenPos().y;
+            if (y > 40 * s + 1) y += 12 * s;
+            // under two other cards it may reach the links at the lower right: offered once one of them is answered
+            if (steam_card || card_fits(y, card_h, h - 102 * s - 2 * lh, 8 * s)) {
+                ImGui::SetCursorScreenPos(ImVec2(w - edge - uw, y));
+                shortcut_card(uw);
+            }
+        }
     }
-    ImGui::SetCursorScreenPos(ImVec2(left, h - 48 * s - lh));
-    if (status_link(files)) L.page = PAGE_FILES;
+    ImGui::SetCursorScreenPos(ImVec2(left, status_y));
+    char state[160];
+    files_state_text(files, state, sizeof state);
+    if (state_link("##status", state, files)) L.page = PAGE_FILES;
+    if (gpu_bad()) {   // above it: the files page says why and what to install
+        ImGui::SetCursorScreenPos(ImVec2(left, bottom));
+        if (state_link("##gpu", menu_text(UI_LAUNCH_GPU_NONE), false)) L.page = PAGE_FILES;
+    }
     // the project's GitHub page and Discord server above the version, as their marks (brand names: nothing to
     // translate), GitHub on the right as the text link was
     {
@@ -946,7 +1121,7 @@ static void page_main(float w, float h) {
     ImDrawList *fg = ImGui::GetForegroundDrawList();
     int f0 = fg->VtxBuffer.Size;
     char foot[200];
-    snprintf(foot, sizeof foot, "%s · Port World %s", menu_text(UI_LAUNCH_NO_GAME_DATA), rt_port_version);
+    snprintf(foot, sizeof foot, "%s · MKW Recomp %s", menu_text(UI_LAUNCH_NO_GAME_DATA), rt_port_version);
     const char *keys = menu_text(UI_LAUNCH_KEYS);
     float right = w - edge, y = h - 48 * s - lh;
     fg->AddText(ImVec2(right - ImGui::CalcTextSize(keys).x, y), LOOK_DIM, keys);
@@ -1161,16 +1336,17 @@ static bool romfs_card(const char *id, bool on, UiTextId title, UiTextId note, f
 static void game_dir_button(const SetupState &st, float act_h) {
     int up = update_state().phase;   // the update's tools are writing beside the game folder
     ImGui::BeginDisabled(st.running || up == UPDATE_FETCHING || up == UPDATE_READY || up == UPDATE_PREPARING ||
-                         cfg_from_env("PW_GAME_DIR"));
+                         cfg_from_env("MKW_GAME_DIR"));
     if (ImGui::Button(menu_text(UI_LAUNCH_PICK_GAME_DIR), ImVec2(0, act_h))) {
         L.picking = 1;
-        SDL_ShowOpenFolderDialog(picked, &L.directory_restart, L.win, cfg_game_dir(), false);
+        browse_dialog(L.win, BROWSE_FOLDER, menu_text(UI_LAUNCH_PICK_GAME_DIR), cfg_game_dir(), nullptr, nullptr,
+                      picked, &L.directory_restart);
     }
     ImGui::EndDisabled();
 }
 
 static void game_dir_notes(void) {
-    if (cfg_from_env("PW_GAME_DIR")) ImGui::TextDisabled("%s PW_GAME_DIR", menu_text(UI_MENU_SET_BY_ENV));
+    if (cfg_from_env("MKW_GAME_DIR")) ImGui::TextDisabled("%s MKW_GAME_DIR", menu_text(UI_MENU_SET_BY_ENV));
     if (cfg_game_dir_invalid()) {
         ImGui::PushTextWrapPos(0);
 #ifdef _WIN32
@@ -1219,13 +1395,13 @@ static void setup_steps(const SetupState &st, bool ready, float act_h) {
                        L.source[0] ? L.source : menu_text(UI_LAUNCH_NO_SOURCE));
     if (ImGui::Button(menu_text(UI_LAUNCH_PICK), ImVec2(0, act_h))) {
         L.picking = 1;
-        SDL_ShowOpenFolderDialog(picked, nullptr, L.win, nullptr, false);
+        browse_dialog(L.win, BROWSE_FOLDER, menu_text(UI_LAUNCH_PICK), nullptr, nullptr, nullptr, picked, nullptr);
     }
     ImGui::SameLine();
-    static const SDL_DialogFileFilter kPack[] = {{"Switch 2 package (.nup, .nx)", "nup;nx"}};
     if (ImGui::Button(menu_text(UI_LAUNCH_PICK_NUP), ImVec2(0, act_h))) {   // the dump as one file (runtime/sdk/fs/pack.h)
         L.picking = 1;
-        SDL_ShowOpenFileDialog(picked, nullptr, L.win, kPack, 1, nullptr, false);
+        browse_dialog(L.win, BROWSE_FILE, menu_text(UI_LAUNCH_PICK_NUP), nullptr, "Switch 2 package (.nup, .nx)",
+                      "nup;nx", picked, nullptr);
     }
     found_copies();
     step_end();
@@ -1237,7 +1413,12 @@ static void setup_steps(const SetupState &st, bool ready, float act_h) {
     step_end();
     step_head(3, false, menu_text(UI_LAUNCH_SETUP));
     ImGui::BeginDisabled(!L.source[0]);
-    if (accent_button(menu_text(ready ? UI_LAUNCH_SETUP_AGAIN : UI_LAUNCH_SETUP), ImVec2(0, act_h)))
+    // its own ID: the same words as the "Set up again" header around it, the two widgets shared one, and a controller's
+    // A (or Enter) that opened the header also pressed this button: the whole setup started at once (B4, gamescope
+    // with a virtual pad, 23/11/2026; ui_id_check logged the shared ID). A mouse click hit only the header.
+    char go[160];
+    snprintf(go, sizeof go, "%s##setup_go", menu_text(ready ? UI_LAUNCH_SETUP_AGAIN : UI_LAUNCH_SETUP));
+    if (accent_button(go, ImVec2(0, act_h)))
         setup_start(L.exe_dir, cfg_game_dir(), L.source, L.link_romfs);
     ImGui::EndDisabled();
     char to[PLAT_PATH_MAX + 64];
@@ -1258,7 +1439,7 @@ static void setup_steps(const SetupState &st, bool ready, float act_h) {
 // copy it came from and the game folder), with the folder's buttons.
 static void files_summary(const SetupState &st, float act_h) {
     char port[64];
-    snprintf(port, sizeof port, "Port World %s", L.setup_port);
+    snprintf(port, sizeof port, "MKW Recomp %s", L.setup_port);
     const struct {
         UiTextId label;
         const char *value;
@@ -1327,6 +1508,7 @@ static void page_files(float w, float h) {
         ImGui::TextWrapped("%s", help);
         ImGui::PopTextWrapPos();
     }
+    if (gpu_bad()) gpu_card(fminf(ImGui::GetContentRegionAvail().x, 760 * L.scale));
     update_card(fminf(ImGui::GetContentRegionAvail().x, 620 * L.scale));   // a folder not set up starts on this page
     if (L.updated[0]) {
         char note[300];
@@ -1347,7 +1529,7 @@ static void page_files(float w, float h) {
         ImGui::TextWrapped("%s", menu_text(UI_LAUNCH_NO_TOOLS));
     } else if (ready) {
         ImGui::Dummy(ImVec2(0, 8 * L.scale));
-        static bool open_test = getenv("PW_LAUNCHER_SETUP_OPEN") != nullptr;   // (test) unfolded, for a shot
+        static bool open_test = getenv("MKW_LAUNCHER_SETUP_OPEN") != nullptr;   // (test) unfolded, for a shot
         if (st.running || st.finished || open_test) ImGui::SetNextItemOpen(true, ImGuiCond_Always);   // its steps stay in view
         if (ImGui::CollapsingHeader(menu_text(UI_LAUNCH_SETUP_AGAIN))) {
             ImGui::TextColored(col4(LOOK_HEADING), "%s", menu_text(UI_LAUNCH_SETUP_AGAIN_HINT));
@@ -1439,7 +1621,33 @@ static bool confirm_modal(const char *id, char *subject, size_t cap, UiTextId as
     return done;
 }
 
+// A mod's options page (mod_page.cpp), in the Mods panel: the mod's title at the right of the heading, what its
+// plugin draws, Back to the list. MKW_LAUNCHER_MOD_PAGE=<mod> opens it once (tests, shots).
+static bool page_mod_options(float w, float h) {
+    static int test_opened = 0;
+    if (!test_opened) {
+        test_opened = 1;
+        if (const char *t = getenv("MKW_LAUNCHER_MOD_PAGE")) {
+            mods_refresh(L.exe_dir);
+            const char *title = t;
+            for (int i = 0; i < mods_count(); i++)
+                if (!strcmp(mods_at(i)->name, t)) title = mods_at(i)->title;
+            mod_page_open(t, title);
+        }
+    }
+    if (!mod_page_is_open()) return false;
+    float bottom = panel_begin("##mods", UI_LAUNCH_MODS, w, h, mod_page_title());
+    ImGui::BeginChild("##mod_page_body", ImVec2(0, -bottom), ImGuiChildFlags_NavFlattened);
+    mod_page_draw(L.scale);
+    ImGui::EndChild();
+    bool leave = panel_back_row() || (back_pressed() && !ImGui::IsAnyItemActive());
+    ImGui::End();
+    if (leave) mod_page_close();
+    return true;
+}
+
 static void page_mods(float w, float h) {
+    if (page_mod_options(w, h)) return;
     float bottom = panel_begin("##mods", UI_LAUNCH_MODS, w, h);
     ImGui::BeginChild("##mods_body", ImVec2(0, -bottom), ImGuiChildFlags_NavFlattened);
     bool ready = rt_game_present();
@@ -1447,10 +1655,10 @@ static void page_mods(float w, float h) {
     if (strcmp(shown, L.exe_dir)) {   // entered (buttons and the shot hook both land here)
         mods_refresh(L.exe_dir);
         snprintf(shown, sizeof shown, "%s", L.exe_dir);
-        if (!getenv("PW_LAUNCHER_NO_MERGE")) mods_merge_start(L.exe_dir);   // (test) skip: pre-merged shots
+        if (!getenv("MKW_LAUNCHER_NO_MERGE")) mods_merge_start(L.exe_dir);   // (test) skip: pre-merged shots
     }
-    // two tabs: the player's mods, and GameBanana's (PW_LAUNCHER_MODS_FIND=1 opens the second, for shots)
-    static int find_tab = getenv("PW_LAUNCHER_MODS_FIND") ? 1 : 0;
+    // two tabs: the player's mods, and GameBanana's (MKW_LAUNCHER_MODS_FIND=1 opens the second, for shots)
+    static int find_tab = getenv("MKW_LAUNCHER_MODS_FIND") ? 1 : 0;
     if (L.gb_open) find_tab = 1, L.gb_open = 0;
     if (ImGui::RadioButton(menu_text(UI_MOD_TAB_INSTALLED), find_tab == 0)) find_tab = 0;
     ImGui::SameLine();
@@ -1468,7 +1676,7 @@ static void page_mods(float w, float h) {
         go_main();
         return;
     }
-    if (const char *t = getenv("PW_LAUNCHER_MODS_PICK")) {   // (test) the picked zip or folder, as its dialog does
+    if (const char *t = getenv("MKW_LAUNCHER_MODS_PICK")) {   // (test) the picked zip or folder, as its dialog does
         if (!mods_has_pick()) {
             size_t n = strlen(t);
             mods_pick(t, n > 4 && t[n - 4] == '.' && (t[n - 3] == 'z' || t[n - 3] == 'Z'));
@@ -1476,14 +1684,14 @@ static void page_mods(float w, float h) {
     }
     static int toggled = 0;   // (test) toggle one mod once, as its checkbox does
     if (!toggled) {
-        if (const char *t = getenv("PW_LAUNCHER_MODS_TOGGLE")) {
+        if (const char *t = getenv("MKW_LAUNCHER_MODS_TOGGLE")) {
             toggled = 1;
             mods_toggle(t, !mods_is_enabled(t));
         }
     }
     static int picked_winner = 0;   // (test) cycle the first conflict of an archive once, as its button does
     if (!picked_winner) {
-        if (const char *t = getenv("PW_LAUNCHER_MODS_PICKWINNER")) {
+        if (const char *t = getenv("MKW_LAUNCHER_MODS_PICKWINNER")) {
             for (int i = 0; i < mods_conflict_count(); i++) {
                 const ModConflict *c = mods_conflict_at(i);
             if (c->resolved) continue;   // picked: it leaves the list until the mods around it change
@@ -1496,13 +1704,13 @@ static void page_mods(float w, float h) {
         }
     }
     static int imported_one = 0;   // (test) run the import once, as its Import button does
-    if (!imported_one && getenv("PW_LAUNCHER_MODS_IMPORT") && mods_has_pick()) {
+    if (!imported_one && getenv("MKW_LAUNCHER_MODS_IMPORT") && mods_has_pick()) {
         imported_one = 1;
         mods_import_start(L.exe_dir);
     }
     static int deleted_one = 0;   // (test) delete one mod once, as its confirmed modal does
     if (!deleted_one) {
-        if (const char *t = getenv("PW_LAUNCHER_MODS_DELETE")) {
+        if (const char *t = getenv("MKW_LAUNCHER_MODS_DELETE")) {
             deleted_one = 1;
             mods_delete(t);
         }
@@ -1511,16 +1719,28 @@ static void page_mods(float w, float h) {
     static int delete_cooldown = 0;
     if (delete_cooldown > 0) delete_cooldown--;   // no re-arm on the same double-click: rows shift up under a fast cursor
     mods_poll();
-    if (mods_count() == 0) {
+    int listed = 0;   // a theme of the new interface alone does nothing here (mods.cpp theme_only)
+    for (int i = 0; i < mods_count(); i++) listed += !mods_at(i)->theme_only;
+    if (listed == 0) {
         ImGui::TextDisabled("%s", menu_text(UI_LAUNCH_MODS_EMPTY));
     }
     for (int i = 0; i < mods_count(); i++) {
         const Mod *m = mods_at(i);
+        if (m->theme_only) continue;
         ImGui::PushID(i);   // same labels every row (checkbox title can repeat too): unique IDs per row
         bool on = m->enabled;
         if (ImGui::Checkbox(m->title, &on)) mods_toggle(m->name, on);
-        ImGui::SameLine(ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(menu_text(UI_MOD_DELETE)).x -
-                        ImGui::GetStyle().FramePadding.x * 2);
+        // Options (a plugin's page: mod_page.cpp) and Delete at the right
+        const ImGuiStyle &rs = ImGui::GetStyle();
+        float del_w = ImGui::CalcTextSize(menu_text(UI_MOD_DELETE)).x + rs.FramePadding.x * 2;
+        float opt_w = m->has_plugin ? ImGui::CalcTextSize(menu_text(UI_MOD_OPTIONS)).x + rs.FramePadding.x * 2 +
+                                          rs.ItemSpacing.x
+                                    : 0;
+        ImGui::SameLine(ImGui::GetContentRegionAvail().x - del_w - opt_w);
+        if (m->has_plugin) {
+            if (ImGui::Button(menu_text(UI_MOD_OPTIONS))) mod_page_open(m->name, m->title);
+            ImGui::SameLine();
+        }
         bool can_delete = !delete_cooldown;
         if (!can_delete) ImGui::BeginDisabled();
         if (ImGui::Button(menu_text(UI_MOD_DELETE)))
@@ -1576,12 +1796,13 @@ static void page_mods(float w, float h) {
         ImGui::SameLine();
         if (ImGui::Button(menu_text(UI_LAUNCH_CANCEL))) mods_cancel();
     } else if (!mods_has_pick() && !ms.finished) {
-        static const SDL_DialogFileFilter zip_filter = {"Mod (.zip, .rar, .7z)", "zip;rar;7z"};
         if (ImGui::Button(menu_text(UI_MOD_IMPORT_ZIP)))
-            SDL_ShowOpenFileDialog(pick_zip, nullptr, L.win, &zip_filter, 1, nullptr, false);
+            browse_dialog(L.win, BROWSE_FILE, menu_text(UI_MOD_IMPORT_ZIP), nullptr, "Mod (.zip, .rar, .7z)",
+                          "zip;rar;7z", pick_zip, nullptr);
         ImGui::SameLine();
         if (ImGui::Button(menu_text(UI_MOD_IMPORT_FOLDER)))
-            SDL_ShowOpenFolderDialog(pick_folder, nullptr, L.win, nullptr, false);
+            browse_dialog(L.win, BROWSE_FOLDER, menu_text(UI_MOD_IMPORT_FOLDER), nullptr, nullptr, nullptr, pick_folder,
+                          nullptr);
     } else if (ms.finished) {
         if (ms.finished > 0) {
             char done[128];
@@ -1622,12 +1843,12 @@ static void page_mods(float w, float h) {
     // heading per archive, then its inner files: the archive is the file the mods ship, the inner file
     // is what actually clashes.
     static int ok_forced = 0;   // (test) press the modal's OK once conflicts exist
-    if (!ok_forced && getenv("PW_LAUNCHER_MODS_CONFLICT_OK") && mods_conflict_unresolved() > 0) {
+    if (!ok_forced && getenv("MKW_LAUNCHER_MODS_CONFLICT_OK") && mods_conflict_unresolved() > 0) {
         ok_forced = 1;
         mods_conflict_commit();
     }
     static int modal_forced = 0;   // (test) open the picker once conflicts exist, as its button does
-    if (!modal_forced && getenv("PW_LAUNCHER_MODS_MODAL") && mods_conflict_unresolved() > 0) {
+    if (!modal_forced && getenv("MKW_LAUNCHER_MODS_MODAL") && mods_conflict_unresolved() > 0) {
         modal_forced = 1;
         ImGui::OpenPopup("##conflicts");
     }
@@ -1659,7 +1880,7 @@ static void page_mods(float w, float h) {
             ImGui::TextUnformatted(c->inner);
             ImGui::PopTextWrapPos();
             ImGui::Indent(16.0f);
-            for (int k = 0; k <= c->nmods; k++) {
+            for (int k = 0; k < c->nmods + c->has_original; k++) {
                 const char *name = k < c->nmods ? c->mods[k] : "vanilla";
                 if (k) ImGui::SameLine();
                 bool sel = !strcmp(c->winner, name);
@@ -1735,7 +1956,7 @@ static void page_tools(float w, float h) {
     launcher_player_dir(player, sizeof player);
     snprintf(backups, sizeof backups, "%s/backups", cfg_game_dir());
     static char report_note[200], undo_tag[96], undo_why[400];
-    static bool undo_test = getenv("PW_LAUNCHER_UNDO") != nullptr;   // (test) once, as the button does
+    static bool undo_test = getenv("MKW_LAUNCHER_UNDO") != nullptr;   // (test) once, as the button does
     ImGui::PushTextWrapPos(0);
     ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8 * s, 6 * s));   // rows apart, as the settings rows are
     if (ImGui::BeginTable("##tools", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_PadOuterX)) {
@@ -1753,13 +1974,21 @@ static void page_tools(float w, float h) {
         else snprintf(note, sizeof note, menu_text(UI_TOOLS_BACKUP_NOTE), launcher_player_name());
         tools_row(menu_text(UI_TOOLS_BACKUP), note, failed);
         ImGui::BeginDisabled(busy || !player[0]);
-        static bool backup_test = getenv("PW_LAUNCHER_BACKUP") != nullptr;   // (test) once, as the button does
+        static bool backup_test = getenv("MKW_LAUNCHER_BACKUP") != nullptr;   // (test) once, as the button does
         if (ImGui::Button(menu_text(UI_TOOLS_BACKUP_BUTTON), ImVec2(0, act_h)) || (backup_test && player[0])) {
             backup_test = false;
             const char *args[] = {"backup", "--profile", player, "--dest", backups, "--name", launcher_player_name(), nullptr};
             tool_start(L.exe_dir, JOB_BACKUP, "prepare/saves.py", args);
         }
         ImGui::EndDisabled();
+        bool bad = false;
+        save_import_note(job, launcher_player_name(), note, sizeof note, &bad);
+        tools_row(menu_text(UI_TOOLS_IMPORT), note, bad);
+        ImGui::BeginDisabled(busy || !player[0]);
+        if (ImGui::Button(menu_text(UI_TOOLS_IMPORT_BUTTON), ImVec2(0, act_h)))
+            save_import_pick(L.win, menu_text(UI_TOOLS_IMPORT));
+        ImGui::EndDisabled();
+        save_import_poll(L.exe_dir, player, backups, launcher_player_name());
         tools_row(menu_text(UI_TOOLS_SAVES_FOLDERS), nullptr);
         ImGui::BeginDisabled(!player[0]);
         if (ImGui::Button(menu_text(UI_TOOLS_OPEN_SAVES), ImVec2(0, act_h))) plat_open_folder(player);
@@ -1783,18 +2012,23 @@ static void page_tools(float w, float h) {
         tools_group(UI_TOOLS_UPDATES);
         UpdateState u = update_state();
         snprintf(text, sizeof text, menu_text(UI_TOOLS_VERSION), rt_port_version);
-        if (u.phase == UPDATE_OFFER || u.phase == UPDATE_FETCHING) snprintf(note, sizeof note, menu_text(UI_LAUNCH_UPDATE_TITLE), u.tag);
-        else snprintf(note, sizeof note, "%s", u.phase == UPDATE_CHECKING ? menu_text(UI_TOOLS_CHECKING) : "");
-        tools_row(text, note);
-        if (ImGui::Button(menu_text(UI_LAUNCH_WHATS_NEW), ImVec2(0, act_h)) && *repo()) {
+        if (u.phase == UPDATE_FAILED) snprintf(note, sizeof note, menu_text(UI_TOOLS_FAILED), u.error);
+        else if (u.phase == UPDATE_CHECKING) snprintf(note, sizeof note, "%s", menu_text(UI_TOOLS_CHECKING));
+        else if (u.phase == UPDATE_CURRENT) snprintf(note, sizeof note, "%s", menu_text(UI_TOOLS_UPDATE_CURRENT));
+        else if (u.tag[0]) snprintf(note, sizeof note, menu_text(UI_LAUNCH_UPDATE_TITLE), u.tag);
+        else note[0] = 0;
+        tools_row(text, note, u.phase == UPDATE_FAILED);
+        if (ImGui::Button(menu_text(UI_LAUNCH_WHATS_NEW), ImVec2(0, act_h))) {
             snprintf(note, sizeof note, "https://github.com/%s/releases", repo());
             SDL_OpenURL(note);
         }
-        ImGui::SameLine();
         bool busy = u.phase == UPDATE_FETCHING || u.phase == UPDATE_READY || u.phase == UPDATE_PREPARING;
-        ImGui::BeginDisabled(u.phase == UPDATE_CHECKING || busy);
-        if (ImGui::Button(menu_text(UI_TOOLS_CHECK), ImVec2(0, act_h))) update_check_start(L.exe_dir);
-        ImGui::EndDisabled();
+        if (!updates_managed_externally()) {
+            ImGui::SameLine();
+            ImGui::BeginDisabled(u.phase == UPDATE_CHECKING || u.phase == UPDATE_PREPARED || busy);
+            if (ImGui::Button(menu_text(UI_TOOLS_CHECK), ImVec2(0, act_h))) update_check_start(L.exe_dir, true);
+            ImGui::EndDisabled();
+        }
         char kept[96];
         if (update_previous(L.exe_dir, kept, sizeof kept)) {
             snprintf(text, sizeof text, menu_text(UI_TOOLS_UNDO_ROW), kept);
@@ -1807,6 +2041,22 @@ static void page_tools(float w, float h) {
             ImGui::EndDisabled();
         }
 
+        tools_group(UI_TOOLS_BENCH);
+        tools_row(menu_text(UI_TOOLS_BENCH), menu_text(UI_TOOLS_BENCH_NOTE));
+        if (ImGui::Button(menu_text(UI_TOOLS_BENCH_RUN), ImVec2(0, act_h)) && rt_game_present() && !files_gone()) {
+            bench_ask(1);
+            L.bench = 1;   // the main page's Play, with what it checks first
+            L.page = PAGE_MAIN;
+        }
+        static char bench_text[20000], bench_line[128];
+        static int bench_read;
+        if (!bench_read++) bench_last(bench_text, sizeof bench_text, bench_line, sizeof bench_line);
+        if (bench_line[0]) {
+            snprintf(note, sizeof note, menu_text(UI_TOOLS_BENCH_LAST), bench_line);
+            tools_row(note, nullptr);
+            if (ImGui::Button(menu_text(UI_TOOLS_BENCH_COPY), ImVec2(0, act_h))) plat_clipboard_set(bench_text);
+        }
+
         tools_group(UI_TOOLS_PROBLEMS);
         tools_row(menu_text(UI_TOOLS_REPORT), report_note[0] ? report_note : menu_text(UI_TOOLS_REPORT_NOTE));
         if (ImGui::Button(menu_text(UI_TOOLS_REPORT_BUTTON), ImVec2(0, act_h))) {
@@ -1816,7 +2066,7 @@ static void page_tools(float w, float h) {
             snprintf(report_note, sizeof report_note, "%s",
                      menu_text(copied ? UI_TOOLS_REPORT_COPIED : UI_MENU_ACTION_FAILED));
             snprintf(note, sizeof note, "https://github.com/%s/issues/new?template=bug_report.yml", repo());
-            if (*repo()) SDL_OpenURL(note);
+            SDL_OpenURL(note);
         }
         tools_row(menu_text(UI_TOOLS_LOGS), nullptr);
         if (ImGui::Button(menu_text(UI_MENU_OPEN_LOG), ImVec2(0, act_h))) {
@@ -1831,8 +2081,8 @@ static void page_tools(float w, float h) {
     ImGui::SetNextWindowPos(ImVec2(vp.x + vs.x * 0.5f, vp.y + vs.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     // opened here, in the window's ID scope where confirm_modal looks for it: inside the table it named another popup
     if (undo_tag[0] && !ImGui::IsPopupOpen("##undo")) ImGui::OpenPopup("##undo");
-    bool undo_confirmed = undo_test && undo_tag[0];   // (test) PW_LAUNCHER_UNDO=1 confirms too; =ask leaves it open
-    if (undo_confirmed && !strcmp(getenv("PW_LAUNCHER_UNDO"), "ask")) undo_confirmed = false;
+    bool undo_confirmed = undo_test && undo_tag[0];   // (test) MKW_LAUNCHER_UNDO=1 confirms too; =ask leaves it open
+    if (undo_confirmed && !strcmp(getenv("MKW_LAUNCHER_UNDO"), "ask")) undo_confirmed = false;
     undo_test = false;
     if (confirm_modal("##undo", undo_tag, sizeof undo_tag, UI_TOOLS_UNDO_ASK, UI_TOOLS_UNDO) || undo_confirmed) {
         if (update_revert(L.exe_dir, undo_why, sizeof undo_why)) L.relaunch = 1, L.result = LAUNCHER_QUIT;
@@ -1846,42 +2096,97 @@ static void page_tools(float w, float h) {
 }
 
 // ---- the window
+// Steam's on-screen keyboard for the start screen's text fields (a profile's name, a mod's, GameBanana's search) when
+// Steam's gamepad UI started it: SDL 3.4's X11 driver (gamescope is X11) opens it while a field takes text, with
+// SDL_ENABLE_STEAM_SCREEN_KEYBOARD set. Steam sets it itself for the games it starts in Big Picture; set here too for
+// what it leaves out (a gamescope session, an older client), never over the player's or Steam's own value. Otherwise
+// a controller-only player in Gaming Mode had no way to type a profile's name.
+static void steam_keyboard(void) {
+    const char *deck = getenv("SteamDeck"), *ui = getenv("SteamGamepadUI"), *gs = getenv("GAMESCOPE_WAYLAND_DISPLAY");
+    const char *why = deck && !strcmp(deck, "1") ? "SteamDeck=1"
+                    : ui && !strcmp(ui, "1")     ? "SteamGamepadUI=1"
+                    : gs && *gs                  ? "a gamescope session"
+                                                 : nullptr;
+    if (!why) return;
+    const char *own = getenv(SDL_HINT_ENABLE_STEAM_SCREEN_KEYBOARD);
+    if (own && *own) {
+        rt_log("launcher: Steam's on-screen keyboard: %s=%s as set", SDL_HINT_ENABLE_STEAM_SCREEN_KEYBOARD, own);
+        return;
+    }
+    SDL_SetHint(SDL_HINT_ENABLE_STEAM_SCREEN_KEYBOARD, "1");
+    rt_log("launcher: Steam's on-screen keyboard for text fields (%s)", why);
+}
+
 static bool open_window(void) {
-    // PW_BACKGROUND_WINDOW=1 (agents' shots, never the player's default): the runs' app id, which the KWin rule opens
+    // MKW_BACKGROUND_WINDOW=1 (agents' shots, never the player's default): the runs' app id, which the KWin rule opens
     // minimized and without focus (tools/run/kwin-rule.sh), as gfx_window_sdl.c does for the game's window.
-    const char *bg = getenv("PW_BACKGROUND_WINDOW");
+    const char *bg = getenv("MKW_BACKGROUND_WINDOW");
     bool background = bg && *bg && strcmp(bg, "0");
-    SDL_SetHint(SDL_HINT_APP_ID, background ? "portworld-run" : "portworld");
+    SDL_SetHint(SDL_HINT_APP_ID, background ? "mkw-recomp-run" : "mkw-recomp");
     if (background) SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
-    if (const char *drv = cfg_steam_video_driver()) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, drv);   // as the game's window (cfg.h)
+    const char *drv = cfg_steam_video_driver();   // as the game's window (cfg.h)
+    if (drv) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, drv);
     input_wheel_hint();
-    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
-        rt_log("launcher: SDL_Init failed: %s", SDL_GetError());
+    steam_keyboard();
+    // One line before each step that asks a driver: a start stuck in one of them leaves a log that ends there (Discord
+    // help, 24/12/2026: launcher.log ended before the window and mkw.exe outlived End task, nothing said which device)
+    rt_log("launcher: opening: the screen");
+    bool video = SDL_Init(SDL_INIT_VIDEO);
+    if (!video && drv) {   // the driver asked for Steam's sake: without it
+        rt_log("launcher: SDL's %s driver does not start (%s): SDL's own choice", drv, SDL_GetError());
+        SDL_ResetHint(SDL_HINT_VIDEO_DRIVER);
+        video = SDL_Init(SDL_INIT_VIDEO);
+    }
+    if (!video) {
+        cfg_video_failed(SDL_GetError(), L.no_window, sizeof L.no_window);
+        rt_log("launcher: SDL video init failed: %s", SDL_GetError());
         return false;
     }
+    // Apart from the video: without controllers the start screen still opens, for the mouse and the keyboard
+    // the haptic subsystem first, or SDL never lists a DirectInput wheel's force feedback in this process (input.c)
+    if (cfg_bool("MKW_WHEEL") && cfg_bool("MKW_WHEEL_FFB_ON")) {
+        rt_log("launcher: opening: force feedback devices (MKW_WHEEL=0 skips them)");
+        SDL_InitSubSystem(SDL_INIT_HAPTIC);
+    }
+    rt_log("launcher: opening: controllers");
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) rt_log("launcher: SDL gamepad init failed: %s", SDL_GetError());
     float ds = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
     if (!(ds > 0)) ds = 1;
-    // A window: the game's PW_FULLSCREEN is the game's; the start screen goes fullscreen by its own F11, and from
+    // A window: the game's MKW_FULLSCREEN is the game's; the start screen goes fullscreen by its own F11, and from
     // Steam's Big Picture or Gaming Mode (it opened there: a setup to run, a notice), as Big Picture is.
     // Hidden until its first frame is drawn (launcher_run): shown at once, it is black while the first frame is made.
     SDL_WindowFlags f = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN |
                         (background ? SDL_WINDOW_NOT_FOCUSABLE : 0) | (cfg_steam_console() && !L.shot_at ? SDL_WINDOW_FULLSCREEN : 0);
-    L.win = SDL_CreateWindow("Mario Kart World", (int)(1280 * ds), (int)(720 * ds), f);
+    // 1280 x 720 at the display's scale, but never past its usable area (#633: a 4K TV at Windows' 300 % made it
+    // 3840 x 2160 plus the title bar, cut at the screen's edges): at most 90 % of it, still 16:9.
+    int w = (int)(1280 * ds), h = (int)(720 * ds);
+    SDL_Rect usable;
+    if (SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &usable) && usable.w > 0 && usable.h > 0) {
+        float fit = SDL_min(0.9f * usable.w / w, 0.9f * usable.h / h);
+        if (fit < 1) w = (int)(w * fit), h = (int)(h * fit);
+    }
+    rt_log("launcher: opening: the window");
+    L.win = SDL_CreateWindow("Mario Kart World", w, h, f);
     if (L.win) app_icon_set(L.win);
-    L.ren = L.win ? SDL_CreateRenderer(L.win, nullptr) : nullptr;
+    settings_hdr_window(L.win);   // the Screen tab's HDR rows ask this window's display
+    L.ren = L.win ? launcher_create_renderer(L.win) : nullptr;
     if (!L.ren) {
+        snprintf(L.no_window, sizeof L.no_window, "The start screen's window cannot open (%.200s), and the game files are "
+                 "not set up or not where the setup left them", SDL_GetError());   // else the game starts (no_window)
         rt_log("launcher: no window: %s", SDL_GetError());
         return false;
     }
+    rt_log("launcher: SDL video %s, renderer %s", SDL_GetCurrentVideoDriver(), SDL_GetRendererName(L.ren));
     SDL_SetRenderVSync(L.ren, 1);
     // under 960 x 540 the column and the pages' two panes no longer fit side by side
-    SDL_SetWindowMinimumSize(L.win, (int)(960 * ds), (int)(540 * ds));
+    // (never above the window it opened with: a minimum past the screen would push it out again)
+    SDL_SetWindowMinimumSize(L.win, SDL_min((int)(960 * ds), w), SDL_min((int)(540 * ds), h));
     return true;
 }
 
 static void save_shot(const char *suffix) {
     SDL_Surface *s = SDL_RenderReadPixels(L.ren, nullptr);
-    const char *base = getenv("PW_LAUNCHER_SHOT_OUT");
+    const char *base = getenv("MKW_LAUNCHER_SHOT_OUT");
     char out[1100];
     snprintf(out, sizeof out, "%s%s", base && *base ? base : "launcher.png", suffix);
     bool ok = s && SDL_SavePNG(s, out);
@@ -1903,13 +2208,13 @@ static void setup_paths_finished(const SetupState *state) {
     static unsigned seen;
     if (!state->finished || seen == state->generation) return;
     seen = state->generation;
-    // prepare.py wrote the linked package/folder (or "romfs" for a copy) into portworld.ini in another process. Play
+    // prepare.py wrote the linked package/folder (or "romfs" for a copy) into mkw.ini in another process. Play
     // reexecs and sees it, but without this refresh the Mods page kept startup's missing or previous RomFS.
-    if (state->finished > 0 && cfg_reload_key("PW_ROMFS")) launcher_refresh_romfs();
+    if (state->finished > 0 && cfg_reload_key("MKW_ROMFS")) launcher_refresh_romfs();
 }
 
 extern "C" void launcher_gb_install(const char *url) {
-    const char *p = !strncmp(url, "portworld:", 10) ? url + 10 : url;
+    const char *p = !strncmp(url, "mkw-recomp:", 11) ? url + 11 : url;
     int file = 0, mod = 0;
     char tail = 0;
     if (sscanf(p, "https://gamebanana.com/mmdl/%d,Mod,%d%c", &file, &mod, &tail) == 2 && file > 0 && mod > 0) {
@@ -1930,20 +2235,24 @@ static int steam_console(void) { return cfg_steam_console(); }
 static int last_run_fatal(void) {
     char p[PLAT_PATH_MAX * 2];
     snprintf(p, sizeof p, "%s/logs/mkw.log", cfg_game_dir());
-    FILE *f = fopen(p, "rb");
+    PlatFile *f = plat_file_open(p);
     if (!f) return 0;
     static char tail[65536];
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f), from = n > (long)sizeof tail - 1 ? n - (long)sizeof tail + 1 : 0;
-    fseek(f, from, SEEK_SET);
-    size_t got = fread(tail, 1, sizeof tail - 1, f);
-    fclose(f);
+    PlatFileId id;
+    int64_t got = 0;
+    if (plat_file_id(f, &id)) {
+        uint64_t from = id.size > sizeof tail - 1 ? id.size - (sizeof tail - 1) : 0;
+        got = plat_file_pread(f, tail, sizeof tail - 1, from);
+    }
+    plat_file_close(f);
+    if (got <= 0) return 0;
     tail[got] = 0;
     return strstr(tail, "FATAL") != nullptr || strstr(tail, "fatal signal") != nullptr;
 }
 
 // View / Select (Minus) held on any gamepad in the first 400 ms: the player asks for the start screen.
 static int start_screen_asked(void) {
+    if (cfg_bool("MKW_WHEEL") && cfg_bool("MKW_WHEEL_FFB_ON")) SDL_InitSubSystem(SDL_INIT_HAPTIC);   // first: input.c
     if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) return 0;
     int asked = 0;
     for (int t = 0; t < 8 && !asked; t++) {
@@ -1961,7 +2270,7 @@ static int start_screen_asked(void) {
     return asked;
 }
 
-// PW_START_SCREEN (General tab): auto skips the start screen when Steam's Big Picture or Gaming Mode started the game,
+// MKW_START_SCREEN (General tab): auto skips the start screen when Steam's Big Picture or Gaming Mode started the game,
 // as a console starts a game from its own menu (a controller-only player on Bazzite or a Steam Deck), skip always,
 // always never. It opens anyway when it has something to do or say: the game files not set up or gone from where the
 // setup left them (issue #486: a Steam Deck in Gaming Mode whose .nup was not there any more), a setup to
@@ -1969,7 +2278,7 @@ static int start_screen_asked(void) {
 // it does what Play does (the mods merged, the player's profile) and the game starts.
 static int console_start(int updated, int other) {
     if (L.shot_at || L.gb_open) return 0;
-    const char *mode = cfg_value("PW_START_SCREEN");
+    const char *mode = cfg_value("MKW_START_SCREEN");
     int skip = !strcmp(mode, "skip") || (!strcmp(mode, "auto") && steam_console());
     if (!skip) return 0;
     char state[PLAT_PATH_MAX * 3];
@@ -1982,27 +2291,43 @@ static int console_start(int updated, int other) {
                     : start_screen_asked()                                 ? "View / Select held"
                                                                            : nullptr;
     if (why) {
-        rt_log("launcher: start screen shown (PW_START_SCREEN=%s): %s", mode, why);
+        rt_log("launcher: start screen shown (MKW_START_SCREEN=%s): %s", mode, why);
         return 0;
     }
     mods_merge_sync(L.exe_dir);   // as Play does
     char player[PLAT_PATH_MAX * 2];
     launcher_player_dir(player, sizeof player);
     if (player[0]) mods_before_play(player);
-    rt_log("launcher: start screen skipped (PW_START_SCREEN=%s%s): the game starts", mode,
+    rt_log("launcher: start screen skipped (MKW_START_SCREEN=%s%s): the game starts", mode,
            steam_console() ? ", started by Steam's Big Picture or Gaming Mode" : "");
     return 1;
 }
 
+// No start screen. The game may still open its own window (it draws with Vulkan, not with SDL's renderer) when SDL's
+// video started and the game files are there; else the player is told here: the game would close with an error about
+// its files, or about the graphics card ("no usable Vulkan device"), neither the reason.
+static int no_window(void) {
+    if (SDL_WasInit(SDL_INIT_VIDEO) && rt_game_present() && !files_gone()) {
+        rt_log("launcher: no start screen: the game starts");
+        return LAUNCHER_PLAY;
+    }
+    fprintf(stderr, "mkw-recomp: %s\n", L.no_window);
+    SDL_Quit();   // its SIGTERM handler too: the box blocks, and a process stopped from outside must end
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "mkw-recomp", L.no_window, nullptr);
+    return LAUNCHER_FAILED;
+}
+
 extern "C" int launcher_run(void) {
+    rt_log("launcher: starting");
     L.result = -1;
     L.focus_main = 1;
     exe_dir(L.exe_dir, sizeof L.exe_dir);
     parse_test();
     int updated = update_just_installed(L.exe_dir, L.updated, sizeof L.updated);
-    int other = !updated && !L.shot_at && setup_from_other_version();
+    // or the warm step's caches are for another GPU driver (setup_gpu_changed): warmed again there, with its bar
+    int other = !updated && !L.shot_at && (setup_from_other_version() || setup_gpu_changed(cfg_game_dir()));
     if (console_start(updated, other)) return LAUNCHER_PLAY;
-    if (!open_window()) return LAUNCHER_PLAY;   // no start screen: the game itself says what is wrong
+    if (!open_window()) return no_window();
     L.picked_event = SDL_RegisterEvents(1);
     ImGui::CreateContext();
     ImGuiIO &io = ImGui::GetIO();
@@ -2034,23 +2359,30 @@ extern "C" int launcher_run(void) {
         const char *appimage = getenv("APPIMAGE");   // Linux: the AppImage, not the mounted copy inside it
         if (appimage && *appimage) snprintf(exe, sizeof exe, "%s", appimage);
         else if (!plat_exe_path(exe, sizeof exe)) exe[0] = 0;
-        if (exe[0] && !plat_url_scheme("portworld", "Port World mods", exe, "--gb-install"))
-            rt_log("launcher: the portworld: links (GameBanana 1-Click) could not be registered");
+        if (exe[0] && !plat_url_scheme("mkw-recomp", "MKW Recomp mods", exe, "--gb-install"))
+            rt_log("launcher: the mkw-recomp: links (GameBanana 1-Click) could not be registered");
     }
     if ((updated || other) && L.tools && plat_file_exists(state)) {
-        if (other) rt_log("launcher: the game files were set up by another version: setting up again what changed");
+        if (other) rt_log("launcher: the game files were set up by another version or driver: setting up again what changed");
         L.page = PAGE_FILES;   // set up again what the new version changed, from the last setup's copy
         // no source and no mode: prepare.py takes both from the record, so the player's RomFS choice survives an
         // update (asking for "copy" here would copy the whole RomFS over a linked one)
         setup_start(L.exe_dir, cfg_game_dir(), nullptr, -1);
-    } else if (*repo() && (!L.shot_at || getenv("PW_UPDATE_AS"))) {
-        update_check_start(L.exe_dir);
+    } else if (!L.shot_at || getenv("MKW_UPDATE_AS")) {
+        update_check_start(L.exe_dir, false);
     }
-    if (!L.shot_at || getenv("PW_LAUNCHER_LASTRUN")) lastrun_start(L.exe_dir, cfg_game_dir());
-    // PW_LAUNCHER_FIND=1 (test): the search in a shot too, as at a plain start
-    if (L.tools && (!L.shot_at || getenv("PW_LAUNCHER_FIND"))) finddumps_start(L.exe_dir, cfg_game_dir());
-    if (getenv("PW_LAUNCHER_SHORTCUT")) make_shortcut();   // (test) as the button does
-    if (const char *t = getenv("PW_LAUNCHER_SETUP")) {   // (test) the setup started from that folder, as Set up does
+    if (!L.shot_at || getenv("MKW_LAUNCHER_LASTRUN")) lastrun_start(L.exe_dir, cfg_game_dir());
+    // MKW_LAUNCHER_FIND=1 (test): the search in a shot too, as at a plain start
+    if (L.tools && (!L.shot_at || getenv("MKW_LAUNCHER_FIND"))) finddumps_start(L.exe_dir, cfg_game_dir());
+    if (getenv("MKW_LAUNCHER_SHORTCUT")) make_shortcut();   // (test) as the button does
+    if (const char *t = getenv("MKW_LAUNCHER_BROWSE")) {   // (test) step 1's browser, as its buttons open it
+        bool file = !strncmp(t, "file", 4);
+        const char *at = strchr(t, ':');
+        L.page = PAGE_FILES;
+        browse_dialog(L.win, file ? BROWSE_FILE : BROWSE_FOLDER, menu_text(file ? UI_LAUNCH_PICK_NUP : UI_LAUNCH_PICK),
+                      at ? at + 1 : nullptr, "Switch 2 package (.nup, .nx)", file ? "nup;nx" : nullptr, picked, nullptr);
+    }
+    if (const char *t = getenv("MKW_LAUNCHER_SETUP")) {   // (test) the setup started from that folder, as Set up does
         snprintf(L.source, sizeof L.source, "%s", t);
         char *link = strstr(L.source, ":link");
         if (link) *link = 0, L.link_romfs = 1;
@@ -2089,20 +2421,25 @@ extern "C" int launcher_run(void) {
                 continue;
             }
             if (e.type == SDL_EVENT_QUIT) L.result = LAUNCHER_QUIT;
-            if (e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED) pads_refresh();
+            if (e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED) {
+                pads_refresh();   // the main page's own list
+                input_hotplug();   // the settings' list (input.c) follows the same event, when it is running
+            }
             if (e.type == SDL_EVENT_JOYSTICK_ADDED && !SDL_IsGamepad(e.jdevice.which)) input_wheel_map();
             if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_F11 && !e.key.repeat)
                 SDL_SetWindowFullscreen(L.win, !(SDL_GetWindowFlags(L.win) & SDL_WINDOW_FULLSCREEN));
+            input_sdl_menu_event(L.win, &e);   // a binding's capture in Settings > Controls reads the keys (#1080)
             if (L.shot_at) continue;
             // The mouse comes in window units, the interface is laid out in pixels (DisplaySize below): on a scaled
             // display (Wayland 1.85x) the pointer would land at 1/1.85 of its place.
             SDL_ConvertEventToRenderCoordinates(L.ren, &e);
             ImGui_ImplSDL3_ProcessEvent(&e);
         }
+        input_sdl_screen_keep();
         int pw, ph;
         SDL_GetCurrentRenderOutputSize(L.ren, &pw, &ph);
         restyle(menu_look_scale((uint32_t)ph));
-        if (L.steam_art || (frame == 2 && getenv("PW_LAUNCHER_STEAM_ART"))) steam_art_draw();   // (test) as Add to Steam
+        if (L.steam_art || (frame == 2 && getenv("MKW_LAUNCHER_STEAM_ART"))) steam_art_draw();   // (test) as Add to Steam
         ImGui_ImplSDLRenderer3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         io.DisplaySize = ImVec2((float)pw, (float)ph);   // pixels: the style and fonts follow the height
@@ -2122,7 +2459,8 @@ extern "C" int launcher_run(void) {
             read_setup_info();   // a setup may have changed the game files meanwhile
             L.shown = L.page;
         }
-        switch (L.page) {
+        if (browse_active()) browse_draw((float)pw, (float)ph, L.scale);   // in the page's place while it is up
+        else switch (L.page) {
         case PAGE_MAIN: page_main((float)pw, (float)ph); break;
         case PAGE_SETTINGS: page_settings((float)pw, (float)ph); break;
         case PAGE_FILES: page_files((float)pw, (float)ph); break;
@@ -2136,13 +2474,25 @@ extern "C" int launcher_run(void) {
             L.page_t0 = 0;
         ImGui::Render();
         L.save_pending = opt_save_tick(0);
+        if (shell_switch_wanted(0)) {   // the new one chosen in Settings, General, Interface: it starts here at once
+            if (!cfg_save()) rt_log("launcher: the new interface was chosen but mkw.ini could not be written");
+            L.directory_restart = 1, L.result = LAUNCHER_QUIT;
+        }
         SDL_SetRenderDrawColor(L.ren, 0, 0, 0, 255);
         SDL_RenderClear(L.ren);
         ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), L.ren);
-        bool setup_test = getenv("PW_LAUNCHER_EXIT_AFTER_SETUP") && L.source[0];
+        bool setup_test = getenv("MKW_LAUNCHER_EXIT_AFTER_SETUP") && L.source[0];
         if (setup_test && setup_state().finished) {   // the page as the setup left it, then out
             save_shot("-end.png");
             L.result = LAUNCHER_QUIT;
+        }
+        // (test) MKW_LAUNCHER_SHOT_EVERY=<frames>: <shot out>-<frame>.png every that many frames, input still taken, to
+        // follow a run driven by a virtual pad (tools/run/vpad.py) where nobody watches the window
+        static long shot_every = getenv("MKW_LAUNCHER_SHOT_EVERY") ? atol(getenv("MKW_LAUNCHER_SHOT_EVERY")) : 0;
+        if (shot_every > 0 && frame % shot_every == 0) {
+            char suffix[32];
+            snprintf(suffix, sizeof suffix, "-%06ld.png", frame);
+            save_shot(suffix);
         }
         if (L.shot_at && frame == L.shot_at) {   // during a setup test the shot is taken and the setup goes on
             save_shot("");
@@ -2163,7 +2513,15 @@ extern "C" int launcher_run(void) {
     for (SDL_Gamepad *&g : L.pad_open)
         if (g) SDL_CloseGamepad(g), g = nullptr;
     SDL_DestroyRenderer(L.ren);
+    settings_hdr_window(nullptr);
+    input_sdl_menu_event(L.win, NULL);   // nothing held from here reaches the game
+    gfx_note_start_display(L.win);       // the game opens on this window's display (MKW_DISPLAY=auto)
     SDL_DestroyWindow(L.win);
+    // The Controls tab starts input.c, and with it the wheel's force feedback thread: SDL_Quit closes the wheel's
+    // haptic device here while that thread could close it too, and SDL frees the same effect twice (#1004, a Moza R5
+    // at Play: SDL_DINPUT_HapticDestroyEffect reading 0x30)
+    wheel_ffb_shutdown();
+    input_pads_stop();   // the pads' thread reads the gamepads SDL_Quit frees (input.c)
     SDL_Quit();
     if (L.directory_restart) plat_reexec();
     rt_log("launcher: %s", L.result == LAUNCHER_PLAY ? "play" : L.relaunch ? "the update starts" : "quit");

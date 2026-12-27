@@ -5,13 +5,16 @@
 // from the GPU vendor's driver library, loaded at run time: NVML on NVIDIA, ADL's PM log on AMD; on a machine without
 // either their numbers stay -1.
 //
-// Copyright (c) 2026 Revivedx and the Savage Wind Recomp contributors. Copyright (c) 2026 Peiikai. MIT License.
-// The frame ring and its one-second summary, the NVML calls, the sampler loop. The Windows, Linux and macOS sampling moved behind platform.h, GPU load and video memory come from the system's counters
+// Adapted from SavageWindRecomp's runtime/perfmon.c (https://github.com/Revivedx/SavageWindRecomp @
+// 575ad88e02f9a89a9a885d90039d48af33c982f4, MIT, Copyright (c) 2026 Revivedx and the Savage Wind Recomp contributors,
+// Copyright (c) 2026 Peiikai): the frame ring and its one-second summary, the NVML calls, the sampler loop. The
+// Windows, Linux and macOS sampling moved behind platform.h, GPU load and video memory come from the system's counters
 // for every vendor, and the sampler stops when the overlay leaves full.
 //
 // The ADL declarations (AdapterInfo, ADLSingleSensorData, ADLPMLogDataOutput, the ADL_PMLOG_* sensor numbers and the
 // ADL2_* signatures) are copied from AMD's display-library include/adl_structures.h, adl_defines.h and adl_sdk.h
-// (Copyright (c) 2016 - 2022 Advanced Micro Devices, Inc. MIT License).
+// (https://github.com/GPUOpen-LibrariesAndSDKs/display-library @ 84c881cb2136f04287eb3af12de00a9e2867aa9e, MIT,
+// Copyright (c) 2016 - 2022 Advanced Micro Devices, Inc.).
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,11 +35,6 @@ static int g_ring_n, g_ring_pos;
 #define SLOW_N 4096
 static uint64_t g_slow_at[SLOW_N];   // when each slow frame ended, a ring
 static int g_slow_pos;
-// (Port World, tests only: PW_PERF_OVERLAY_TEST=1 shows it) frames over 16.7 ms, under 60 fps, in the last minute
-#define S60_NS 16700000ull
-#define S60_N 4096
-static uint64_t g_s60_at[S60_N];
-static int g_s60_pos;
 static uint64_t g_frames_total;     // presents since the start, for the threads' CPU per frame
 
 // The per-frame counters, summed since t0 (the overlay's lines are averages over half a second).
@@ -56,7 +54,6 @@ void perfmon_frame(uint64_t now, uint64_t interval_ns, const uint64_t *wait_ns, 
         if (g_ring_n < PERF_HISTORY) g_ring_n++;
     }
     if (interval_ns > SLOW_NS) g_slow_at[g_slow_pos] = now, g_slow_pos = (g_slow_pos + 1) % SLOW_N;
-    if (interval_ns > S60_NS) g_s60_at[g_s60_pos] = now, g_s60_pos = (g_s60_pos + 1) % S60_N;
     g_frames_total++;
     g_win.frames++;
     g_win.replay += replay_ns / 1e6;
@@ -82,9 +79,6 @@ static void frames_summary(PerfStats *s, uint64_t now) {   // (lock held)
     int slow = 0;
     for (int i = 0; i < SLOW_N; i++) slow += g_slow_at[i] && now - g_slow_at[i] <= 60000000000ull;
     s->slow_frames_min = slow;
-    int s60 = 0;
-    for (int i = 0; i < S60_N; i++) s60 += g_s60_at[i] && now - g_s60_at[i] <= 60000000000ull;
-    s->under60_frames_min = s60;
     for (int i = 0; i < PERF_HISTORY; i++) {   // oldest first; frames not seen yet read 0
         int age = PERF_HISTORY - 1 - i;
         s->frame_ms[i] = age < g_ring_n ? g_ring[(g_ring_pos - 1 - age + 2 * PERF_HISTORY) % PERF_HISTORY] : 0;

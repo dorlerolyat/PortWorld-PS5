@@ -1,6 +1,6 @@
 """Reads an issue's text without GitHub: which release it reports, its GPU, whether it is empty, asks for a pirated game,
 lacks a log or matches a known error (signatures.toml), and what a maintainer's reply decides. moderate.py acts on it;
-tests/github/test_issues.py checks it on the shapes players have sent (the bug form, RecompLauncher's report, a bare title).
+tests/tools/github/test_classify.py checks it on the shapes players have sent (the bug form, RecompLauncher's report, a bare title).
 """
 
 import re
@@ -12,6 +12,8 @@ SIGNATURES = Path(__file__).with_name("signatures.toml")
 
 FENCE = re.compile(r"```.*?(?:```|\Z)", re.S)
 FILE_ATTACHMENT = re.compile(r"https://github\.com/user-attachments/files/\d+/")
+# A log left at pastebin.com (#1359: the bot asked for the log its author had linked); group 1 is the paste's id
+PASTE = re.compile(r"https?://pastebin\.com/(?:raw/)?([A-Za-z0-9]{8})\b")
 ANY_ATTACHMENT = re.compile(r"https://github\.com/user-attachments/")
 SEMVER = re.compile(r"\bv?(\d+\.\d+\.\d+)\b")
 COMMIT = re.compile(r"^[0-9a-f]{7,40}$")
@@ -43,15 +45,25 @@ GPU_PATTERNS = {
 # #37 fixes part of another issue, and ", the same as #43" next to a request for a log only groups it.
 FIXED_IN = re.compile(r"(?:^|[.!:]\s+)Fixed in \[?v(\d+\.\d+\.\d+)|\bsame as #\d+, fixed in \[?v(\d+\.\d+\.\d+)", re.I)
 SAME_AS = re.compile(r"\b(?:is|are) the same as #(\d+)", re.I)
+# what the project does not take (online play, a mod's own fault, another game): closed as not planned (10/12/2026:
+# #1206, MKWMP's online session, closed by hand after the reply said so)
+NOT_OURS = re.compile(r"\b(?:is|are) not part of this project\b", re.I)
 
 
 def vkey(tag: str) -> tuple[int, ...]:
-    return tuple(int(p) for p in tag.lstrip("v").split("."))
+    """Sort key of a release tag: its leading numbers (`v0.1.17-rc1` as 0.1.17). A tag with none ("nightly") sorts first;
+    the bot reads every published release, and a prerelease or a named tag must not stop it."""
+    m = re.match(r"v?(\d+(?:\.\d+)*)", tag)
+    return tuple(int(p) for p in m.group(1).split(".")) if m else ()
 
 
-def behind(label: str, releases: set[str], keep: int = 2) -> bool:
+KEEP_RELEASES = 4
+
+
+def behind(label: str, releases: set[str], keep: int = KEEP_RELEASES) -> bool:
     """A release label (`v0.1.7`) older than the newest `keep` published releases: a report there is asked to try the
-    latest before it is worked on (14/11/2026: 43 of 130 open issues were on 0.1.8 or older, untouched for days)."""
+    latest before it is worked on (14/11/2026: 43 of 130 open issues were on 0.1.8 or older, untouched for days).
+    20/11/2026: `keep` 2 -> 4; with a release a day, 63 reports were asked to retry on a release two days old."""
     if not re.fullmatch(r"v\d+\.\d+\.\d+", label) or label not in releases:
         return False
     newest = sorted(releases, key=vkey, reverse=True)[:keep]
@@ -102,15 +114,49 @@ def asks_for_game(title: str, body: str) -> bool:
     return bool(PIRACY.search(f"{title}\n{FENCE.sub('', body or '')}"))
 
 
+# A line of our runtime's log, as a player pastes it outside a fence ("[host] vk: ...", "FATAL: ...")
+LOG_LINE = re.compile(r"^(?:\[host\] |FATAL: )", re.M)
+
+
 def has_log(body: str) -> bool:
-    """A log file attached, or pasted as a fence of at least five lines (RecompLauncher pastes its tail)."""
-    if FILE_ATTACHMENT.search(body or ""):
+    """A log file attached, linked at pastebin.com, or pasted: as a fence of at least five lines (RecompLauncher pastes its tail), or as five
+    of the log's own lines without one (#1045: 250 lines pasted into the form's Log field, closed as "no log")."""
+    if FILE_ATTACHMENT.search(body or "") or PASTE.search(body or ""):
+        return True
+    if len(LOG_LINE.findall(body or "")) >= 5:
         return True
     return any(block.count("\n") >= 6 for block in FENCE.findall(body or ""))
 
 
+PERF_FORM = re.compile(r"^### Frame time\s*$", re.M)
+# What a performance report says when it is a complaint and not a measurement
+COMPLAINT = re.compile(
+    r"\b(stutter\w*|hitch\w*|freez\w*|frozen|drops?|dips?|slow\w*|worse|regress\w*|lag\w*|spikes?|glitch\w*|crash\w*|"
+    r"bugs?|leak|artifact\w*|fix|problems?|issues?|poor\w*|unplayable|loss|lower)\b",
+    re.I,
+)
+FRAME_MS = re.compile(r"(\d+(?:[.,]\d+)?)\s*ms", re.I)
+GOOD_FRAME_MS = 20.0  # 60 fps is 16.7 ms: up to 20 ms typical needs no work
+
+
+def perf_is_data(title: str, body: str) -> bool:
+    """A performance form that only measures: typical frame time under GOOD_FRAME_MS and no complaint in its title or
+    notes (20/11/2026: 47 of 224 open issues were `perf:` reports, ~10 a plain "16.7 ms, runs fine" that nobody needs
+    to act on once it is in the table). A complaint, or a time that needs work, stays open as a bug."""
+    if not PERF_FORM.search(body or ""):
+        return False
+    typical = FRAME_MS.search(form_field(body, "Frame time") or "")
+    if not typical or float(typical.group(1).replace(",", ".")) > GOOD_FRAME_MS:
+        return False
+    notes = FORM_FILLER.sub("", form_field(body, "Notes") or "")
+    return not COMPLAINT.search(f"{title.split(':', 1)[-1]}\n{notes}")
+
+
 def wants_log(title: str, body: str, labels: set[str]) -> bool:
-    """A bug report needs its log; a performance report or a feature request does not."""
+    """A bug report needs its log, and so does the performance form (its row in docs/project/performance.md comes from
+    the log, not from the times written in it); a feature request or a bare "perf:" title does not."""
+    if PERF_FORM.search(body or ""):
+        return not has_log(body) and "from-source" not in labels
     if labels & {"performance", "enhancement"} or title.lower().startswith(("perf:", "[feature")):
         return False
     if not BUG_FORM.search(body) and not FAILURE.search(f"{title}\n{FENCE.sub('', body)}"):
@@ -125,24 +171,44 @@ class Signature:
     what: str
     fixed: str | None = None
     wiki: str = ""  # anchor of its section in the wiki's Troubleshooting page
+    title: str = ""  # what the report's title starts with: a slow split screen is #600 only in a performance report
+    # The strings are source the fix removed (a traceback's line), so a match proves a release before the fix whatever
+    # the form says (#1219, 11/12/2026: "v0.1.25" picked, the log from a 0.1.4 package with #29's spec.py line)
+    old_code: bool = False
 
 
 def load_signatures(path: Path = SIGNATURES) -> list[Signature]:
-    rows = tomllib.loads(path.read_text())["signature"]
+    return parse_signatures(path.read_text(encoding="utf-8"))
+
+
+def parse_signatures(text: str) -> list[Signature]:
+    """signatures.toml's rows; the Discord bot reads the file from GitHub, without the checkout."""
+    rows = tomllib.loads(text)["signature"]
     return [
-        Signature(r["issue"], tuple(s.lower() for s in r["all"]), r["what"], r.get("fixed"), r.get("wiki", ""))
+        Signature(
+            r["issue"],
+            tuple(s.lower() for s in r["all"]),
+            r["what"],
+            r.get("fixed"),
+            r.get("wiki", ""),
+            r.get("title", "").lower(),
+            r.get("old_code", False),
+        )
         for r in rows
     ]
 
 
 def known_error(number: int, text: str, ver: str | None, sigs: list[Signature]) -> Signature | None:
     """The first signature whose strings are all in the text. A fixed one needs the report's release to be older than
-    the fix: on the fix's release or later, or with no release, it may be a regression and is left to a person."""
+    the fix: on the fix's release or later, or with no release, it may be a regression and is left to a person,
+    unless the signature is `old_code` (only a release before the fix can print it).
+    The text begins with the report's title (moderate.py, moderate_discussions.py): a signature with `title` needs it
+    there, so a log alone never matches it."""
     low = text.lower()
     for s in sigs:
-        if s.issue == number or not all(part in low for part in s.all):
+        if s.issue == number or not all(part in low for part in s.all) or not low.lstrip().startswith(s.title):
             continue
-        if s.fixed and (ver is None or not ver.startswith("v") or vkey(ver) >= vkey(s.fixed)):
+        if s.fixed and not s.old_code and (ver is None or not ver.startswith("v") or vkey(ver) >= vkey(s.fixed)):
             continue
         return s
     return None
@@ -201,18 +267,40 @@ def mods_enabled(log: str) -> str | None:
     return m.group(1).strip() if m else None
 
 
+# A command that downloads and runs code from elsewhere: PowerShell's iex over irm/iwr/DownloadString, an encoded
+# command, mshta of a URL, or curl/wget piped into a shell (#1169 09/12 and #1222 11/12/2026: another account's
+# "fix" pasted under a report, `iex (irm ...)` from a throwaway domain)
+REMOTE_EXEC = re.compile(
+    r"\b(?:iex|invoke-expression)\b[^\n]{0,200}\b(?:irm|iwr|invoke-restmethod|invoke-webrequest|downloadstring|webclient)\b"
+    r"|\b(?:irm|iwr|invoke-restmethod|invoke-webrequest)\b[^\n]{0,200}\|\s*(?:iex|invoke-expression)\b"
+    r"|-e(?:nc|ncodedcommand)\s+[a-z0-9+/=]{40,}"
+    r"|\bmshta(?:\.exe)?\s+[\"']?https?:"
+    r"|\b(?:curl|wget)\b[^\n|]{0,200}\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b",
+    re.I,
+)
+
+
+def remote_exec(body: str) -> str | None:
+    """The command in a comment that would fetch and run code from elsewhere, or None."""
+    m = REMOTE_EXEC.search(body)
+    return m.group(0) if m else None
+
+
 def still_happens(body: str, by_author: bool) -> bool:
     """A comment on a closed issue saying the fix did not work: from its author, or from anyone with a new log."""
     return bool(STILL.search(body or "")) and (by_author or has_log(body))
 
 
 def reply_decision(body: str) -> tuple[str, str | int] | None:
-    """What a maintainer's reply decides: ("fixed", "v0.1.7") or ("duplicate", 36). "Same signature as #22" is not a
-    duplicate: it groups a crash with others while asking for more."""
+    """What a maintainer's reply decides: ("fixed", "v0.1.7"), ("duplicate", 36) or ("not planned", "") for "… is not
+    part of this project". "Same signature as #22" is not a duplicate: it groups a crash with others while asking for
+    more."""
     m = FIXED_IN.search(body)
     if m:
         return "fixed", f"v{m.group(1) or m.group(2)}"
     m = SAME_AS.search(body)
     if m:
         return "duplicate", int(m.group(1))
+    if NOT_OURS.search(body):
+        return "not planned", ""
     return None

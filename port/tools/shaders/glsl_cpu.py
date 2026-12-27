@@ -1,5 +1,5 @@
 """Runs a straight-line translated fragment shader (build/spirv/<key>.glsl) on the CPU for one pixel, with the UBO
-values a PW_DUMP_UBO dump (passes.txt) or a PW_TRACE_UBO trace printed for one pass: glsl_cpu.py KEY FILE PASS X Y,
+values a MKW_DUMP_UBO dump (passes.txt) or a MKW_TRACE_UBO trace printed for one pass: glsl_cpu.py KEY FILE PASS X Y,
 PASS a dump's pass number or a trace's "<frame>-<n>". Compiles it as C (gcc). Why: a shader whose GPU output is wrong
 runs here on the same inputs; the same result points at the runtime, a different one at the translation."""
 import re
@@ -14,7 +14,7 @@ src = Path(f"build/spirv/{key}.glsl").read_text()
 body = src[src.index("void main() {") + len("void main() {"):src.rindex("}")]
 text = Path(passes).read_text()
 blk = text[text.index(label):]
-blk = blk[:blk.index("\npass ", 10)] if "\npass " in blk[10:] else blk
+blk = blk[:blk.index("\npass ", 10) + 1] if "\npass " in blk[10:] else blk   # with its last line's \n: a bank's rows end in one
 ubos = {}
 for m in re.finditer(r"fs ubo c(\d+) addr \S+ size \S+\n((?:      .*\n)+)", blk):
     vals = {}

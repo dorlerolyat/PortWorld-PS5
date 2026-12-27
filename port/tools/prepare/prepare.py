@@ -3,18 +3,19 @@ shaders into the player's chosen installation folder.
 
 Why: nothing of the game ships with the port. The start screen (runtime/ui/launcher/launcher.cpp) runs this with the Python of
 the player's package and shows its progress; the same steps run from a source checkout with the system's tools. The
-order (MIT): check before writing, one key per step so a
+order follows totk-pc-recomp's installer (docs/installer.md, MIT): check before writing, one key per step so a
 cancelled or failed run resumes from the last finished step.
 
 Steps, into --game (by default the folder of mkw / mkw.exe):
-  check     exefs/main is a version of MKW the port knows (NSO build id, recomp/versions.py: 1.0.0, 1.8.0), the RomFS
+  check     exefs/main is a version of MKW the port knows (NSO build id, recomp/versions.py: 1.0.0, 1.8.0, 1.9.0), the RomFS
             has at least 95 % of that version's files (1.0.0: 205 660)
   exefs     exefs/ copied (40 MB)
-  romfs     romfs/ copied (23 GB), or --romfs link: its path written to portworld.ini (romfs = ...)
+  romfs     romfs/ copied (23 GB), or --romfs link: its path written to mkw.ini (romfs = ...)
   generate  recomp/gen.py: the game code as C, in <game>/setup-work
   compile   that C with the package's zig (or clang) into mkwgame.so / mkwgame.dll
-  shaders   the SM86 spec built here from NVIDIA's nvdisasm (sm86/spec/spec.py, into sm86/; never shipped), then
-            tools/shaders/extract.py and translate.py into spirv/
+  shaders   the C translator compiled (sm86/native, into sm86/native/; if it cannot be, the SM86 spec the Python one
+            needs, built from NVIDIA's nvdisasm by sm86/spec/spec.py), then tools/shaders/extract.py and translate.py
+            into spirv/
   warm      mkw --prewarm, without the game: the shader libraries of every program pair of the copy into the driver's
             pipeline cache for the first start
   cleanup   setup-work removed but its obj/, zig-cache/ and shaders/: the next update compiles only the chunks whose C
@@ -32,6 +33,8 @@ gone: moved or renamed, #188; a copy's game folder stands in for it, #501), noga
 
 Usage: python prepare.py --source DIR|FILE.nup --game DIR [--runtime DIR] [--romfs copy|link] [--jobs N]
                          [--target linux|windows] [--next --port VER]
+--recomplauncher with --romfs copy reports fractional progress, marks a completed Easy Setup and ends a failed one with
+its reason in words, as wrong-input when it is the copy of the game.
 Without --source (the launcher after an update, tools/prepare/update.py): the copy and the RomFS mode of the last
 setup in --game, from its setup-state.json; only the steps whose key changed run again.
 --next (an update while the player keeps playing): the outputs the game reads go to <game>/setup-next/, warm's caches
@@ -43,28 +46,33 @@ import sys
 from pathlib import Path
 
 
-def _early_log() -> None:
-    """logs/setup.log opened before anything else runs, and every two minutes the Python stack of each thread written
-    to it: a setup that sat at 0 % CPU before writing a line left no log at all, so nothing said where it waited
-    (#251, Windows, 0.1.10). Rewritten at every setup; main() keeps writing to the same file."""
+STALL_S = 120
+
+
+def _early_log() -> bool:
+    """logs/setup.log opened before anything else runs, and after two minutes without an event the Python stack of
+    each thread written to it: a setup that sat at 0 % CPU before writing a line left no log at all, so nothing said
+    where it waited (#251, Windows, 0.1.10). Each event restarts the wait (machine.emit). Rewritten at every setup;
+    main() keeps writing to the same file. True when the log is open."""
     try:
         game = Path(sys.argv[sys.argv.index("--game") + 1]).absolute()  # as main()'s, so it keeps this file
         (game / "logs").mkdir(parents=True, exist_ok=True)
         sys.stderr = open(game / "logs/setup.log", "w", encoding="utf-8", buffering=1)  # noqa: SIM115
     except ValueError, IndexError, OSError:
-        return
+        return False
     print(f"setup: started, Python {sys.version.split()[0]}, {sys.executable}", file=sys.stderr)
-    faulthandler.dump_traceback_later(120, repeat=True, file=sys.stderr)
+    faulthandler.dump_traceback_later(STALL_S, repeat=True, file=sys.stderr)
+    return True
 
 
-_early_log()
+_LOGGED = _early_log()
 
 import argparse  # noqa: E402
 import hashlib  # noqa: E402
+import http.client
 import json
 import os
 import shutil
-import subprocess
 import threading
 import time
 
@@ -76,9 +84,20 @@ import game_texts  # (build_all: the game's texts in ca, gl, eu, tr)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gamecode import DamagedSource, compile_game, cpu_level
-from gamesource import check, is_nx, loose_romfs, unpack
+from gamesource import check, is_nx, loose_romfs, package_key, unpack, verify_package
+from warmstep import gpu_key, warm
 import seqnodes  # (the phase table Straight to presses through the menus by)
-from gamecopy import BUILD_BYTES, check_space, clear_dir, copy_tree, own_dir, remove_stale, romfs_bytes, tree_bytes
+from gamecopy import (
+    BUILD_BYTES,
+    check_space,
+    clear_dir,
+    copy_tree,
+    host_path,
+    own_dir,
+    remove_stale,
+    romfs_bytes,
+    tree_bytes,
+)
 from nup import Nup
 from machine import (
     ZIG_CACHE,
@@ -86,6 +105,8 @@ from machine import (
     default_cc,
     default_glslc,
     emit,
+    environment,
+    hold_awake,
     hold_lock,
     mem_available_gb,
     mem_gb,
@@ -94,9 +115,10 @@ from machine import (
     run,
     shader_jobs,
 )
+import machine
 import nextsetup
 from beside import Beside
-from shaderstep import (  # noqa: F401  (spec_command: tests/launcher/test_setup.py)
+from shaderstep import (  # noqa: F401  (spec_command: tests/tools/prepare/test_prepare.py)
     PACK_VERSION,
     PAIRS_VERSION,
     ensure_pack,
@@ -104,33 +126,74 @@ from shaderstep import (  # noqa: F401  (spec_command: tests/launcher/test_setup
     shaders,
     shipped,
     spec_command,
+    tonemap,
+    tonemap_key,
     translator_key,
 )
 import update  # (ca_file)
+import libs  # (refresh: the community's gamepad mappings)
 
 PREP_VERSION = 1  # bump when a step's output changes meaning: every step runs again
 # (build.py put recomp/ on the path)
 from versions import Version
 
+if _LOGGED:
+    machine.STALL_S = STALL_S  # every event restarts the stack dump's wait (machine.emit)
+
 SHADER_DIRS = ("Effect", "Layout", "Lib")  # extract.py's SHADER_DIRS: with Shader/, the RomFS folders it reads
 STEPS = ("check", "exefs", "romfs", "generate", "compile", "shaders", "warm", "cleanup")
-WARM_TIMEOUT = 1800  # mkw --prewarm: ~10 000 shader libraries compiled cold on every core
+
+
+def recomplauncher_progress():
+    """Translate the start screen's counters to RecompLauncher's fractional progress on stdout."""
+    labels = ("Checking your dump", "Preparing ExeFS", "Copying RomFS", "Recompiling game code",
+              "Building the game library", "Translating shaders", "Warming the shader cache", "Finishing setup")
+    current = 0
+
+    def line(event, *values):
+        nonlocal current
+        fraction = 0.0
+        if event in ("step", "skip") and values[0] in STEPS:
+            current = STEPS.index(values[0])
+            fraction = float(event == "skip")
+        elif event == "progress":
+            done, total = map(int, values)
+            fraction = min(1.0, max(0.0, done / total)) if total else 0.0
+        elif event == "done":
+            return "progress 1 Setup complete"
+        else:
+            return " ".join(map(str, (event, *values)))
+        return f"progress {(current + fraction) / len(STEPS):.6f} {labels[current]}"
+
+    return line
+
+
+# Failed's codes for a copy of the game the setup cannot use: another copy may work
+WRONG_COPY = ("source", "moved", "nogame", "encrypted", "version", "romfs", "mismatch")
+
+
+def recomplauncher_failure(code: str, message: str) -> str:
+    """The last line of a failed Easy Setup, which RecompLauncher shows the player: why, in words (the event before it
+    has only the code). With wrong-input it also opens the row where the copy (recomplauncher.json's input `game`) was
+    chosen."""
+    message = " ".join(message.split())
+    return f"wrong-input game {message}" if code in WRONG_COPY else message
 
 
 def ini_set(ini: Path, key: str, value: str) -> None:
-    """key = value in portworld.ini (runtime/core/base/cfg.c format), replacing a line with that key."""
+    """key = value in mkw.ini (runtime/core/base/cfg.c format), replacing a line with that key."""
     lines = ini.read_text(encoding="utf-8").splitlines() if ini.is_file() else []
-    norm = key.upper().removeprefix("PW_")
-    keep = [ln for ln in lines if ln.split("=", 1)[0].strip().upper().removeprefix("PW_") != norm]
+    norm = key.upper().removeprefix("MKW_")
+    keep = [ln for ln in lines if ln.split("=", 1)[0].strip().upper().removeprefix("MKW_") != norm]
     ini.write_text("\n".join([*keep, f"{key} = {value}"]) + "\n", encoding="utf-8")
 
 
 def ini_get(ini: Path, key: str) -> str:
-    """key's value in portworld.ini, "" when it has none."""
-    norm = key.upper().removeprefix("PW_")
+    """key's value in mkw.ini, "" when it has none."""
+    norm = key.upper().removeprefix("MKW_")
     for ln in ini.read_text(encoding="utf-8").splitlines() if ini.is_file() else []:
         k, sep, v = ln.partition("=")
-        if sep and k.strip().upper().removeprefix("PW_") == norm:
+        if sep and k.strip().upper().removeprefix("MKW_") == norm:
             return v.strip()
     return ""
 
@@ -139,7 +202,7 @@ def code_mods(game: Path) -> tuple[list[dict], str]:
     """The enabled mods' code bytes (mod.json "image", tools/mod/ips.py), each with its mod's name, for gen.py --image;
     and a key over them and every installed mod's switchable "patches" (gen.py compiles those in, recomp/patches.py
     load_mods): "" without any, so a setup without code mods keeps its keys."""
-    enabled = [m.strip() for m in ini_get(game / "portworld.ini", "mods").split(",") if m.strip()]
+    enabled = [m.strip() for m in ini_get(game / "mkw.ini", "mods").split(",") if m.strip()]
     image, switchable = [], {}
     mods = game / "mods"
     for mj in sorted(mods.glob("*/mod.json")) if mods.is_dir() else []:
@@ -192,45 +255,32 @@ def regenerate_if_cleaned(state: dict, keys: dict[str, str], work: Path) -> None
         state["done"].pop("generate", None)
 
 
-def redo_exefs_if_missing(state: dict, game: Path) -> None:
-    """Undoes the exefs step when its copy is gone: the step is skipped by its key (source and version), and a folder
-    emptied or moved since made generate stop on "module main not in the layout" (#419), which names no cause."""
+def redo_copies_if_missing(state: dict, game: Path) -> None:
+    """Undoes the exefs and romfs steps when their copy is gone: a step is skipped by its key (source and version), and
+    a folder emptied or moved since made generate stop on "module main not in the layout" (#419), which names no cause;
+    a romfs/ deleted to copy it again was skipped and cleanup failed on a missing font (#1077)."""
     if "exefs" in state["done"] and not (game / "exefs/main").is_file():
         state["done"].pop("exefs")
+    romfs = game / "romfs"
+    if state["done"].get("romfs", "").startswith("copy") and not (romfs.is_dir() and any(romfs.iterdir())):
+        state["done"].pop("romfs")
 
 
 GENERATOR = [
     *sorted((ROOT / "recomp").glob("*.py")),
     *sorted((ROOT / "recomp").glob("patches-mkw*.txt")),
 ]  # each version's table
-COMPILER = [*GENERATOR, ROOT / "tools/build/build.py", Path(__file__).with_name("gamecode.py")]
+COMPILER = [*GENERATOR, ROOT / "tools/build/build.py", ROOT / "tools/prepare/gamecode.py"]
 
 
-def warm(game: Path, work: Path, runtime: Path | None = None, out: Path | None = None) -> None:
-    """mkw --prewarm, without the game: the shader libraries of every program pair of the copy (pipeline-pairs.bin,
-    from the shaders step) compiled into the driver's caches and pipeline-cache.bin, so the first start only loads
-    them (runtime/gfx/vk/pipe/vk_pipe_pairs.c). Until 17/11/2026 this ran the game for a minute and kept the keys of
-    what its title drew; a new place still drew with libraries compiling. Its log is logs/warm.log (#437: in mkw.log
-    it pushed the player's last run out of the file reports attach). A driver that crashes or hangs here does not fail
-    the setup: the prewarm's mark (pipeline-keys.prewarm) then skips it at every start on that GPU and driver, and the
-    game builds its pipelines as it draws, as before. out: an update's setup-next/ (--next), whose SPIR-V it reads
-    and where its caches go; the game folder's portworld.ini still picks the GPU."""
-    exe = (runtime or game) / ("mkw.exe" if os.name == "nt" else "mkw")
-    env = dict(os.environ, PW_LOG_NAME="warm", PW_GAME_DIR=str(game))
-    if out:  # its own spirv/ when the update translated (nextsetup.seed)
-        spirv = out / "spirv" if (out / "spirv").is_dir() else game / "spirv"
-        env |= {"PW_SPIRV": str(spirv), "PW_PIPELINE_CACHE": str(out / "pipeline-cache.bin")}
-    emit("progress", 0, 1)
+def gamepad_mappings(game: Path) -> None:
+    """The community's gamepad mappings into the game folder as libs.tsv pins them (input/wheel.c reads them when the
+    player has no gamecontrollerdb.txt of their own); offline or failed, the setup goes on without them."""
     try:
-        p = subprocess.run([str(exe), "--prewarm"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           timeout=WARM_TIMEOUT, check=False)  # fmt: skip
-    except subprocess.TimeoutExpired:
-        print(f"warm: the pipeline prewarm took over {WARM_TIMEOUT} s; left to the game", file=sys.stderr)
-    else:
-        if p.returncode:
-            print(f"warm: the pipeline prewarm failed (exit {p.returncode}, {game / 'logs/warm.log'}); left to the game",
-                  file=sys.stderr)  # fmt: skip
-    emit("progress", 1, 1)
+        if got := libs.refresh("gamepads", game, libs.this_os()):
+            print(f"gamepads: {', '.join(got)} fetched", file=sys.stderr)
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        print(f"warning: gamepad mappings not fetched: {e}", file=sys.stderr)
 
 
 def clear_work(work: Path) -> None:
@@ -243,11 +293,7 @@ def clear_work(work: Path) -> None:
 
 
 def load_state(game: Path) -> dict:
-    p = game / "setup-state.json"
-    try:
-        s = json.loads(p.read_text())
-    except OSError, ValueError:
-        return {"done": {}}
+    s = nextsetup.read_state(game / nextsetup.STATE)
     return s if s.get("version") == PREP_VERSION else {"done": {}}
 
 
@@ -256,6 +302,20 @@ def save_state(game: Path, state: dict) -> None:
     p = game / "setup-state.json"
     p.with_suffix(".tmp").write_text(json.dumps(state, indent=1))
     p.with_suffix(".tmp").replace(p)
+
+
+def configure_tls() -> None:
+    """Drop a stale SSL_CERT_FILE with a warning, then export pip's CA bundle when the system store is unusable
+    (issues #102, #456, #1301)."""
+    ca = os.environ.get("SSL_CERT_FILE")
+    if ca and not Path(ca).is_file():
+        print(
+            f"setup: SSL_CERT_FILE={ca} is not a file (left by another program?); ignored, using the system's certificates",
+            file=sys.stderr,
+        )
+        del os.environ["SSL_CERT_FILE"]
+    if ca := update.ca_file():  # spec.py downloads NVIDIA's redistributables with this Python (issue #102, NixOS)
+        os.environ["SSL_CERT_FILE"] = ca
 
 
 def main() -> None:
@@ -270,7 +330,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument(
         "--source",
-        type=Path,
+        type=host_path,  # the start screens pass the recorded one, a Wine Z:\ path after a setup under Proton
         help="the folder with the player's exefs/ and romfs/, or their .nup package (default: the last's)",
     )
     ap.add_argument("--game", type=Path, required=True, help="the game installation folder")
@@ -288,21 +348,34 @@ def main() -> None:
     ap.add_argument(
         "--port", default="", help="the port version this setup is for (the start screen's): kept in the state"
     )
+    ap.add_argument("--recomplauncher", action="store_true", help="report progress and mark completion for RecompLauncher")
     args = ap.parse_args()
+    if args.recomplauncher and (args.next or args.romfs != "copy"):
+        ap.error("--recomplauncher requires --romfs copy and cannot be used with --next")
+    machine.stdout_event = recomplauncher_progress() if args.recomplauncher else None
     own_children()
-    if ca := update.ca_file():  # spec.py downloads NVIDIA's redistributables with this Python (issue #102, NixOS)
-        os.environ["SSL_CERT_FILE"] = ca
+    hold_awake()
+    configure_tls()
     # Keep the launcher's accepted spelling: resolving a short symlink/junction can expand beyond the runtime's
     # directory limit, making warm-up reject the very installation this setup just built.
     game = args.game.absolute()
     runtime = args.runtime.resolve() if args.runtime else game
     lock = hold_lock(game)  # noqa: F841 (held until exit)
-    if args.next:  # the player may be racing meanwhile: the game's threads go first; the tools inherit it
-        nextsetup.lower_priority()
-    else:  # the update an earlier --next run set up beside the played version, now that this one runs
-        nextsetup.promote(game, args.port)
+    ready = game / "recomplauncher-ready"
+    try:
+        if args.recomplauncher:
+            ready.unlink(missing_ok=True)
+        if args.next:  # the player may be racing meanwhile: the game's threads go first; the tools inherit it
+            nextsetup.lower_priority()
+            nextsetup.recover(game)
+        else:  # the update an earlier --next run set up beside the played version, now that this one runs
+            nextsetup.promote(game, args.port)
+    except OSError as e:
+        emit("error", "io", e)
+        sys.exit(1)
     # the played version's outputs promote set aside, deleted beside this run's steps (joined at its end)
     removing = Beside("remove-old", lambda _: nextsetup.remove_old(game)) if not args.next else None
+    mappings = Beside("gamepads", lambda _: gamepad_mappings(game))  # a download beside the steps, joined at the end
     state = load_state(game)
     dest = game  # where the outputs the game reads, and the state, are written
     if args.next:  # beside the played version's, the state with them (nextsetup.py)
@@ -314,17 +387,21 @@ def main() -> None:
         )
         if not last:
             emit("error", "source", "no earlier setup in this folder")
+            if args.recomplauncher:
+                print(recomplauncher_failure("source", "there is no earlier setup: choose your copy of the game"))
             sys.exit(2)
-        args.source = Path(last)
+        args.source = host_path(last)
         args.romfs = args.romfs or state.get("romfs_mode") or state["done"].get("romfs", "copy").split(" ", 1)[0]
         if not args.source.exists():
             # a copy keeps the whole game in this folder: once the player deleted the original files, this folder is
             # the source (#501: "choose it again" was impossible after an update, and choosing the game folder worked)
-            if args.romfs == "copy" and (game / "exefs/main").is_file() and own_dir(game / "romfs", Path(last)):
+            if args.romfs == "copy" and (game / "exefs/main").is_file() and own_dir(game / "romfs", args.source):
                 print(f"setup: {last} is gone; the copy in {game} is the source", file=sys.stderr)
                 args.source = game
             else:
                 emit("error", "moved", last)
+                if args.recomplauncher:
+                    print(recomplauncher_failure("moved", f"your game files are no longer in {last}"))
                 sys.exit(1)
     args.romfs = args.romfs or "copy"
     src = args.source.resolve()
@@ -364,6 +441,7 @@ def main() -> None:
         f"generate jobs, {sys.platform}",
         file=sys.stderr,
     )
+    print(f"env: {environment(game)}", file=sys.stderr)
     t_all, step, t_step = time.monotonic(), "check", time.monotonic()
     glslc = args.glslc or default_glslc(game)
     work = game / "setup-work"
@@ -371,9 +449,16 @@ def main() -> None:
         emit("step", "check")
         cc = args.cc.split() if args.cc else default_cc(game, args.target)
         exefs_src, romfs_src, version = check(src, game, runtime)
+        # a packed dump read back whole once per copy (path, size, last write): a damaged one stops here, not at a
+        # course load (#684) or after Play (#404); 25 s for 1.8.0's 23.5 GB with the file cache warm (30/11/2026)
+        if (vkey := package_key(romfs_src)) and state["done"].get("verify") != vkey:
+            verify_package(runtime, romfs_src)
+            state["done"]["verify"] = vkey
+        elif not vkey:  # loose: what the game reads first, under a second, with no key to tell a replaced file by
+            verify_package(runtime, romfs_src)
         romfs = game / "romfs" if args.romfs == "copy" else romfs_src
         # The version (from exefs/main's build id) says which game a step built from; the folder only matters to the
-        # steps that copy from it or point portworld.ini at it. With the folder in every key, moving or renaming it redid
+        # steps that copy from it or point mkw.ini at it. With the folder in every key, moving or renaming it redid
         # generate, compile and the shaders (#188: 16 min on Linux, 31 on Windows)
         # code mods: their key joins generate's and compile's only when there are some (a mod enabled, disabled,
         # imported or deleted builds the game code again; tools/mod/ips.py)
@@ -381,7 +466,10 @@ def main() -> None:
         with_mods = f" mods {mods_key}" if mods_key else ""
         keys = {
             "exefs": str(exefs_src),
-            "romfs": f"copy {version.name}" if args.romfs == "copy" else f"link {romfs_src}",
+            # "checked": a copy's bytes compared once with the source (a key unlike before, so the romfs step runs
+            # with verify_existing): a .nup of 1.9.0 over a folder of 1.8.0 had kept its 31 files that changed with
+            # the same size (#1077), and setting up again would not have looked at them
+            "romfs": f"copy {version.name} checked" if args.romfs == "copy" else f"link {romfs_src}",
             "generate": f"{build.game_id()} {version.name} {code_key(GENERATOR)}{with_mods}",
             # a level only when it is not the default (gamecode.py cpu_level): v3 keeps the key it had without it
             "compile": f"{build.game_id()} {version.name} {args.target} {code_key(COMPILER)}{with_mods}"
@@ -391,6 +479,12 @@ def main() -> None:
             # translator skipped it and left the new libraries to the first start)
             "warm": f"{build.game_id()} {version.name} {translator_key()} pairs{PAIRS_VERSION} pack{PACK_VERSION}",
         }
+        warm_version = keys["warm"]
+        if gpu := gpu_key(game, runtime):  # last in the key: the start screen reads it from there
+            keys["warm"] += f" gpu {gpu}"
+        # not a step of its own (the start screen shows STEPS): renodx.py's programs, done before warm under their own
+        # key, so a change to renodx.py does not redo the shaders step for everyone
+        keys["tonemap"] = tonemap_key(keys["shaders"])
         migrate_keys(state, keys, {
             "romfs": f"{args.romfs} {romfs_src}",
             "generate": f"{build.game_id()} {exefs_src} {version.name} {code_key(GENERATOR)}",
@@ -398,8 +492,24 @@ def main() -> None:
             "shaders": f"{exefs_src} {romfs_src} {translator_key()}",
             "warm": f"{build.game_id()} {romfs_src}",
         })  # fmt: skip
+        # a warm step done before the key had the GPU is taken as done for this one: warming every player again at
+        # this update would cost AMD's Windows driver its 300 s cut (#1031); a stale cache costs one start, as before
+        if gpu and state["done"].get("warm") == warm_version:
+            state["done"]["warm"] = keys["warm"]
+            save_state(dest, state)  # the step is skipped below, and the start screen reads the GPU from the record
+        if args.recomplauncher:
+            library = "mkwgame.dll" if args.target == "windows" else "mkwgame.so"
+            for output, step_name in (
+                (library, "compile"),
+                ("mkwgame.id", "compile"),
+                ("romfs", "romfs"),
+                ("spirv", "shaders"),
+                ("spirv/shaders.pack", "warm"),
+            ):
+                if not (game / output).exists():
+                    state["done"].pop(step_name, None)
         regenerate_if_cleaned(state, keys, work)
-        redo_exefs_if_missing(state, game)
+        redo_copies_if_missing(state, game)
         # The room the steps to come take: the RomFS copy less what a cut one left, and the game's build the first
         # time (an update writes over its files instead of beside them)
         need = 0
@@ -448,6 +558,9 @@ def main() -> None:
             # swap run spent 106 s in it at the player's first start (18/11/2026)
             if args.next and step == "cleanup":
                 continue
+            if step == "warm" and state["done"].get("tonemap") != keys["tonemap"] and tonemap(game, dest, glslc):
+                state["done"]["tonemap"] = keys["tonemap"]
+                save_state(dest, state)
             # The start screen sets up again when its version differs (launcher.cpp): an update by hand (a new
             # AppImage or zip over the old) kept the old steps (#50: 0.1.8 played with 0.1.7's shaders). Kept once the
             # game is built, before the optional warm-up: a warm-up that keeps failing (#50's hang) must not repeat
@@ -467,45 +580,52 @@ def main() -> None:
                     unpack(runtime, exefs_src, game, "exefs")
                 elif exefs_src.is_file():
                     nup = Nup(exefs_src)
-                    nup.extract("exefs", game / "exefs", lambda d, t: emit("progress", d, t))
+                    # a few files: their bytes always checked, so another version's never stay
+                    nup.extract("exefs", game / "exefs", lambda d, t: emit("progress", d, t), verify_existing=True)
                     remove_stale(game / "exefs", exefs_src, set(nup.files("exefs")), version.name)
                 else:
-                    copy_tree(exefs_src, game / "exefs", sum(1 for p in exefs_src.iterdir() if p.is_file()),
-                              version.name)
+                    files = sum(1 for p in exefs_src.iterdir() if p.is_file() and not p.name.startswith("."))
+                    copy_tree(exefs_src, game / "exefs", files, version.name)
             elif step == "romfs":
                 if args.romfs == "copy" and is_nx(romfs_src):
                     clear_dir(romfs, romfs_src)
                     unpack(runtime, romfs_src, game, "romfs")
-                    ini_set(game / "portworld.ini", "romfs", "romfs")
-                elif args.romfs == "copy" and romfs_src.is_file():
-                    nup = Nup(romfs_src)
-                    nup.extract("romfs", romfs, lambda d, t: emit("progress", d, t))
-                    remove_stale(romfs, romfs_src, set(nup.files("romfs")), version.name)
-                    ini_set(game / "portworld.ini", "romfs", "romfs")
+                    ini_set(game / "mkw.ini", "romfs", "romfs")
                 elif args.romfs == "copy":
                     previous = state.get("romfs_copy_in_progress", state["done"].get("romfs", key))
                     verify_existing = previous != key
                     # An interrupted version switch can leave files from both versions. Persist that before
                     # writing any files so even a switch back checks their bytes instead of skipping the copy.
+                    # A .nup too: 1.9.0's over a folder of 1.8.0 kept the files that changed with the same size
+                    # (#1077, the game crashed at start reading address 0x150).
                     state["romfs_copy_in_progress"] = None if verify_existing else key
                     state["done"].pop("romfs", None)
                     save_state(game, state)
-                    copy_tree(romfs_src, romfs, version.romfs_files, version.name, verify_existing=verify_existing)
-                    ini_set(game / "portworld.ini", "romfs", "romfs")
+                    if romfs_src.is_file():
+                        nup = Nup(romfs_src)
+                        nup.extract("romfs", romfs, lambda d, t: emit("progress", d, t),
+                                    verify_existing=verify_existing)
+                        remove_stale(romfs, romfs_src, set(nup.files("romfs")), version.name)
+                    else:
+                        copy_tree(romfs_src, romfs, version.romfs_files, version.name, verify_existing=verify_existing)
+                    ini_set(game / "mkw.ini", "romfs", "romfs")
                     del state["romfs_copy_in_progress"]
                 else:
-                    ini_set(game / "portworld.ini", "romfs", str(romfs_src))
+                    ini_set(game / "mkw.ini", "romfs", str(romfs_src))
             elif step == "generate":
                 generate(game / "exefs", work, gen_jobs, version, image)
             elif step == "compile":
                 try:
                     compile_game(game, game / "exefs", work, cc, args.target, jobs, dest)
-                except DamagedSource as e:  # once: a second damaged write is the disk or the memory, not chance
-                    print(f"{e}: generating again", file=sys.stderr)
+                except DamagedSource as e:
+                    # Once, with a quarter of the jobs: the damage moved to another file on a second try with 16 jobs
+                    # (main_0107.c, then main_0304.c) and went away with --jobs 4 (Discord help, 22/11/2026; #434)
+                    retry_gen, retry_jobs = max(1, gen_jobs // 4), max(1, jobs // 4)
+                    print(f"{e}: generating again with {retry_gen} jobs, compiling with {retry_jobs}", file=sys.stderr)
                     emit("step", "generate")
-                    generate(game / "exefs", work, gen_jobs, version, image)
+                    generate(game / "exefs", work, retry_gen, version, image)
                     emit("step", "compile")
-                    compile_game(game, game / "exefs", work, cc, args.target, jobs, dest)
+                    compile_game(game, game / "exefs", work, cc, args.target, retry_jobs, dest)
             elif step == "shaders":
                 beside.join(show=True)
             elif step == "warm":
@@ -515,8 +635,9 @@ def main() -> None:
                 warm(game, work, runtime, dest if args.next else None)
             elif step == "cleanup":
                 clear_work(work)
-                # the languages the game does not ship (ca, gl, eu, tr), from this version's translations (the step runs
-                # at every setup, so an update brings its new texts); about a second, ~25 s the first time Turkish composes its fonts
+                # the languages the game does not ship (ca, gl, eu, tr, vi, uk, id, ar, hi), from this version's
+                # translations (the step runs at every setup, so an update brings its new texts); about a second, ~25 s
+                # the first time Turkish, Vietnamese, Ukrainian, Arabic and Hindi compose their fonts
                 game_texts.build_all(game, loose_romfs(runtime, romfs, work, "Mals", "Font"))
                 # Settings > Hacks > Straight to waits for the game's phases, named by this table (seqnodes.py); a
                 # setup without it left every press of it unfired. About a second, at every setup as above.
@@ -529,18 +650,22 @@ def main() -> None:
             save_state(dest, state)
             cpu = children_cpu() - c_step  # the CPU of its tools: whether a step leaves cores idle (H1, build/updates)
             print(f"time: {step} {time.monotonic() - t_step:.1f} s, cpu {cpu:.1f} s", file=sys.stderr)
-        for b in (seeding, removing, tidying):
+        for b in (seeding, removing, tidying, mappings):
             if b:
                 b.join()
         print(f"time: setup {time.monotonic() - t_all:.1f} s", file=sys.stderr)
         if args.next:  # finished: the next start of the new version moves it into place (nextsetup.promote)
             state["port"], state["ready"] = args.port, True
             save_state(dest, state)
+        if args.recomplauncher:
+            ready.touch()
         emit("done")
     except Failed as e:
         print(f"time: {step} failed after {time.monotonic() - t_step:.1f} s", file=sys.stderr)
         print(f"failed: {e}", file=sys.stderr)
         emit("error", e.code, e.detail)
+        if args.recomplauncher:
+            print(recomplauncher_failure(e.code, str(e)))
         sys.exit(1)
     except OSError as e:
         emit("error", "io", e)
@@ -548,4 +673,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")  # the launcher reads its event pipe as UTF-8
     main()

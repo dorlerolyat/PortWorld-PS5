@@ -1,8 +1,8 @@
-// PW_DUMP=<frame>: a frame dump for the Vulkan back end, which RenderDoc cannot capture (it hides
+// MKW_DUMP=<frame>: a frame dump for the Vulkan back end, which RenderDoc cannot capture (it hides
 // VK_EXT_external_memory_host). Between presents frame-1 and frame, the replay's command buffers also copy, after each
 // render pass, its colour and depth targets and, after each dispatch, the storage images it writes into host buffers;
 // the completion thread turns them into 8-bit PNGs once the submission is done. 3D textures (LUTs, volumes) sampled or
-// written in the frame are copied once each, slices side by side. Files in PW_DUMP_DIR (default "dump"):
+// written in the frame are copied once each, slices side by side. Files in MKW_DUMP_DIR (default "dump"):
 //   pass_<seq>_t<i>_<w>x<h>_<vkformat>_<name>.png   colour target i (td: depth; img<slot>: storage image; lut<id>: 3D;
 //                                                    a BC target drawn through a block view: its blocks as that view)
 //   ..._tm.png                                       float formats: x/(1+x) of the same image (the plain one clamps)
@@ -12,22 +12,24 @@
 //   stats.txt    per render pass: pipeline statistics (input primitives, VS invocations, clipping in/out, FS invocations)
 // Sampled 8-bit 2D textures up to TEX2D_CAP texels are copied once each as pass_<seq>_tex<id>_... at the end of the pass
 // that samples them; texture lines carry the storage address, mirror state, upload count and the image's and slot's
-// swizzle. Copies and texture clears are logged as "copy/clear after pass N". PW_DUMP_LOG=<from> also logs the
-// frames from..frame-1 to passes.txt, with PNGs only of targets up to 64K texels. PW_DUMP_BUF=<addr>:<size>[:...]
+// swizzle. Copies and texture clears are logged as "copy/clear after pass N". MKW_DUMP_LOG=<from> also logs the
+// frames from..frame-1 to passes.txt, with PNGs only of targets up to 64K texels. MKW_DUMP_BUF=<addr>:<size>[:...]
 // snapshots one GPU buffer range after every logged pass (buf_<pass>.bin and bufs.txt, see buf_snap).
 // PNGs are opaque (alpha dropped). Integer formats are scaled by the image maximum, depth by its min..max range, SNORM
-// as x/2+1/2, UNORM and sRGB bytes written as stored. Caps: MAX_PASSES passes copied, PNG_CAP bytes of PNGs.
-// PW_DUMP_TEX=<id>|<w>x<h>[,...]: those texture slots, or 2D textures of that size, are copied where first sampled,
+// as x/2+1/2, UNORM and sRGB bytes written as stored. Caps: MAX_PASSES passes copied, PNG_CAP bytes of PNGs,
+// INFLIGHT_CAP bytes of copies waiting for their submission; a race frame needs both raised: MKW_DUMP_INFLIGHT_MIB=4096
+// MKW_DUMP_PNG_MIB=8192.
+// MKW_DUMP_TEX=<id>|<w>x<h>[,...]: those texture slots, or 2D textures of that size, are copied where first sampled,
 // whatever their format.
-// PW_DUMP_UBO=1: each listed pipeline also prints the first 32 vec4 (PW_DUMP_UBO_ROWS=from-to adds those rows, and
+// MKW_DUMP_UBO=1: each listed pipeline also prints the first 32 vec4 (MKW_DUMP_UBO_ROWS=from-to adds those rows, and
 // rows holding a NaN or an infinity are listed) of its user uniform blocks (c3 and up), read from
 // guest memory when the entry is listed. A block the submission rewrites with UpdateUniformBuffer shows its value from
 // before the submission (vk_draw_internal.h upd_note).
-// PW_DUMP_SKIP_RUNS=1: a render pass with the same targets as the render pass before it is logged but not copied
+// MKW_DUMP_SKIP_RUNS=1: a render pass with the same targets as the render pass before it is logged but not copied
 // (the terrain decals draw one pass each into the G-buffer and would use up both caps).
-// PW_DUMP_DRAWS: a copy of the first colour target after each draw of a run of passes (vk_dump_draws.c).
-// The parts: vk_dump_img.c (formats, image copies and PNGs), vk_dump_buf.c (PW_DUMP_BUF) and vk_dump_draws.c
-// (PW_DUMP_DRAWS), sharing vk_dump_internal.h.
+// MKW_DUMP_DRAWS: a copy of the first colour target after each draw of a run of passes (vk_dump_draws.c).
+// The parts: vk_dump_img.c (formats, image copies and PNGs), vk_dump_buf.c (MKW_DUMP_BUF) and vk_dump_draws.c
+// (MKW_DUMP_DRAWS), sharing vk_dump_internal.h.
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -43,7 +45,7 @@
 #include "vk_dump_internal.h"
 
 
-// The host buffers come from an allocator of their own: the runtime's has PW_GPU_MEM_LIMIT's heap limits, which a
+// The host buffers come from an allocator of their own: the runtime's has MKW_GPU_MEM_LIMIT's heap limits, which a
 // course already fills (run101-run102: every large target "host buffer allocation failed"), and a run without the
 // limit took the GPU's memory from the desktop too (run103: kwin's submissions failed). INFLIGHT_CAP bounds this one.
 static VmaAllocator dvma_;
@@ -74,18 +76,19 @@ void vk_dump_shutdown(void) {
 
 int vk_dump_armed;
 uint64_t dump_frame;
-static uint64_t log_from;   // PW_DUMP_LOG: first frame logged to passes.txt without images
+static uint64_t log_from;   // MKW_DUMP_LOG: first frame logged to passes.txt without images
 char dump_dir[400];
 FILE *images_f;
 FILE *passes_f;
 static int seq, finished, copied;      // copied: passes and dispatches of the dump frame whose images were copied
-static int skip_runs, dump_ubo;        // PW_DUMP_SKIP_RUNS, PW_DUMP_UBO
-static int luts_only;                  // PW_CTL "dump DIR lut": only the 3D volumes and small textures, no targets
-static uint32_t want_tex[16][2];       // PW_DUMP_TEX: slot id and 0, or width and height
+static int skip_runs, dump_ubo;        // MKW_DUMP_SKIP_RUNS, MKW_DUMP_UBO
+static int luts_only;                  // MKW_CTL "dump DIR lut": only the 3D volumes and small textures, no targets
+static uint32_t want_tex[16][2];       // MKW_DUMP_TEX: slot id and 0, or width and height
 static int nwant_tex;
 static uint64_t last_targets;          // targets_sig of the last render pass; 0 after a dispatch
 static const char *pass_skip;          // why the current pass copies nothing, or NULL
 volatile int64_t png_bytes, inflight;
+uint64_t inflight_cap = INFLIGHT_CAP, png_cap = PNG_CAP;
 PlatMutex img_lock = PLAT_MUTEX_INIT;
 PlatMutex rec_lock = PLAT_MUTEX_INIT;
 
@@ -115,7 +118,7 @@ __attribute__((format(printf, 2, 3))) static void sp(Str *b, const char *fmt, ..
 }
 
 // SPIR-V hash of a shader. The file is written the first time a logged pass names the shader, not on a hash looked up
-// only to decide whether the pass is the one PW_DUMP_DRAWS asked for.
+// only to decide whether the pass is the one MKW_DUMP_DRAWS asked for.
 uint64_t shader_hash(const GfxShader *s) {
     static struct { const GfxShader *s; uint64_t h; int wrote; } tab[1024];
     static int n;
@@ -163,7 +166,7 @@ static int nluts;
 static VkImage luts_done[MAX_LUTS];
 static int nluts_done;
 
-// wanted: PW_DUMP_TEX asked for it. The small sampled textures filled the MAX_LUTS slots before the HUD's glyph
+// wanted: MKW_DUMP_TEX asked for it. The small sampled textures filled the MAX_LUTS slots before the HUD's glyph
 // cache came up in its last passes (vis13, 01/11/2026): the last 16 slots are kept for wanted textures.
 static void queue_lut(const VkTexImage *t, int id, int wanted) {
     if (frame_now() != dump_frame) return;
@@ -220,6 +223,26 @@ static const char *wrap_name(int w) {
     return w >= 0 && w < 8 ? n[w] : "?";
 }
 
+// MKW_DUMP_UBO=2: each listed block's bytes once per address and size, to ubo.bin: address, size (64 bits each), bytes.
+static void ubo_bytes(uint64_t addr, uint64_t n) {
+    static struct { uint64_t addr, n; } seen[1 << 14];
+    static FILE *f;
+    if (!f) {
+        char path[600];
+        snprintf(path, sizeof path, "%s/ubo.bin", dump_dir);
+        if (!(f = fopen(path, "wb"))) return;
+    }
+    uint32_t k = (uint32_t)(addr * 0x9E3779B97F4A7C15ull >> 50);
+    for (int i = 0; i < 64; i++, k = (k + 1) & ((1 << 14) - 1)) {
+        if (seen[k].addr == addr && seen[k].n == n) return;
+        if (seen[k].addr) continue;
+        seen[k].addr = addr, seen[k].n = n;
+        uint64_t h[2] = {addr, n};
+        fwrite(h, sizeof h, 1, f), fwrite((const void *)(uintptr_t)addr, 1, n, f), fflush(f);
+        return;
+    }
+}
+
 static uint64_t handle_of(const VkExec *ex, int st, int slot, int img) {
     if (img) return slot >= 0 && slot < 32 ? ex->img[st][slot] : 0;
     return slot >= 0 && slot < 128 ? ex->tex[st][slot] : 0;
@@ -247,11 +270,12 @@ static void describe_bindings(Str *b, const VkExec *ex, const VkPipeInfo *info) 
             sp(b, "    %s ubo c%d addr %#llx size %#llx", stn[st], r->slot, (unsigned long long)u->addr, (unsigned long long)u->size);
             if (u->addr && vk_mem_resolve(u->addr, 1, &ms)) {
                 uint64_t n = u->size && u->size < ms.avail ? u->size : ms.avail;
+                if (dump_ubo > 1) ubo_bytes(u->addr, n);
                 const float *f = (const float *)(uintptr_t)u->addr;
                 for (uint64_t k = 0; k < 32 && (k + 1) * 16 <= n; k++)
                     sp(b, "%s[%llu] %g %g %g %g", k % 4 ? " " : "\n      ", (unsigned long long)k, f[4 * k], f[4 * k + 1],
                        f[4 * k + 2], f[4 * k + 3]);
-                const char *rows = cfg_get("PW_DUMP_UBO_ROWS");   // "from-to": those rows too
+                const char *rows = cfg_get("MKW_DUMP_UBO_ROWS");   // "from-to": those rows too
                 unsigned r0 = 0, r1 = 0;
                 if (rows && sscanf(rows, "%u-%u", &r0, &r1) == 2)
                     for (uint64_t k = r0; k <= r1 && (k + 1) * 16 <= n; k++)
@@ -351,8 +375,8 @@ static uint64_t bindings_hash(const VkExec *ex, const VkPipeInfo *info) {
     return h;
 }
 
-// PW_TRACE_UBO=<fs hash>[:<rows>] (diagnosis): every draw with that fragment shader appends its user uniform blocks
-// (c3 and up, the first <rows> vec4, 32 by default), read at record time, to PW_TRACE_UBO_OUT (ubo_trace.txt) as
+// MKW_TRACE_UBO=<fs hash>[:<rows>] (diagnosis): every draw with that fragment shader appends its user uniform blocks
+// (c3 and up, the first <rows> vec4, 32 by default), read at record time, to MKW_TRACE_UBO_OUT (ubo_trace.txt) as
 // "pass <frame>-<n>:" blocks in passes.txt's format, so tools/shaders/glsl_cpu.py runs the shader on them. Catches a
 // pass whose frame changes from run to run (the colour-grading LUT's last write fell anywhere in frames 230-252).
 static uint64_t tu_fs;
@@ -430,15 +454,15 @@ out:
 static void target_line(VkExec *ex, const VkExecTarget *t, const char *tag, int n) {
     char fn[16], name[160];
     if (!t->image) {
-        fprintf(passes_f, "  %s: nvn %#x target %d %ux%u: not renderable, left out\n", tag, t->tex.d.format,
-                t->tex.d.target, t->tex.d.width, t->tex.d.height);
+        fprintf(passes_f, "  %s: nvn %#x target %d %ux%u: not renderable, left out\n", tag, t->tex->d.format,
+                t->tex->d.target, t->tex->d.width, t->tex->d.height);
         return;
     }
     snprintf(name, sizeof name, "pass_%04d_%s_%ux%u_%d_%s", n, tag, t->width, t->height, (int)t->format,
              fmt_name(t->format, fn));
     // a block view: the plane's blocks, read as the view format (one texel per block)
-    uint32_t tw = t->tex.d.width >> t->level ? t->tex.d.width >> t->level : 1;
-    uint32_t th = t->tex.d.height >> t->level ? t->tex.d.height >> t->level : 1;
+    uint32_t tw = t->tex->d.width >> t->level ? t->tex->d.width >> t->level : 1;
+    uint32_t th = t->tex->d.height >> t->level ? t->tex->d.height >> t->level : 1;
     (void)n;
     const char *why = pass_skip ? pass_skip : t->samples > 1 ? "multisampled" :
                       t->blocks ? copy_region(ex, t->image, t->format, t->aspect, t->level, t->is3d ? 0 : t->base_layer,
@@ -448,7 +472,7 @@ static void target_line(VkExec *ex, const VkExecTarget *t, const char *tag, int 
                       copy_out(ex, t->image, t->format, t->aspect, t->level, t->base_layer, t->width, t->height, 1, name);
     fprintf(passes_f, "  %s: nvn %#x %s(%d) %ux%u level %u layers %u+%u samples %u addr %#llx image %p -> %s.png%s%s\n",
             tag, t->nvn_format, fmt_name(t->format, fn), (int)t->format, t->width, t->height, t->level, t->base_layer,
-            t->layers, t->samples, (unsigned long long)(uintptr_t)t->tex.mem, (void *)t->image, name,
+            t->layers, t->samples, (unsigned long long)(uintptr_t)t->tex->mem, (void *)t->image, name,
             why ? " skipped: " : "", why ? why : "");
 }
 
@@ -539,12 +563,12 @@ void vk_dump_pass_end(VkExec *ex) {
     fprintf(passes_f, "pass %04d: render pass, draws %d, area %ux%u layers %u, fence %llu, frame %llu\n", n, pass_draws,
             ex->pass_w, ex->pass_h, ex->pass_layers, (unsigned long long)ex->fence, (unsigned long long)frame_now());
     for (int i = 0; i < 8; i++) {
-        if (!ex->color[i].has_tex) continue;
+        if (!ex->color[i].tex) continue;
         char tag[8];
         snprintf(tag, sizeof tag, "t%d", i);
         target_line(ex, &ex->color[i], tag, n);
     }
-    if (ex->depth.has_tex) target_line(ex, &ex->depth, "td", n);
+    if (ex->depth.tex) target_line(ex, &ex->depth, "td", n);
     for (int i = 0; i < nents; i++) {
         fprintf(passes_f, "  pipe %d (draws %d): %s", i, ents[i].draws, ents[i].text);
         free(ents[i].text);
@@ -563,13 +587,13 @@ out:
     plat_mutex_unlock(&rec_lock);
 }
 
-// PW_TRACE_3D=1 (diagnosis): the first dispatch that writes each 3D storage image is logged with its frame, size,
+// MKW_TRACE_3D=1 (diagnosis): the first dispatch that writes each 3D storage image is logged with its frame, size,
 // shader and caller (the race's colour-grading LUT is written in some earlier frame, not in the one dumped).
 void vk_trace_3d_writes(VkExec *ex, const GfxShader *cs, const VkPipeInfo *info, const p_dispatch *d) {
     static int on = -1;
     static VkImage seen[256];
     static int nseen;
-    if (on < 0) on = cfg_get("PW_TRACE_3D") && atoi(cfg_get("PW_TRACE_3D"));
+    if (on < 0) on = cfg_get("MKW_TRACE_3D") && atoi(cfg_get("MKW_TRACE_3D"));
     if (!on) return;
     for (uint32_t i = 0; i < info->n_bindings; i++) {
         const VkPipeBinding *bd = &info->bindings[i];
@@ -705,7 +729,7 @@ static void open_dir(const char *d) {
     if (!passes_f || !images_f) rt_fatal("vk_dump: cannot write to %s", dump_dir);
 }
 
-// PW_CTL (ctl.c): dumps the next frame into d (ubo: PW_DUMP_UBO; luts: only the sampled 3D volumes and small
+// MKW_CTL (ctl.c): dumps the next frame into d (ubo: MKW_DUMP_UBO; luts: only the sampled 3D volumes and small
 // textures, a few MB instead of hundreds). 0 while an earlier dump is not written yet.
 int vk_dump_rearm(const char *d, int ubo, int luts, int log_n) {
     plat_mutex_lock(&rec_lock);
@@ -726,32 +750,41 @@ int vk_dump_rearm(const char *d, int ubo, int luts, int log_n) {
 }
 
 void vk_dump_init(void) {
-    const char *tu = cfg_get("PW_TRACE_UBO");
+    const char *tu = cfg_get("MKW_TRACE_UBO");
     if (tu && sscanf(tu, "%llx:%u", (unsigned long long *)&tu_fs, &tu_rows) >= 1) {
-        const char *o = cfg_get("PW_TRACE_UBO_OUT");
+        const char *o = cfg_get("MKW_TRACE_UBO_OUT");
         if (!(tu_f = fopen(o && *o ? o : "ubo_trace.txt", "w"))) rt_fatal("ubo trace: cannot write %s", o && *o ? o : "ubo_trace.txt");
         vk_dump_armed = 1;
         rt_log("ubo trace: fs %016llx, %u rows of each block, to %s", (unsigned long long)tu_fs, tu_rows, o && *o ? o : "ubo_trace.txt");
     }
-    const char *wt = cfg_get("PW_DUMP_TEX");   // read without PW_DUMP too: PW_CTL dumps use it
+    const char *wt = cfg_get("MKW_DUMP_TEX");   // read without MKW_DUMP too: MKW_CTL dumps use it
     for (char *q = (char *)wt; q && *q && nwant_tex < 16; q += *q == ',') {
         uint32_t *w = want_tex[nwant_tex++];
         w[0] = (uint32_t)strtoul(q, &q, 10);
         w[1] = *q == 'x' ? (uint32_t)strtoul(q + 1, &q, 10) : 0;
     }
+    // MKW_DUMP_INFLIGHT_MIB=<MiB> and MKW_DUMP_PNG_MIB=<MiB> (diagnosis): the host memory a dump's copies may hold
+    // until their submission ends, and the PNG bytes of one dump. A race frame sends nearly all its passes in one
+    // submission: at 1 GiB in flight its last 46 passes, the post-process and the output among them, were "skipped: too
+    // many copies in flight", and with that raised the 2 GiB of PNGs cut the last 22 (19/11/2026, 1.8.0 at 2560x1440,
+    // the countdown of Mario Bros. Circuit; 4096 and 8192 dumped all 273). Read here, as MKW_DUMP_TEX, since MKW_CTL
+    // dumps return before MKW_DUMP below.
+    const char *im = cfg_get("MKW_DUMP_INFLIGHT_MIB"), *pm = cfg_get("MKW_DUMP_PNG_MIB");
+    if (im && *im && strtoull(im, NULL, 10)) inflight_cap = strtoull(im, NULL, 10) << 20;
+    if (pm && *pm && strtoull(pm, NULL, 10)) png_cap = strtoull(pm, NULL, 10) << 20;
     draws_init();
-    const char *e = cfg_get("PW_DUMP");
+    const char *e = cfg_get("MKW_DUMP");
     if (!e || !*e || !(dump_frame = strtoull(e, NULL, 10))) return;
-    const char *lf = cfg_get("PW_DUMP_LOG");
+    const char *lf = cfg_get("MKW_DUMP_LOG");
     if (lf && *lf) log_from = strtoull(lf, NULL, 10);
-    const char *sr = cfg_get("PW_DUMP_SKIP_RUNS");
+    const char *sr = cfg_get("MKW_DUMP_SKIP_RUNS");
     skip_runs = sr && *sr && *sr != '0';
-    const char *du = cfg_get("PW_DUMP_UBO");
-    dump_ubo = du && *du && *du != '0';
-    const char *d = cfg_get("PW_DUMP_DIR");
+    const char *du = cfg_get("MKW_DUMP_UBO");
+    dump_ubo = du ? atoi(du) : 0;
+    const char *d = cfg_get("MKW_DUMP_DIR");
     open_dir(d && *d ? d : "dump");
     char path[600];
-    const char *bf = cfg_get("PW_DUMP_BUF");
+    const char *bf = cfg_get("MKW_DUMP_BUF");
     if (bf && *bf) {
         char *q;
         bd_addr = strtoull(bf, &q, 0);

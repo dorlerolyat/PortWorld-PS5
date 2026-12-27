@@ -4,7 +4,7 @@ Why: the game's shaders are a closed set (BNSH inside .bfsha, and agl .sharcb pa
 of time, never discovered in play. Layout as in NVN1 (BNSH variations -> program -> stage records at +0x08 vs, +0x10
 tcs, +0x18 tes, +0x20 gs, +0x28 ps, +0x30 cs); NVN2 changed the control section (0xd8 bytes, same 0x98761234 magic)
 and the code: graphics stages start with a 0x80-byte program header (SPH), compute stages are bare SASS SM86.
-BNSH walk (MIT).
+BNSH walk adapted from totk-pc-recomp tools/shader_census.py @ c3b9a4e (MIT).
 
 Usage: uv run tools/shaders/extract.py [--romfs DIR|FILE.nup] [--out build/shaders] [--everything]
 Writes <sha1>.ctl and <sha1>.code per stage and index.csv (sha1, stage, code bytes, source file, program index),
@@ -27,7 +27,7 @@ from compression import zstd
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_ROMFS = Path(os.environ.get("PW_GAME", "game")) / "romfs"
+DEFAULT_ROMFS = Path(os.environ.get("MKW_GAME", "game")) / "romfs"
 CONTROL_MAGIC = b"\x34\x12\x76\x98"
 CONTROL_SIZE = 0xD8
 SPH_SIZE = 0x80
@@ -40,9 +40,17 @@ def constants(ctl: bytes, blob: bytes) -> bytes:
     """The program's c[1] bytes from its untrimmed code blob; b'' without them."""
     size, off = struct.unpack_from("<2I", ctl, C1_AT)
     return blob[off : off + size] if size and off + size <= len(blob) else b""
+
+
+def mesh_primitive_header(ctl: bytes, blob: bytes) -> bytes:
+    """The passthrough GS header describing per-primitive mesh outputs, beyond the mesh SASS."""
+    off = struct.unpack_from("<I", ctl, 0x64)[0] if ctl[0x56] == 7 else 0
+    return blob[off : off + SPH_SIZE] if off and off + SPH_SIZE <= len(blob) else b""
+
+
 SLOT_STAGES = {0x08: "vs", 0x10: "tcs", 0x18: "tes", 0x20: "gs", 0x28: "ps", 0x30: "cs"}
 # Type 3 is TES on Maxwell; MKW has no tessellation and its 12 type-3 programs match the 12 task/mesh programs
-# other translators could not lower, so it is named apart until the SPH fields are read.
+# eden-nx2 could not lower (NX2_NOTES.md row 88), so it is named apart until the SPH fields are read.
 SPH_STAGES = {1: "vs", 2: "tcs", 3: "tes?", 4: "gs", 5: "ps"}
 
 
@@ -93,7 +101,7 @@ def bahs_variations(data: bytes, entries: set[int]) -> dict[int, str]:
     0 vertex / 1 fragment / 3 compute, two u32, the 16-byte entry sharcb_stages reads) right before a program array
     (u32 byte size, u32 count, then per program: u32 record size, u32 name length, u32 stage mask, u32 index of its
     first binary, name, macros). A program's binaries run up to the next program's first; its n-th vertex and n-th
-    fragment binary are one variation. Layout (MIT).
+    fragment binary are one variation. Layout from nxnative dm/gfx/tools/shader_split.py bahs_variations @ e4b0d9b (MIT).
     Without it the census paired none of the 136 program pairs of agl packages a run drew (17/11/2026)."""
     if not entries:
         return {}
@@ -295,7 +303,7 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=ROOT / "build/shaders")
     ap.add_argument("--shader-dir", action="store_true", help="only romfs/Shader (~10 s instead of ~2 min)")
     ap.add_argument("--everything", action="store_true", help=f"every RomFS file, not only {', '.join(SHADER_DIRS)}")
-    ap.add_argument("--exefs", type=Path, default=Path(os.environ.get("PW_GAME", "game")) / "exefs")
+    ap.add_argument("--exefs", type=Path, default=Path(os.environ.get("MKW_GAME", "game")) / "exefs")
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     rows, seen, stages, pairs = [], set(), Counter(), set()
@@ -318,9 +326,10 @@ def main() -> None:
         for index, slot_stage, ctl, code in found:
             stage = sph_stage(code) or slot_stage or "cs"
             c1 = constants(ctl, code)
+            gsph = mesh_primitive_header(ctl, code)
             code = trim(code, stage)
             key = hashlib.sha1(ctl + code).hexdigest()
-            if data[:4] == b"NDSR":  # a vertex record is followed by its pixel record
+            if data[:4] == b"NDSR":  # a vertex record is followed by its pixel record (nxnative ndsr_shaders)
                 last_vs = index if stage == "vs" else last_vs
                 index = last_vs
             if stage in ("vs", "ps") and index is not None:
@@ -334,7 +343,7 @@ def main() -> None:
             stages[stage] += 1
             # named by content: a file an earlier run left is already this program (the setup keeps the folder
             # between updates, tools/prepare/prepare.py clear_work)
-            for ext, data_ in (("ctl", ctl), ("code", code), ("c1", c1)):
+            for ext, data_ in (("ctl", ctl), ("code", code), ("c1", c1), ("gsph", gsph)):
                 p = args.out / f"{key}.{ext}"
                 if data_ and not (p.is_file() and p.stat().st_size == len(data_)):
                     p.write_bytes(data_)

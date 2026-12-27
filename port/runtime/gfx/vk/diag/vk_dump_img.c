@@ -249,7 +249,7 @@ static void job_done(void *arg) {
 
 // Records the copy of one subresource into a host buffer and queues its PNGs. Returns NULL, or why it was skipped.
 // The buffer is w x h x d texels of vf; the image region is `ext` image texels from off (differs for the blocks of a
-// BC image read as an uncompressed format of the block size, a 3D slice, and a draw snapshot's PW_DUMP_DRAWS_RECT).
+// BC image read as an uncompressed format of the block size, a 3D slice, and a draw snapshot's MKW_DUMP_DRAWS_RECT).
 const char *copy_region(VkExec *ex, VkImage image, VkFormat vf, VkImageAspectFlags aspect, uint32_t level,
                                uint32_t layer, VkOffset3D off, VkExtent3D ext, uint32_t w, uint32_t h, uint32_t d,
                                const char *name) {
@@ -261,8 +261,8 @@ const char *copy_region(VkExec *ex, VkImage image, VkFormat vf, VkImageAspectFla
     else if (aspect != VK_IMAGE_ASPECT_COLOR_BIT) return "stencil only";
     uint64_t bytes = (uint64_t)w * h * d * f->bytes;
     uint64_t est = ((uint64_t)h * (1 + 4ull * w * d) + 128) * (mode_of(f) == M_FLOAT ? 2 : 1);
-    if ((uint64_t)png_bytes + est > PNG_CAP) return "PNG cap reached";
-    if ((uint64_t)inflight + bytes > INFLIGHT_CAP) return "too many copies in flight";
+    if ((uint64_t)png_bytes + est > png_cap) return "PNG cap reached";
+    if ((uint64_t)inflight + bytes > inflight_cap) return "too many copies in flight";
     Job *j = calloc(1, sizeof *j);
     if (!j) rt_fatal("vk_dump: out of memory");
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes,

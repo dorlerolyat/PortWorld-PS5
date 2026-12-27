@@ -1,5 +1,5 @@
-// Copyright (c) 2026 Valiantsin Dzerakh. MIT License.
-// The game code's fma for an x86-64-v2 build (tools/prepare/gamecode.py, PW_SETUP_CPU=v2).
+// From totk-pc-recomp runtime/fma.c (MIT, Copyright (c) 2026 Valiantsin Dzerakh), commit 34b4fae, unchanged below this
+// header: the game code's fma for an x86-64-v2 build (tools/prepare/gamecode.py, MKW_SETUP_CPU=v2).
 
 // Correctly rounded fma/fmaf for x86-64 builds without FMA3: the -march=x86-64-v2 build (docs/building.md).
 //
@@ -8,7 +8,7 @@
 // without FMA3 the UCRT's software fallback is documented as rounding incorrectly by up to half an ulp, while the FP
 // lowering needs the single rounding the ARM instruction gives. This file supplies it.
 //
-// Copyright (c) 2005-2020 Rich Felker and contributors. MIT License.
+// Adapted from musl src/math/fma.c and src/math/fmaf.c (MIT, Copyright (c) 2005-2020 Rich Felker and contributors).
 // The result is rounded in the MXCSR rounding mode the caller set (simd.h simd_rm_enter), and MXCSR FTZ and DAZ are
 // honoured as the hardware FMA would, so runtime/simd.h's fast paths keep their assumptions: denormal inputs read as
 // zero and denormal results as zero under FPCR.FZ, without a trip through the slow path.
@@ -98,7 +98,7 @@ static void fma_mul(uint64_t *hi, uint64_t *lo, uint64_t x, uint64_t y) {
     *hi = t3 + (t2 >> 32) + (t1 > *lo);
 }
 
-// scalbn (Copyright (c) 2005-2020 Rich Felker and contributors, MIT License): the fma's final scaling, kept here so the result does not depend on the
+// scalbn from musl src/math/scalbn.c (MIT): the fma's final scaling, kept here so the result does not depend on the
 // C runtime's version. Its multiplications honour MXCSR like any other host FP operation.
 static double fma_scalbn(double x, int n) {
     union { double f; uint64_t i; } u;

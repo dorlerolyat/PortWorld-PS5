@@ -1,9 +1,12 @@
 // The look the in-game menu (ui/menu/menu.cpp) and the start screen (ui/launcher/launcher.cpp) share, split from menu.cpp. The colours
-// are Copyright (c) 2026 Revivedx and the Savage Wind Recomp contributors. Copyright (c) 2026 Peiikai. MIT License.
+// follow SavageWindRecomp's runtime/ui/menu.mm (https://github.com/Revivedx/SavageWindRecomp @
+// 575ad88e02f9a89a9a885d90039d48af33c982f4, MIT, Copyright (c) 2026 Revivedx and the Savage Wind Recomp contributors,
+// Copyright (c) 2026 Peiikai).
 #include <stdlib.h>
 #include <string.h>
 
 #include "ui/menu/menu_look.h"
+#include "ui/menu/ui_bidi.h"
 
 extern "C" {
 #include "platform/platform.h"
@@ -19,72 +22,83 @@ void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static const unsigned char roboto_ttf[] = {
 #if defined(__has_embed)
 #embed "../fonts/Roboto-Medium.ttf"
-#else   // (ps5) clang 18 has no #embed: tools/build/build.py writes the bytes into roboto_ttf.inc
+#else
 #include "roboto_ttf.inc"
+#endif
+};
+// Noto Sans Arabic Medium (SIL OFL 1.1, ui/fonts/LICENSE-NotoSansArabic.txt), cut to the joined letters the Arabic
+// catalog is written with (tools/i18n/arabic_font.py); merged into every atlas, as the language lists name Arabic in
+// its own script.
+static const unsigned char arabic_ttf[] = {
+#if defined(__has_embed)
+#embed "../fonts/NotoSansArabic-Medium.ttf"
+#else
+#include "arabic_ttf.inc"
+#endif
+};
+// Hindi's syllables, each one glyph at a private-use code point, drawn from Noto Sans Devanagari Medium (SIL OFL 1.1,
+// ui/fonts/LICENSE-NotoSansDevanagari.txt) by tools/i18n/devanagari_font.py: ImGui cannot shape Devanagari, so the
+// Hindi catalog is written with them (tools/i18n/devanagari.py). Merged into every atlas, as the language lists name
+// Hindi in its own script.
+static const unsigned char devanagari_ttf[] = {
+#if defined(__has_embed)
+#embed "../fonts/NotoSansDevanagari-Syllables-Medium.ttf"
+#else
+#include "devanagari_ttf.inc"
 #endif
 };
 #pragma clang diagnostic pop
 static_assert(sizeof roboto_ttf > 100000, "Roboto-Medium.ttf not embedded");
+static_assert(sizeof arabic_ttf > 10000, "NotoSansArabic-Medium.ttf not embedded");
+static_assert(sizeof devanagari_ttf > 10000, "NotoSansDevanagari-Syllables-Medium.ttf not embedded");
+static const ImWchar kDevanagariRanges[] = {0xF100, 0xF7FF, 0};
+static const ImWchar kArabicRanges[] = {0x060C, 0x060C, 0x061B, 0x061B, 0x061F, 0x061F, 0x0640, 0x0640,
+                                        0x066A, 0x066A, 0xFE70, 0xFEFC, 0};
+
+// Arabic and Hindi merged into the font just added (the atlas does not own the embedded data). Noto Sans Arabic's em
+// holds its tall ascenders and deep tails, so at Roboto's size its letters looked a third smaller than the Latin beside
+// them: drawn 1.3 times larger, lowered by the ascent that adds. Devanagari likewise, 1.15 times larger.
+static void add_scripts(ImFontAtlas *fa, float px) {
+    ImFontConfig mc;
+    mc.MergeMode = true;
+    mc.FontDataOwnedByAtlas = false;
+    mc.GlyphOffset.y = 0.12f * px;
+    fa->AddFontFromMemoryTTF((void *)arabic_ttf, (int)sizeof arabic_ttf, 1.3f * px, &mc, kArabicRanges);
+    fa->AddFontFromMemoryTTF((void *)devanagari_ttf, (int)sizeof devanagari_ttf, 1.15f * px, &mc, kDevanagariRanges);
+}
 
 extern "C" const unsigned char *menu_look_font_data(void) { return roboto_ttf; }   // ui/glyphs/glyphs.c
 
 float menu_look_scale(uint32_t h) { return (h >= 720 ? h : 720) / 1080.0f; }
 
-// Port World's own look (18/11/2026: original, orange, in the spirit of a console menu but not a copy of
-// one nor recognisable as an earlier port's): deep slate panels, orange accents, pill tabs, round corners.
+// SavageWindRecomp's colours: dark green panels, gold accents.
 void menu_look_style(ImGuiStyle &s) {
     ImGui::StyleColorsDark(&s);
-    // flat, like a console's system settings (the maintainer's example, 18/11/2026): small corners, see-through panel
-    s.WindowRounding = 10; s.FrameRounding = 6; s.GrabRounding = 6; s.TabRounding = 6; s.ChildRounding = 6;
-    s.WindowPadding = ImVec2(32, 22); s.FramePadding = ImVec2(16, 9); s.ItemSpacing = ImVec2(14, 12);
-    s.WindowBorderSize = 1; s.ScrollbarSize = 14; s.ScrollbarRounding = 10; s.TabBarBorderSize = 0;
+    s.WindowRounding = 14; s.FrameRounding = 8; s.GrabRounding = 8; s.TabRounding = 8; s.ChildRounding = 10;
+    s.WindowPadding = ImVec2(28, 22); s.FramePadding = ImVec2(14, 8); s.ItemSpacing = ImVec2(14, 12);
+    s.WindowBorderSize = 0; s.ScrollbarSize = 18;
     ImVec4 *c = s.Colors;
-    const ImVec4 orange(PW_ORANGE_R, PW_ORANGE_G, PW_ORANGE_B, 1), orange_dim(0.55f, 0.27f, 0.08f, 1);
-    c[ImGuiCol_WindowBg] = ImVec4(0.085f, 0.085f, 0.095f, 0.80f);   // see-through: the game shows behind
-    c[ImGuiCol_Border] = ImVec4(1, 1, 1, 0.07f);
+    ImVec4 gold(0.93f, 0.76f, 0.33f, 1), green(0.15f, 0.36f, 0.25f, 1);
+    c[ImGuiCol_WindowBg] = ImVec4(0.06f, 0.09f, 0.08f, 0.94f);
     c[ImGuiCol_ChildBg] = ImVec4(0, 0, 0, 0);
-    c[ImGuiCol_PopupBg] = ImVec4(0.09f, 0.095f, 0.11f, 0.98f);
-    c[ImGuiCol_Text] = ImVec4(0.97f, 0.95f, 0.92f, 1);
-    c[ImGuiCol_TextDisabled] = ImVec4(0.60f, 0.60f, 0.64f, 1);
-    c[ImGuiCol_FrameBg] = ImVec4(0.13f, 0.135f, 0.155f, 1);
-    c[ImGuiCol_FrameBgHovered] = ImVec4(0.20f, 0.15f, 0.12f, 1);
-    c[ImGuiCol_FrameBgActive] = orange_dim;
-    c[ImGuiCol_Button] = ImVec4(0.16f, 0.165f, 0.19f, 1);
-    c[ImGuiCol_ButtonHovered] = orange_dim;
-    c[ImGuiCol_ButtonActive] = orange;
-    c[ImGuiCol_Header] = ImVec4(0.20f, 0.15f, 0.12f, 1);
-    c[ImGuiCol_HeaderHovered] = orange_dim;
-    c[ImGuiCol_HeaderActive] = orange;
-    c[ImGuiCol_CheckMark] = orange;
-    c[ImGuiCol_SliderGrab] = orange;
-    c[ImGuiCol_SliderGrabActive] = ImVec4(1.0f, 0.66f, 0.35f, 1);
-    c[ImGuiCol_Tab] = ImVec4(0, 0, 0, 0);
-    c[ImGuiCol_TabHovered] = orange_dim;
-    c[ImGuiCol_TabSelected] = orange;
-    c[ImGuiCol_TabSelectedOverline] = ImVec4(0, 0, 0, 0);
-    c[ImGuiCol_TabDimmedSelected] = orange_dim;
-    c[ImGuiCol_NavCursor] = orange;
-    c[ImGuiCol_Separator] = ImVec4(1, 1, 1, 0.08f);
-    c[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0);
-    c[ImGuiCol_ScrollbarGrab] = ImVec4(1, 1, 1, 0.14f);
-    c[ImGuiCol_ScrollbarGrabHovered] = orange_dim;
-    c[ImGuiCol_ScrollbarGrabActive] = orange;
+    c[ImGuiCol_Text] = ImVec4(0.96f, 0.94f, 0.88f, 1);
+    c[ImGuiCol_TextDisabled] = ImVec4(0.62f, 0.64f, 0.58f, 1);
+    c[ImGuiCol_Button] = ImVec4(0.14f, 0.22f, 0.18f, 1);
+    c[ImGuiCol_ButtonHovered] = green;
+    c[ImGuiCol_ButtonActive] = ImVec4(0.21f, 0.50f, 0.34f, 1);
+    c[ImGuiCol_Tab] = ImVec4(0.12f, 0.18f, 0.15f, 1);
+    c[ImGuiCol_TabHovered] = green;
+    c[ImGuiCol_TabSelected] = ImVec4(0.21f, 0.44f, 0.31f, 1);
+    c[ImGuiCol_TabSelectedOverline] = gold;
+    c[ImGuiCol_NavCursor] = gold;
+    c[ImGuiCol_Separator] = ImVec4(0.30f, 0.36f, 0.30f, 1);
 }
 
-// The backdrop behind the menu: the game dimmed under a slate veil that darkens downwards, with a warm orange glow from
-// the top right corner (a blurred, lit backdrop, drawn here without a picture).
-void menu_look_backdrop(ImDrawList *dl, float w, float h) {
-    dl->AddRectFilledMultiColor(ImVec2(0, 0), ImVec2(w, h), IM_COL32(14, 15, 19, 110), IM_COL32(14, 15, 19, 110),
-                                IM_COL32(8, 8, 11, 160), IM_COL32(8, 8, 11, 160));
-    const float r = (w > h ? w : h) * 0.75f;
-    for (int i = 18; i > 0; i--)   // concentric discs of low alpha: a soft glow
-        dl->AddCircleFilled(ImVec2(w * 0.92f, h * 0.02f), r * i / 18.0f, IM_COL32(255, 122, 26, 5), 64);
-}
-
-// Roboto Medium (Latin with Latin Extended-A for Polish, Turkish and Catalan, Cyrillic, dashes and quotes) at 26 px
+// Roboto Medium (Latin with Latin Extended-A for Polish, Turkish and Catalan, Vietnamese's horned O and U and its
+// letters of Latin Extended Additional, Cyrillic, dashes and quotes) at 26 px
 // per 1080 lines, with the glyphs of the Japanese, Korean and Chinese language names merged in from a system font when
 // there is one (each language is named in its own script).
-static const ImWchar kRanges[] = {0x0020, 0x017F, 0x0400, 0x052F, 0x2010, 0x2027, 0};
+static const ImWchar kRanges[] = {0x0020, 0x017F, 0x01A0, 0x01B0, 0x0400, 0x052F, 0x1EA0, 0x1EF9, 0x2010, 0x2027, 0};
 static const struct { const char *lang; UiTextId name; } kCjk[] = {
     {"ja", UI_MENU_LANGNAME_JA}, {"ko", UI_MENU_LANGNAME_KO}, {"zh-Hans", UI_MENU_LANGNAME_ZH_HANS},
     {"zh-Hant", UI_MENU_LANGNAME_ZH_HANT}, {"th", UI_MENU_LANGNAME_TH},
@@ -105,6 +119,8 @@ void menu_look_fonts(float scale) {
     ImFontConfig fc;
     fc.FontDataOwnedByAtlas = false;
     fa->AddFontFromMemoryTTF((void *)roboto_ttf, (int)sizeof roboto_ttf, 26.0f * scale, &fc, kRanges);
+    add_scripts(fa, 26.0f * scale);
+    ui_bidi_install();
     int merged = 0;
     for (int i = 0; i < N; i++) {
         char path[512];
@@ -133,6 +149,7 @@ ImFont *menu_look_font_at(float px) {
     ImFontConfig fc;
     fc.FontDataOwnedByAtlas = false;
     ImFont *font = fa->AddFontFromMemoryTTF((void *)roboto_ttf, (int)sizeof roboto_ttf, px, &fc, kRanges);
+    add_scripts(fa, px);
     for (size_t i = 0; i < sizeof kCjk / sizeof *kCjk; i++) {
         char path[512];
         uint64_t size = 0;

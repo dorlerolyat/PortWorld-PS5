@@ -14,8 +14,16 @@
 #include "platform/platform.h"
 #include "mesh_compact_spv.h"
 
-#define MESH_CHUNK (64ull << 20)
-#define MESH_SPARE 4
+// 16 MiB chunks, up to 96 kept for reuse (1.5 GiB at most, held only once a load drops: in a race they are in use).
+// With 64 MiB and 4 kept, a four-player race made 65 536 chunks: each recording thread takes one per submission it
+// records a mesh draw in (~6 threads x 3 submissions x 2-3 frames in flight), and nearly every one was a new
+// vkAllocateMemory of 64 MiB that the kernel clears, ~10 a second on the chunk threads, some 7-29 ms (the chunks
+// behind the race's worst frames), and 2 832 of them landed in host memory once VRAM was full. The race asks ~75 MiB
+// a frame in all, so 16 MiB a thread is enough for most; a larger draw still gets a chunk of its own size. Steam
+// Machine (Zen 4, RX 7600-class, RADV), 4 players, fixed 30 fps, 300 s races: chunks made 65 536 -> 64, none in host
+// memory, 1 % low 21.6-24.0 -> 23.5-25.8 fps (s274, s277, 05/12/2026).
+#define MESH_CHUNK (16ull << 20)
+#define MESH_SPARE 96
 
 typedef struct {
     VkBuffer buf;
@@ -32,7 +40,7 @@ typedef struct {
 static PlatMutex lock = PLAT_MUTEX_INIT;   // spare[]
 static MeshChunk spare[MESH_SPARE];
 static int nspare;
-// The chunks of the submission being recorded, per recording thread (PW_REPLAY_PAR records chunks on several).
+// The chunks of the submission being recorded, per recording thread (MKW_REPLAY_PAR records chunks on several).
 static _Thread_local MeshHeld *cur;
 static _Thread_local uint64_t cur_fence;
 
@@ -101,23 +109,28 @@ int vk_mesh_cs_alloc(uint64_t fence, VkDeviceSize size, VkBuffer *buf, VkDeviceS
     return 1;
 }
 
-// Task/mesh draws go through the compute passes on a device without VK_EXT_mesh_shader, and with PW_MESH_COMPUTE=1
-// on one with it (to compare both forms of the same frame); PW_MESH_COMPUTE=0 leaves them undrawn there.
+// Task/mesh draws go through the compute passes on a device without VK_EXT_mesh_shader, and with MKW_MESH_COMPUTE=1
+// on one with it (to compare both forms of the same frame); MKW_MESH_COMPUTE=0 leaves them undrawn there.
 // AMD's own driver also takes the compute passes by default: on Windows 26.10.x (RX 7600 to 9070 XT, issues #88 #91
 // #67 #76 #83) the device is lost ~5 s into the title, Radeon GPU Detective showing a DispatchMesh that never launched
-// its workgroups and no page fault; PW_MESH_COMPUTE=1 runs past it (#88, 11/11/2026). RADV too: the 8 logs with the
+// its workgroups and no page fault; MKW_MESH_COMPUTE=1 runs past it (#88, 11/11/2026). RADV too: the 8 logs with the
 // mesh shaders native (#4 RX 7900 GRE, #43 RX 6650 XT, #50 890M, #225 RX 9070; Mesa 25.2.8 to 26.2.6) lose the device
 // at the title ~70 log lines after the first task/mesh pipeline, the kernel naming a read fault of the command
-// processor (CPG) in RADV's 32-bit window after a barrier; with PW_MESH_COMPUTE=1 they all run past it (13/11/2026).
+// processor (CPG) in RADV's 32-bit window after a barrier; with MKW_MESH_COMPUTE=1 they all run past it (13/11/2026).
+// Intel too, on Windows and ANV: with the mesh shaders native, black "explosions" and stripes in the 3D (#640 A770 and
+// B580 on Windows 101.9175, #1235 B580 on Linux; every Intel log with mesh shaders drew them native) that
+// MKW_MESH_COMPUTE=1 takes away in all three (12-14/12/2026; MKW_ASTC_STORE=0 alone changed nothing on the A770).
 int vk_mesh_cs_on(void) {
     static int on = -1;
     if (on < 0) {
-        const char *e = cfg_get("PW_MESH_COMPUTE");
+        const char *e = cfg_get("MKW_MESH_COMPUTE");
         on = e && *e ? atoi(e) != 0
                      : !vk_ctx()->has_mesh || vk_caps.driver_id == VK_DRIVER_ID_AMD_PROPRIETARY ||
-                           vk_caps.driver_id == VK_DRIVER_ID_MESA_RADV;
+                           vk_caps.driver_id == VK_DRIVER_ID_MESA_RADV ||
+                           vk_caps.driver_id == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS ||
+                           vk_caps.driver_id == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA;
         on = on && vk_ctx()->has_buffer_device_address;
-        rt_log("vk: task/mesh draws %s", on ? "as compute passes and an indexed draw (PW_MESH_COMPUTE)"
+        rt_log("vk: task/mesh draws %s", on ? "as compute passes and an indexed draw (MKW_MESH_COMPUTE)"
                                              : vk_ctx()->has_mesh ? "as mesh shaders" : "not drawn (no mesh shaders, no buffer addresses)");
     }
     return on;

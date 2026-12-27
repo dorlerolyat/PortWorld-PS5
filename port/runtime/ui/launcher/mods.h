@@ -2,7 +2,7 @@
 // <game>/mods, imported from a zip or a folder by tools/mod/import.py. Enabling a mod takes effect at the next start:
 // its romfs/ overlays the game's (runtime/sdk/fs/romfs.c reads the MODS list) and its mod.json switches are set into
 // the config, which is how a ported code mod's patch sets turn on (patches stay compiled in; the menu only flips
-// their switches). A port declares them bare in "switches" ({"CLASSICGP_MAPLINES": "1"}); the page adds the PW_
+// their switches). A port declares them bare in "switches" ({"CLASSICGP_MAPLINES": "1"}); the page adds the MKW_
 // prefix when it sets them.
 #pragma once
 
@@ -24,6 +24,7 @@ typedef struct {
     int warn_graphics, warn_shaders;   // mod.json's "warnings" (import.py): files the port treats its own way
     int has_plugin;                    // a plugin/ folder: native code the runtime loads (runtime/plugin)
     int code;                          // changes the game's code ("image" or "patches"): built into the game code
+    int theme_only;                    // only a theme of the new interface: the classic page leaves it out
     char exefs_build[17];   // the first .ips build id, short (16 hex) for the "not this build" line
     ModSwitch switches[MOD_SWITCHES_MAX];
 } Mod;
@@ -66,7 +67,7 @@ void mods_clear_pick(void);
 // import.py found several mods in the archive ("error variants", tab-separated): import the one chosen
 void mods_import_variant(const char *exe_dir, const char *variant);
 ModsState mods_state(void);
-// Enabled on/off: writes portworld.ini's MODS (enabled order is the overlay precedence) and re-applies every scanned
+// Enabled on/off: writes mkw.ini's MODS (enabled order is the overlay precedence) and re-applies every scanned
 // mod's switches, so deleting a mod folder cannot strand a switch on.
 void mods_toggle(const char *name, int on);
 // 1 when the named mod is enabled (its checkbox state).
@@ -90,6 +91,7 @@ typedef struct {
     int nmods;
     char winner[MOD_NAME_MAX];
     int resolved;   // a pick that still matches the mods in the conflict
+    int has_original;
 } ModConflict;
 int mods_conflict_count(void);
 const ModConflict *mods_conflict_at(int i);

@@ -8,7 +8,7 @@
 #include "nvn_tex.h"
 #include "vk.h"
 
-// ---- tex_deswizzle.c ----
+// ---- tex_deswizzle.c (MacNativeGames nvn_deswizzle.c, MIT) ----
 // Block-linear <-> linear for one level and layer of a texture. The linear side is laid out by block rows: dst_pitch
 // bytes per row (>= row bytes of the level), compressed formats one block row per row, 3D textures slice k at
 // dst + k * dst_pitch * block rows. LINEAR / LINEAR_RENDER_TARGET storage is copied by pitch. Multisampled and BUFFER
@@ -22,6 +22,7 @@ int nvn_swizzle(const nvn_texdesc *d, unsigned level, unsigned layer, const void
 // region, not the level. Same textures as nvn_deswizzle; -1 for others and for a box outside the level.
 int nvn_texels_box(const nvn_texdesc *d, unsigned level, unsigned layer, uint32_t x, uint32_t y, uint32_t z, uint32_t wb,
                    uint32_t h, void *storage, void *rows, size_t pitch, int to_linear);
+extern uint64_t nvn_texels_box_bl;   // bytes nvn_texels_box moved in block-linear storage (16 at most a step), atomic
 // Byte offset of (x byte, y block row, z slice) inside one level of block height 2^th and block depth 2^td GOBs.
 uint64_t nvn_bl_offset(uint32_t x, uint32_t y, uint32_t z, uint32_t row_bytes, uint32_t rows, unsigned th, unsigned td);
 // Geometry of a level as the two functions above use it; -1 for textures they reject.
@@ -36,7 +37,7 @@ void tex_bl_copy(uint8_t *bl, uint8_t *lin, size_t pitch, uint32_t row_bytes, ui
 int nvn_deswizzle_rows(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src_storage, void *dst_linear,
                        size_t dst_pitch, uint32_t r0, uint32_t r1, uint32_t *n_rows);
 
-// ---- tex_astc.c ----
+// ---- tex_astc.c (LAS Recomp runtime/nvn/astc.c, MIT) ----
 // ASTC LDR 2D to RGBA8, bit-exact with astcenc's 8-bit decode. blocks: row-major 16-byte blocks covering
 // ceil(width/bw) x ceil(height/bh); rgba_out: width*height*4 bytes. srgb only selects the sRGB endpoint expansion.
 // Error blocks and HDR content decode to magenta.
@@ -55,9 +56,11 @@ void astc_decode_ldr_mt(const uint8_t *blocks, uint32_t width, uint32_t height, 
 // take tens of microseconds or more: each job wakes every worker.
 typedef void TexParFn(void *ctx, uint32_t i);
 void tex_par_for(uint32_t n, TexParFn *fn, void *ctx);
+// The calling thread does its own jobs from now on, leaving the pool to the replay (vk_tex_prefetch.c's thread)
+void tex_par_solo_here(void);
 int tex_par_threads(void);   // the threads a job runs on, the caller included (1: no workers)
 
-// ---- vk_formats.c (format table) ----
+// ---- vk_formats.c (LAS Recomp runtime/nvn/vulkan/textures.c format table, MIT) ----
 typedef struct TexVkFormat {
     VkFormat vk;                  // format of the image created on this GPU
     VkFormat ideal;               // format the NVN format maps to by itself; differs from vk after a fallback
@@ -76,7 +79,7 @@ typedef struct TexVkFormat {
 } TexVkFormat;
 
 // 1 when nvn_format (an NVNformat value) has a Vulkan mapping, 0 otherwise (out->reason says why). The mapping is
-// fixed per device: ASTC decodes to RGBA8 unless vk_astc_native (PW_ASTC) takes the format as it is, D24S8 is
+// fixed per device: ASTC decodes to RGBA8 unless vk_astc_native (MKW_ASTC) takes the format as it is, D24S8 is
 // D32S8, DEPTH24 is D32. Whether the GPU reports the features is a separate question (tex_vk_format_supported).
 int tex_vk_format(int nvn_format, TexVkFormat *out);
 // 1 when vk_ctx()->phys reports every bit of f->need for f->vk in optimal tiling. Needs vk_init().

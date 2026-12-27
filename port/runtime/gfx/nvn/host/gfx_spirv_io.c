@@ -7,8 +7,8 @@
 // of raw bits and the target's format decides what they are; a float output into an R8_UINT target is undefined in
 // Vulkan (the race's mesh draws, issue #64 on Intel Arc). spirv_int_io retypes the Input or Output variables in umask
 // (uint) and smask (int) to u/ivec4, bitcasts each load back to float and each stored value to the integer type, so
-// the bits pass unchanged. Another translator types the outputs at translation from the target
-// formats (idea only).
+// the bits pass unchanged. eden-nx2 types the outputs at translation from the target formats (idea only, GPL-3.0:
+// runtime_info color_output_types, EmitSetFragColor).
 
 #include <stdlib.h>
 
@@ -131,7 +131,7 @@ uint32_t *spirv_int_io(const uint32_t *w, uint64_t n, uint32_t umask, uint32_t s
     out[3] = nu;
     free(loc), free(kind);
     *out_n = o;
-    // The variant lives as long as the process (gfx_shader_int.c): keep its words, not the worst-case buffer (mkw-recomp e24822e).
+    // The variant lives as long as the process (gfx_shader_int.c): keep its words, not the worst-case buffer.
     uint32_t *fit = realloc(out, sizeof *out * (size_t)o);
     return fit ? fit : out;
 fail:

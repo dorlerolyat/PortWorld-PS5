@@ -1,6 +1,8 @@
 // Frame generation (runtime/gfx/vk/device/vk_framegen.c): one made frame at time t between the last frame (a) and the
-// new one (b). A pixel takes a back along t of its motion and b forward along 1 - t and blends them by t
-// (Copyright (c) 2026 NotRexed. MIT License), where the vectors (one per 16x16 pixels) are read bilinearly. Ours picks the motion per pixel among candidates: that blend, the vectors of the 3x3 blocks
+// new one (b). A pixel takes a back along t of its motion and b forward along 1 - t and blends them by t, as
+// SkyboundTotk's kSynthWgsl (a64-kit/gpu/render/rx_framegen.cpp, https://github.com/NotRexed/SkyboundTotk @
+// a4495f95b5e5ab6562d603058dcaa3457d0c8027, MIT, Copyright (c) 2026 NotRexed), which reads the vectors (one per 16x16
+// pixels) bilinearly. Ours picks the motion per pixel among candidates: that blend, the vectors of the 3x3 blocks
 // around, and zero. It keeps the one whose two samples agree best, so a pixel near a block edge takes its neighbour's
 // motion rather than a blend of two (white text over a still sky came out doubled), and a still pixel (the HUD) takes
 // zero. Where even the best candidate's samples disagree (an occlusion, a cut, motion past the search) the pixel is the

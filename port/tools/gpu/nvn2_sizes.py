@@ -1,11 +1,11 @@
 """Lower bound of each NVN2 object's size, from the offsets the driver's own functions touch, next to NVN1's size.
 
-Why: the NVN front end keeps its state inside the game's opaque NVN objects (FITS() checks
+Why: the NVN front end taken from totk-pc-recomp keeps its state inside the game's opaque NVN objects (FITS() checks
 against NVN1 sizes). NVN2 objects are allocated by MKW with NVN2 sizes; this shows which grew. Each nvn<Type>* entry
 point of the sdk (named by nvn2_procs.py) is scanned from its start until x0, the object pointer, is overwritten or
 the function returns: the largest [x0, #imm] access end is a lower bound of sizeof(NVN<type>).
 
-Usage: uv run tools/gpu/nvn2_sizes.py [--nvn-h PATH]   (NVN1 sizes from runtime/nvn.h, MIT)
+Usage: uv run tools/gpu/nvn2_sizes.py [--nvn-h PATH]   (NVN1 sizes from totk-pc-recomp runtime/nvn.h, MIT)
 """
 
 import argparse
@@ -63,7 +63,7 @@ def lower_bounds(sdk: Nso, types: list[str]) -> Counter:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--nvn-h", type=Path, default=DEFAULT_NVN_H)
-    ap.add_argument("--exefs", type=Path, default=Path(os.environ.get("PW_GAME", "game")) / "exefs")
+    ap.add_argument("--exefs", type=Path, default=Path(os.environ.get("MKW_GAME", "game")) / "exefs")
     args = ap.parse_args()
     nvn1 = {m.group(2): int(m.group(1), 0) for m in RESERVED.finditer(args.nvn_h.read_text())}
     bound = lower_bounds(Nso(str(args.exefs / "sdk")), list(nvn1))

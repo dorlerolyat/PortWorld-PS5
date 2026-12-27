@@ -22,14 +22,17 @@
 // from guest memory; a counter reported by an earlier submission that is not done yet counts as 0 if it is a timestamp,
 // as unknown if it is samples passed. An unknown count renders: the report usually sits in the command buffer being
 // recorded, so its value cannot be waited for, and the word in memory still holds an older query's count. Rendering
-// costs at most the work the condition would have saved; in the field
+// costs at most the work the condition would have saved (MacNativeGames nvn_mtl.m decides the same); in the field
 // TotK conditions only on timestamp reports. The condition sets VkExec.render_disabled, which vk_exec.c honours for
 // clears and vk_exec_draw.c for draws and dispatches. A condition that cannot be read (address outside every pool)
 // renders.
-// Copies and CLEAR_TEX are not conditional.
+// Copies and CLEAR_TEX are not conditional (as in MacNativeGames, nvn_mtl.m).
 //
 // The copy semantics (region and layer arithmetic, row and image strides, whole-level clears, copy / blit / resolve
-// choice): Copyright (c) 2026 jhaizhou. Copyright (c) 2026 Peiikai. MIT License.
+// choice) follow MacNativeGames games/totk/third_party/d2r_gfx/gfx/nvn/nvn_mtl.m:10080-10368, 10618-10642, 1700-1725
+// (https://github.com/ly05010419/MacNativeGames @ b75be8cfa704df3701e86130c8ced268e79d6b11, MIT, Copyright (c) 2026
+// jhaizhou) and LAS Recomp runtime/nvn/vulkan/exec.c:3045-3235 (https://github.com/peiikai/LASRecomp @
+// da35b83a9611d046a9a681aae668d7085954d37f, MIT, Copyright (c) 2026 Peiikai).
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -87,6 +90,7 @@ static void event_cb(void *arg) {
     EventWrite *e = arg;
     if (e->mode == NVN_EVENT_SIGNAL_MODE_ADD) __atomic_fetch_add(e->val, e->value, __ATOMIC_RELEASE);
     else __atomic_store_n(e->val, e->value, __ATOMIC_RELEASE);
+    mem_mark((uint64_t)(uintptr_t)e->val, 4);   // a host write the OS's write watch sees (memory_marks.c)
     free(e);
 }
 
@@ -95,9 +99,10 @@ static void event_cb(void *arg) {
 static void write_counter(uint64_t addr, uint64_t counter) {
     uint64_t rec[2] = {counter, rt_ticks()};
     memcpy((void *)(uintptr_t)addr, rec, sizeof rec);
+    mem_mark(addr, sizeof rec);   // a host write the OS's write watch sees (memory_marks.c)
 }
 
-// PW_REPORT_GPU_END (default 1; "ab"): the timestamps written at the submit move, at the fence, by the time from the
+// MKW_REPORT_GPU_END (default 1; "ab"): the timestamps written at the submit move, at the fence, by the time from the
 // fence's last one to the fence's completion, so the last report of a submit reads its GPU end, as the console's GPU
 // writes it, and the gaps between reports stay. The game's frame object takes the larger of its CPU time and that end
 // (main+0x13e174) to pick the present interval; with the submit's time it saw ~17 of 34 ms, stayed at interval 1 and
@@ -111,7 +116,7 @@ static int gpu_end_mode(void) {
     static int mode = -1;
     if (mode < 0) {
         mode = rt_knob("REPORT_GPU_END", "1");
-        rt_log("vk: timestamp reports moved to their GPU end at the fence %s (PW_REPORT_GPU_END)",
+        rt_log("vk: timestamp reports moved to their GPU end at the fence %s (MKW_REPORT_GPU_END)",
                mode == 2 ? "in the B blocks" : mode ? "on" : "off");
     }
     return mode;
@@ -128,8 +133,10 @@ static void counter_cb(void *arg) {
         if (done && group_cur == r->g) group_cur = NULL;
         plat_mutex_unlock(&pending_lock);
         // Only the value this report wrote: a later submit may have reported to the same address since.
-        if (now > last && __atomic_load_n(ts, __ATOMIC_RELAXED) == r->ts && RT_KNOB_ON(gpu_end_mode()))
+        if (now > last && __atomic_load_n(ts, __ATOMIC_RELAXED) == r->ts && RT_KNOB_ON(gpu_end_mode())) {
             __atomic_store_n(ts, r->ts + (now - last), __ATOMIC_RELAXED);
+            mem_mark((uint64_t)(uintptr_t)ts, 8);   // as write_counter
+        }
         if (done) free(r->g);
     }
     free(r);
@@ -299,7 +306,7 @@ static void oq_report(VkExec *ex, uint64_t addr) {
     if (!oq_keep) oq_counting = 0;
 }
 
-// PW_REPLAY_PAR: a chunk recorded a second time (vk_exec_xfer_again) leaves its events and counter reports to the
+// MKW_REPLAY_PAR: a chunk recorded a second time (vk_exec_xfer_again) leaves its events and counter reports to the
 // first recording's callbacks, already queued: signalled twice, an ADD event would count twice.
 static _Thread_local int again;
 void vk_exec_xfer_again(int on) { again = on; }
@@ -324,7 +331,7 @@ static void report_counter(VkExec *ex, const p_report_counter *p) {
         rt_fatal("vk: counter report at %#llx is in no memory pool", (unsigned long long)p->addr);
     vk_mem_count(m.cls, VK_MUSE_GPU_WRITE, sizeof(NVNcounterData));
     if (samples) oq_report(ex, p->addr);
-    plat_mutex_lock(&pending_lock);   // chunks record timestamp reports on several threads (PW_REPLAY_PAR)
+    plat_mutex_lock(&pending_lock);   // chunks record timestamp reports on several threads (MKW_REPLAY_PAR)
     if (!samples) {
         ReportCb *r = malloc(sizeof *r);
         if (!r) rt_fatal("vk: out of memory");
@@ -353,16 +360,10 @@ static void report_counter(VkExec *ex, const p_report_counter *p) {
 // 1: *v read, 0: not readable, 2: a samples-passed report not done yet (unknown)
 static int counter_word(uint64_t addr, uint64_t *v) {
     uint64_t done = vk_sync_fence_done();
-    plat_mutex_lock(&pending_lock);
     for (unsigned k = 1; k <= PENDING; k++) {   // newest first: the last report to addr decides
         unsigned i = (pending_head - k) % PENDING;
-        if (pending[i].addr == addr && pending[i].fence > done) {
-            int unk = pending[i].unknown;
-            plat_mutex_unlock(&pending_lock);
-            return *v = 0, unk ? 2 : 1;
-        }
+        if (pending[i].addr == addr && pending[i].fence > done) return *v = 0, pending[i].unknown ? 2 : 1;
     }
-    plat_mutex_unlock(&pending_lock);
     VkMemSpan m;
     if (nvn_gpu_only(addr) || !vk_mem_resolve(addr, sizeof *v, &m)) return 0;
     memcpy(v, (const void *)(uintptr_t)addr, sizeof *v);
@@ -370,7 +371,7 @@ static int counter_word(uint64_t addr, uint64_t *v) {
     return 1;
 }
 
-// PW_COND_TRACE=<lines> (diagnosis, default 0): each condition's counter words and verdict, and the draws it skips
+// MKW_COND_TRACE=<lines> (diagnosis, default 0): each condition's counter words and verdict, and the draws it skips
 // (vk_exec_ops.c), with the frame. Found for the title's flickering trees (06/11/2026).
 int vk_cond_trace = -1;
 
@@ -389,7 +390,7 @@ static int cond_enabled(const p_render_cond *c) {
     uint64_t x, y;
     int rx, ry, on = cond_eval(c, &x, &y, &rx, &ry);
     if (vk_cond_trace < 0) {
-        const char *e = cfg_get("PW_COND_TRACE");
+        const char *e = cfg_get("MKW_COND_TRACE");
         vk_cond_trace = e ? atoi(e) : 0;
     }
     if (vk_cond_trace > 0) {
@@ -401,7 +402,7 @@ static int cond_enabled(const p_render_cond *c) {
     return on;
 }
 
-// PW_REPLAY_PAR: the conditions of a submission decided in op order by the light walk, before any chunk records. A
+// MKW_REPLAY_PAR: the conditions of a submission decided in op order by the light walk, before any chunk records. A
 // report of the same submission earlier in the walk is not recorded yet, so it is taken as the serial replay would see
 // it: pending (a timestamp reads 0, samples passed is unknown). The chunks then use the walk's decisions
 // (vk_exec_cond_use), whatever thread recorded the reports.
@@ -443,7 +444,7 @@ static int cond_planned(const void *payload) {
 }
 
 // The render-enable ops' effect on the replay state alone, without the trace: 1 when op is one (the light walk of
-// vk_exec.c, PW_REPLAY_WALK).
+// vk_exec.c, MKW_REPLAY_WALK).
 int vk_exec_xfer_state(VkExec *ex, uint32_t op, const void *payload) {
     uint64_t x, y;
     int rx, ry;
@@ -496,14 +497,13 @@ static int sub_resolve(const tex_t *t, const view_t *v, int has_v, const NVNcopy
     }
     s->level = has_v && v->set_levels ? v->base_level : 0;
     s->layer0 = has_v && v->set_layers ? v->min_layer : 0;
-    if (img->drop) {   // vk_tex_image.c tex_drop: the level is not in the image (mkw-recomp f430329)
+    if (img->drop) {   // vk_tex_image.c tex_drop: the level is not in the image
         if (s->level < img->drop) {
             static volatile int32_t n_below;
             int32_t n = plat_inc32(&n_below);
-            if (n <= 8 || (n & (n - 1)) == 0)
-                rt_log("vk: copy touches level %u below the %u dropped (image %llux%llu layers %u fmt %#x): skipped (%d so far)",
-                       s->level, img->drop, (unsigned long long)img->width, (unsigned long long)img->height,
-                       (unsigned)img->layers, (unsigned)t->d.format, n);
+            if (n <= 4 || (n & (n - 1)) == 0)
+                rt_log("vk: copy touches level %u below the %u dropped (image width %llu): skipped (%d so far)", s->level, img->drop,
+                       (unsigned long long)img->width, n);
             return 0;
         }
         s->level -= img->drop;
@@ -626,11 +626,49 @@ static int astc_into_sparse(const p_copy_t2t *p) {
     return 1;
 }
 
+// Texture quality Dynamic (vk_tex_image.c tex_quality_drop): a re-encoded ASTC texture made while VRAM was full lacks
+// its top level, one made before has it. A copy of that level from the first into the second went nowhere (sub_resolve
+// skips a level the source lacks) and left the destination's level as it was (#1308). Re-encoded ASTC is game data the
+// CPU uploaded, so the level is still in the source's storage: its blocks are decoded and encoded into the destination,
+// as astc_into_sparse does. 0 when that is not the case: the copy goes on as before.
+static int astc_from_dropped(const p_copy_t2t *p) {
+    TexVkFormat fs, fd;
+    if (!p->src || !p->dst || !tex_vk_format(p->src->d.format, &fs) || !fs.astc_bc7 ||
+        !tex_vk_format(p->dst->d.format, &fd) || fd.astc_bw != fs.astc_bw || fd.astc_bh != fs.astc_bh ||
+        p->src->d.target == NVN_TEXTURE_TARGET_3D)
+        return 0;
+    uint32_t level = p->has_sv && p->sv.set_levels ? p->sv.base_level : 0;
+    uint32_t dlevel = p->has_dv && p->dv.set_levels ? p->dv.base_level : 0;
+    const VkTexImage *si = vk_texture_get(p->src), *di = vk_texture_get(p->dst);
+    if (!si || !di || level >= si->drop || dlevel < di->drop) return 0;   // the source has it, or neither side does
+    Sub d;
+    if (!sub_resolve(p->dst, &p->dv, p->has_dv, &p->dr, 1, &d, 1) ||
+        (d.img->format != VK_FORMAT_BC7_SRGB_BLOCK && d.img->format != VK_FORMAT_BC7_UNORM_BLOCK))
+        return 0;
+    uint32_t layer = (p->has_sv && p->sv.set_layers ? p->sv.min_layer : 0) + (uint32_t)p->sr.zoffset;
+    uint32_t lw = max1(p->src->d.width >> level), lh = max1(p->src->d.height >> level);
+    uint32_t x = (uint32_t)p->sr.xoffset, y = (uint32_t)p->sr.yoffset;
+    uint32_t w = p->sr.width > 0 ? (uint32_t)p->sr.width : lw - x;
+    uint32_t h = p->sr.height > 0 ? (uint32_t)p->sr.height : lh - y;
+    uint32_t n = p->sr.depth > 0 ? (uint32_t)p->sr.depth : 1, dl0 = d.layer0 + (uint32_t)d.z;
+    if (level >= p->src->d.levels || x + w > lw || y + h > lh || w != d.w || h != d.h) return 0;
+    int ok = vk_texture_astc_copy(p->src, level, layer, n, x, y, w, h, d.img, d.aspect, d.level, dl0, d.x, d.y, 1);
+    static volatile int32_t n_logged;
+    int32_t k = plat_inc32(&n_logged);
+    if (k <= 4 || (k & (k - 1)) == 0)
+        rt_log("vk: copy of level %u, which the source lacks (%u dropped), into a whole %ux%u texture: %s from the "
+               "source's storage (%d so far)", level, si->drop, di->width, di->height, ok ? "decoded" : "failed", k);
+    if (!ok) return 0;
+    vk_texture_gpu_written(p->dst);
+    vk_sparse_written(d.img->image, d.level, dl0, n, d.x, d.y, w, h);
+    return 1;
+}
+
 static void copy_t2t(VkExec *ex, const p_copy_t2t *p) {
     Sub s, d;
     static int trace = -1;
     static volatile int32_t ntrace;
-    if (trace < 0) trace = cfg_get("PW_SPARSE_TRACE") != NULL;
+    if (trace < 0) trace = cfg_get("MKW_SPARSE_TRACE") != NULL;
     if (trace && p->src && p->dst && ((p->src->d.flags | p->dst->d.flags) & NVN_TEXTURE_FLAGS_SPARSE) &&
         plat_inc32(&ntrace) <= 8192)
         rt_log("sparse: copy %ux%ux%u fmt %#x flags %#x lv%u [%d,%d,%d %dx%dx%d] -> %#llx %ux%ux%u fmt %#x [%d,%d,%d "
@@ -640,7 +678,7 @@ static void copy_t2t(VkExec *ex, const p_copy_t2t *p) {
                p->dst->d.height, p->dst->d.depth, p->dst->d.format, p->dr.xoffset, p->dr.yoffset, p->dr.zoffset,
                p->dr.width, p->dr.height, p->dr.depth, p->has_dv && p->dv.set_levels ? p->dv.base_level : -1,
                p->has_dv && p->dv.set_layers ? p->dv.min_layer : -1);
-    if (astc_into_sparse(p)) return;
+    if (astc_into_sparse(p) || astc_from_dropped(p)) return;
     if (!sub_resolve(p->src, &p->sv, p->has_sv, &p->sr, 1, &s, 1)) return;
     if (!sub_resolve(p->dst, &p->dv, p->has_dv, &p->dr, 1, &d, 1)) return;
     // ASTC decoded on upload (MKW fills its sparse ASTC arrays from 8192x8192 ASTC textures, run-sp1): a copy of the
@@ -781,7 +819,7 @@ static void clear_buf(VkExec *ex, const p_clear_buf *p) {
 // ---- texture clears
 
 // Whole levels only (vkCmdClear*Image has no rectangle); partial regions, channel masks and a view that reinterprets
-// the format are skipped.
+// the format are skipped (MacNativeGames does not replay them either, nvn_mtl.m).
 static void clear_tex(VkExec *ex, const p_clear_tex *p) {
     const tex_t *t = p->tex;
     if (!t) return;

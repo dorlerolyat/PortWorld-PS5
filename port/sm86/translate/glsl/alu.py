@@ -11,8 +11,8 @@ from glsl.common import BOP, ICMP, LOP3_FORMS, PT, RZ, URZ, Unsupported, fcmp, p
 class AluOps:
     def src_cmp(self, i: Insn, slot: str) -> str:
         """A float compare's operand; .FTZ compares a denormal as zero. Ignored, FSETP.NEU.FTZ sum, 0 let a denormal
-        through and 1/sum gave inf in MKW's deferred lighting (FlushDenormal, MIT);
-        9 177 of MKW's 11 561 programs carry it."""
+        through and 1/sum gave inf in MKW's deferred lighting (nxnative docs/reference/shaders.md, «.FTZ in compares»,
+        InstEmitAluHelper.cs FlushDenormal @ 2a6f9b3, MIT); 9 177 of MKW's 11 561 programs carry it."""
         e = self.src_f(i, slot)
         return f"(abs({e}) < 1.17549435e-38 ? 0.0 : {e})" if i.sym("ftz") == "FTZ" else e
 
@@ -166,11 +166,21 @@ class AluOps:
             return f"(~{e})"
         return f"(0u - {e})" if i.v(f"{name}@negate", 0) else e
 
+    def wide_u(self, i: Insn, slot: str, sh: str = "") -> str:
+        """Operand slot (shifted by sh) as a 64-bit term of a sum whose carry is read: -x is ~x + 1, so x - 0 carries,
+        as a 64-bit subtraction needs (Mesa NAK OpIAdd3 and OpLea fold, MIT)."""
+        if self.i_negated(i, slot):
+            return f"(uint64_t(~({self.src_u(i, slot)}{sh})) + 1ul)"
+        return f"uint64_t({self.neg_u(i, slot)}{sh})"
+
+    def i_negated(self, i: Insn, slot: str) -> bool:
+        return bool(i.v(f"{self.operand(i, slot)}@negate", 0))
+
     def iadd3(self, i: Insn) -> str:
-        """IADD3 a + b + c in 64 bits: Pu/Pv are the carries out of bit 31 and 32; .X adds the carries in Pp, Pq
-        (the high half of a 64-bit add). Negated operands are two's complement words (their carry is the word's)."""
+        """IADD3 a + b + c in 64 bits: Pu and Pv say whether the sum reaches 1 << 32 and 2 << 32, the two carries .X
+        adds back from Pp, Pq (the high half of a 64-bit add; Mesa NAK OpIAdd3 fold, MIT)."""
         u = "U" if i.has("URd") else ""
-        terms = [f"uint64_t({self.neg_u(i, s)})" for s in "abc"]
+        terms = [self.wide_u(i, s) for s in "abc"]
         if i.has("X") and i.sym("X") == "X":
             for k in ("Pp", "Pq"):
                 terms.append(f"uint64_t({pred(i.v(f'{u}{k}', PT), i.v(f'{u}{k}@not', 0), bool(u))} ? 1u : 0u)")
@@ -181,9 +191,9 @@ class AluOps:
         out = [f"uint64_t s3 = {' + '.join(terms)};", self.dst(i, "uint(s3)")]
         pre = "up" if u else "p"
         if pu != PT:
-            out.append(f"{pre}{pu} = ((s3 >> 32) & 1ul) != 0ul;")
+            out.append(f"{pre}{pu} = (s3 >> 32) != 0ul;")
         if pv != PT:
-            out.append(f"{pre}{pv} = ((s3 >> 33) & 1ul) != 0ul;")
+            out.append(f"{pre}{pv} = (s3 >> 33) != 0ul;")
         return "{ " + " ".join(out) + " }"
 
     def uiadd3(self, i: Insn) -> str:
@@ -226,7 +236,7 @@ class AluOps:
         if i.v(f"{u}Pu", PT) != PT:
             raise Unsupported(f"{i.cls}: carry out")
         # .HI and .WIDE are separate classes (imad_hi__, uimad_wide__) with the form as a fixed label, not a field:
-        # reading a field "wide" turned 428 of them into a * b + c
+        # reading a field "wide" turned 428 of them into a * b + c (NX2navi idea)
         form = i.cls.split("__")[0].split("_")
         a, b = self.src_u(i, "a"), self.src_u(i, "b")
         mode = "HI" if "hi" in form else "WIDE" if "wide" in form else ""
@@ -261,10 +271,18 @@ class AluOps:
         fmt, wide = i.sym("fmt"), i.sym("fmt") in ("U64", "S64")
         lim = 64 if wide else 32
         b = self.src_u(i, "b")
-        amt = f"min({b}, {lim}u)" if i.sym("cw") == "C" else f"({b} & {lim - 1}u)"
+        clamp = i.sym("cw") == "C"
+        amt = f"min({b}, {lim}u)" if clamp else f"({b} & {lim - 1}u)"
         v = f"((uint64_t({self.src_u(i, 'c')}) << 32) | uint64_t({self.src_u(i, 'a')}))"
         sh = "<<" if i.sym("dir") == "L" else ">>"
-        v = f"uint64_t(int64_t({v}) {sh} {amt})" if fmt.startswith("S") else f"({v} {sh} {amt})"
+        arith = fmt.startswith("S")
+        if wide and clamp and arith and sh == ">>":  # a shift by 64 is undefined in GLSL: 63 gives the same sign fill
+            v = f"uint64_t(int64_t({v}) >> min({b}, 63u))"
+        elif wide and clamp:  # likewise: everything shifted out
+            shifted = f"uint64_t(int64_t({v}) {sh} {b})" if arith else f"({v} {sh} {b})"
+            v = f"({b} >= 64u ? 0ul : {shifted})"
+        else:
+            v = f"uint64_t(int64_t({v}) {sh} {amt})" if arith else f"({v} {sh} {amt})"
         e = f"uint({v} >> 32)" if i.sym("hilo") == "HI" else f"uint({v})"
         if u:
             n = i.v("URd")
@@ -315,7 +333,7 @@ class AluOps:
         return e + self.dst(i, "packHalf2x16(mr)") + " }"
 
     def hsetp2(self, i: Insn) -> str:
-        """HSETP2: an f16 compare per lane (Mesa NAK OpHSetP2, HsetP2): Pu = lane 0 and Pv = lane 1, each
+        """HSETP2: an f16 compare per lane (Mesa NAK OpHSetP2, Ryujinx HsetP2): Pu = lane 0 and Pv = lane 1, each
         combined with Pp; .H_AND puts both lanes together in Pu and its negation in Pv. In MKW's 17 programs (31/10/2026)
         it compares the two halves of one register (H0_H0 against H1_H1)."""
         if fcmp(i.sym("cmp"), "", "") is None:
@@ -361,9 +379,8 @@ class AluOps:
         if i.v("Pu", PT) != PT:
             if i.sym("hilo") == "HI":
                 raise Unsupported(f"{i.cls} HI with carry out")
-            a, b = self.neg_u(i, "a"), self.neg_u(i, "b")
             pu = i.v("Pu")
-            return (f"{{ uint64_t s3 = uint64_t({a} << {s}u) + uint64_t({b}); {self.dst(i, 'uint(s3)')} "
+            return (f"{{ uint64_t s3 = {self.wide_u(i, 'a', f' << {s}u')} + {self.wide_u(i, 'b')}; {self.dst(i, 'uint(s3)')} "
                     f"p{pu} = (s3 >> 32) != 0ul; }}")  # fmt: skip
         a, b = self.neg_u(i, "a"), self.neg_u(i, "b")
         if i.sym("hilo") == "HI":
@@ -382,14 +399,17 @@ class AluOps:
             e = form.format(a=f"({a})", b=f"({b})", c=f"({c})")
         pu = i.v(f"{u}Pu", PT)
         if pu != PT:
-            # Pu = (result != 0) pop Pp: the NZ predicate (InstEmitIntegerLogical, MIT) combined with SM70's
+            # Pu = (result != 0) pop Pp: Ryujinx's NZ predicate (InstEmitIntegerLogical.cs, MIT) combined with SM70's
             # source predicate (PAND/POR/PXOR); the usual form is POR with !PT, i.e. result != 0 (hypothesis).
             op = {"PAND": "&&", "POR": "||", "PXOR": "!="}.get(i.sym("pop"))
             if op is None:
                 raise Unsupported(f"{i.cls}: pop {i.sym('pop')}")
-            sp = pred(i.v(f"{u}Pp"), i.v(f"{u}Pp@not"))
+            # ULOP3's predicates are the uniform ones: written to p{pu}, the feature bits 25 particle VS and 21 of
+            # DrivePassShaderDefault's programs test this way were always false, and another predicate was lost
+            # (tools/shaders/alu_diff.py, 26/12/2026)
+            sp = pred(i.v(f"{u}Pp"), i.v(f"{u}Pp@not"), bool(u))
             tmp = f"lr{i.pc}"
-            res = f"uint {tmp} = {e}; p{pu} = ({tmp} != 0u) {op} {sp};"
+            res = f"uint {tmp} = {e}; {'up' if u else 'p'}{pu} = ({tmp} != 0u) {op} {sp};"
             if u:
                 n = i.v("URd")
                 if n != URZ:

@@ -1,14 +1,15 @@
 // The SDL3 back end of the window (gfx_wsys.h), for hosts without Win32: the window on a thread of its own that also
-// runs SDL's event loop, F11 fullscreen (borderless, the desktop's mode), the settings PW_WINDOW_SIZE and
-// PW_FULLSCREEN, the display's refresh rate, focus, the Vulkan surface. The swapchain and the present are
-// gfx_present.c's. Keyboard and mouse events go to input_sdl.c and to the menu (ui/menu/menu_sdl.cpp).
+// runs SDL's event loop, F11 fullscreen (borderless in the desktop's mode, or exclusive in MKW_FULLSCREEN_MODE's), the
+// settings MKW_WINDOW_SIZE and MKW_FULLSCREEN, the display's refresh rate, focus, the Vulkan surface. The swapchain
+// and the present are gfx_present.c's. Keyboard and mouse events go to input_sdl.c and to the menu
+// (ui/menu/menu_sdl.cpp).
 //
 // SDL wants its video calls on the thread that initialised video, so this thread does them all: the others hand it
 // work through run_on_window (a user event and a wait) or post a user event. Video is initialised before the window
 // exists: the Vulkan instance asks for SDL's surface extensions first (gfx_window_vk_extensions), the window comes with
 // gfx_window_start (wsys_open).
 //
-// PW_WINDOW_SIZE is in pixels. On a display that scales windows (Wayland, HiDPI) the window asks for its pixels in
+// MKW_WINDOW_SIZE is in pixels. On a display that scales windows (Wayland, HiDPI) the window asks for its pixels in
 // the display's units (SDL_GetWindowPixelDensity), and SDL reports mouse positions in those units: input_sdl.c and the
 // menu scale them back (gfx_window_sdl_density).
 #include <stdio.h>
@@ -20,18 +21,21 @@
 
 #include "cfg.h"
 #include "gfx.h"
+#include "gfx_eyes.h"
 #include "gfx_wsys.h"
 #include "input.h"
 #include "input_sdl.h"
 #include "ui/menu/menu.h"
 #include "vk.h"
+#include "vk_stereo.h"
 #include "platform/platform.h"
 
 static SDL_Window *g_win;
 static uint32_t g_ev_base;               // SDL_RegisterEvents: the user events below
-enum { EV_RUN, EV_SETTINGS, EV_CLOSE, EV_COUNT };
+enum { EV_RUN, EV_SETTINGS, EV_CLOSE, EV_TO_START, EV_RESTART, EV_COUNT };
 static PlatEvent g_video_ready;          // manual-reset: SDL video is up (or failed)
 static int g_video_ok;
+static char g_video_err[512];   // why not, for the player (cfg_video_failed)
 static PlatOnce g_thread_once = PLAT_ONCE_INIT;
 static uint32_t g_window_tid;            // the window thread, which runs the video calls
 static volatile int32_t g_density_milli = 1000;   // pixels per window unit, x1000
@@ -66,14 +70,92 @@ SDL_Window *gfx_window_sdl(void) { return g_win; }
 
 // ---- settings: size and fullscreen
 static char g_applied_size[32];
+static char g_applied_mode[32];
 static int g_applied_fs;
 
 static void note_applied(void) {
-    snprintf(g_applied_size, sizeof g_applied_size, "%s", cfg_value("PW_WINDOW_SIZE"));
+    snprintf(g_applied_size, sizeof g_applied_size, "%s", cfg_value("MKW_WINDOW_SIZE"));
+    snprintf(g_applied_mode, sizeof g_applied_mode, "%s", cfg_value("MKW_FULLSCREEN_MODE"));
     g_applied_fs = gfx_cfg_fullscreen();
 }
 
 static int is_fullscreen(void) { return (SDL_GetWindowFlags(g_win) & SDL_WINDOW_FULLSCREEN) != 0; }
+
+// MKW_FULLSCREEN_MODE=<w>x<h>[@<hz>]: the display mode for exclusive fullscreen, the closest one the display lists
+// (without @<hz>, at the desktop's refresh rate). 0 for "desktop" (borderless in the desktop's mode), an unparsable or
+// out-of-range value, or a display that lists no such mode.
+static int exclusive_mode(SDL_DisplayID display, SDL_DisplayMode *out) {
+    int w = 0, h = 0;
+    float hz = 0;
+    int n = sscanf(cfg_value("MKW_FULLSCREEN_MODE"), "%dx%d@%f", &w, &h, &hz);
+    if (n < 2 || w < 640 || h < 360 || w > 7680 || h > 4320 || (n == 3 && !(hz >= 23 && hz <= 1000))) return 0;
+    if (!display) display = SDL_GetPrimaryDisplay();
+    if (!SDL_GetClosestFullscreenDisplayMode(display, w, h, n == 3 ? hz : 0.0f, true, out)) {
+        rt_log("gfx: MKW_FULLSCREEN_MODE=%s: the display lists no such mode (%s), borderless fullscreen instead",
+               cfg_value("MKW_FULLSCREEN_MODE"), SDL_GetError());
+        return 0;
+    }
+    return 1;
+}
+
+// MKW_DISPLAY: the display the window belongs on, 0 for "auto" or none that matches. A number counts SDL's list from
+// 1; anything else is matched, case-insensitive, against part of the displays' names. log=1 lists them.
+// "auto" follows the start screen: the display its window was on (MKW_START_DISPLAY, exact name), else the system's.
+static SDL_DisplayID chosen_display(int log) {
+    const char *v = cfg_value("MKW_DISPLAY"), *start = getenv("MKW_START_DISPLAY");
+    int is_auto = !*v || !strcmp(v, "auto");
+    if (is_auto && !(start && *start)) return 0;
+    int n = 0;
+    SDL_DisplayID *ids = SDL_GetDisplays(&n), found = 0;
+    char *end;
+    long idx = strtol(v, &end, 10);
+    int by_number = !is_auto && *v && !*end;
+    for (int i = 0; ids && i < n; i++) {
+        const char *name = SDL_GetDisplayName(ids[i]);
+        if (log) rt_log("gfx: display %d: %s", i + 1, name ? name : "?");
+        if (found || !name) continue;
+        if (is_auto ? !strcmp(name, start) : by_number ? idx == i + 1 : SDL_strcasestr(name, v) != NULL) found = ids[i];
+    }
+    SDL_free(ids);
+    if (log && !found) rt_log("gfx: MKW_DISPLAY=%s matches no display: the system's", is_auto ? start : v);
+    return found;
+}
+
+void gfx_note_start_display(SDL_Window *w) {
+    const char *name = w ? SDL_GetDisplayName(SDL_GetDisplayForWindow(w)) : NULL;
+    if (name && *name) plat_setenv("MKW_START_DISPLAY", name);
+}
+
+// The window onto MKW_DISPLAY's display (centred), when it is set and the window is elsewhere.
+static void move_to_chosen_display(int log) {
+    SDL_DisplayID d = chosen_display(log);
+    if (!d || SDL_GetDisplayForWindow(g_win) == d) return;
+    int fs = is_fullscreen();
+    if (fs) SDL_SetWindowFullscreen(g_win, false);
+    SDL_SetWindowPosition(g_win, (int)SDL_WINDOWPOS_CENTERED_DISPLAY(d), (int)SDL_WINDOWPOS_CENTERED_DISPLAY(d));
+    SDL_SyncWindow(g_win);
+    // Wayland places windows itself: only a fullscreen window goes to the display asked for (set_fullscreen)
+    if (log) rt_log("gfx: window %s display %s (MKW_DISPLAY)", SDL_GetDisplayForWindow(g_win) == d ? "moved to" :
+                    "left where the system put it, fullscreen goes to", SDL_GetDisplayName(d));
+    if (fs) SDL_SetWindowFullscreen(g_win, true);
+}
+
+// Before the window goes fullscreen: the mode it takes, exclusive or the desktop's (SDL keeps it for the next time).
+static void choose_fullscreen_mode(void) {
+    move_to_chosen_display(0);
+    SDL_DisplayMode m;
+    SDL_DisplayID d = chosen_display(0);
+    if (exclusive_mode(d ? d : SDL_GetDisplayForWindow(g_win), &m)) {
+        if (SDL_SetWindowFullscreenMode(g_win, &m))
+            rt_log("gfx: exclusive fullscreen %dx%d at %.2f Hz (MKW_FULLSCREEN_MODE=%s)", m.w, m.h, m.refresh_rate,
+                   cfg_value("MKW_FULLSCREEN_MODE"));
+        else {
+            rt_log("gfx: exclusive fullscreen refused (%s), borderless fullscreen instead", SDL_GetError());
+            SDL_SetWindowFullscreenMode(g_win, NULL);
+        }
+    } else
+        SDL_SetWindowFullscreenMode(g_win, NULL);
+}
 
 // The window's size in its units for w x h pixels.
 static void set_pixel_size(int w, int h) {
@@ -85,17 +167,29 @@ static void set_pixel_size(int w, int h) {
     SDL_SetWindowSize(g_win, (int)(w / density + 0.5f), (int)(h / density + 0.5f));
 }
 
+// A window that could not be moved before (Wayland) goes to MKW_DISPLAY's display once it is fullscreen: there SDL takes
+// the position as the display to cover.
+static void fullscreen_to_chosen_display(void) {
+    SDL_DisplayID d = chosen_display(0);
+    if (!d || !is_fullscreen() || SDL_GetDisplayForWindow(g_win) == d) return;
+    SDL_SetWindowPosition(g_win, (int)SDL_WINDOWPOS_CENTERED_DISPLAY(d), (int)SDL_WINDOWPOS_CENTERED_DISPLAY(d));
+    SDL_SyncWindow(g_win);
+}
+
 static void set_fullscreen(int on) {
     input_cursor_suspend(1);
-    SDL_SetWindowFullscreen(g_win, on);   // the desktop's mode: borderless over the display
+    if (on) choose_fullscreen_mode();   // borderless in the desktop's mode, or MKW_FULLSCREEN_MODE's exclusive one
+    SDL_SetWindowFullscreen(g_win, on);
     SDL_SyncWindow(g_win);
+    if (on) fullscreen_to_chosen_display();
     input_cursor_suspend(0);
 }
 
 // Window thread: the window takes the size and fullscreen state of the settings when they changed. A window resized by
 // hand keeps its size when another setting changes.
 static void apply_settings(void) {
-    int size_changed = strcmp(cfg_value("PW_WINDOW_SIZE"), g_applied_size) != 0, fs = gfx_cfg_fullscreen();
+    int size_changed = strcmp(cfg_value("MKW_WINDOW_SIZE"), g_applied_size) != 0, fs = gfx_cfg_fullscreen();
+    int mode_changed = strcmp(cfg_value("MKW_FULLSCREEN_MODE"), g_applied_mode) != 0;
     int fs_changed = fs != g_applied_fs;
     note_applied();
     if (size_changed) {
@@ -103,9 +197,16 @@ static void apply_settings(void) {
         gfx_cfg_window_size(&w, &h);
         if (is_fullscreen()) SDL_SetWindowFullscreen(g_win, false);
         set_pixel_size(w, h);
-        if (is_fullscreen() || (fs && !fs_changed)) SDL_SetWindowFullscreen(g_win, true);
+        if (is_fullscreen() || (fs && !fs_changed)) {
+            choose_fullscreen_mode();
+            SDL_SetWindowFullscreen(g_win, true);
+        }
     }
     if (fs_changed && fs != is_fullscreen()) set_fullscreen(fs);
+    else if (mode_changed && is_fullscreen()) {   // already fullscreen: the new mode now
+        choose_fullscreen_mode();
+        SDL_SyncWindow(g_win);
+    }
 }
 
 void gfx_window_apply_settings(void) {
@@ -114,6 +215,16 @@ void gfx_window_apply_settings(void) {
 
 void gfx_window_request_close(void) {
     if (g_win) post(EV_CLOSE);
+}
+
+// Close game: the same end on the window thread, then the start screen again (gfx_present.c, main.c).
+void gfx_window_request_to_start(void) {
+    if (g_win) post(EV_TO_START);
+}
+
+// Restart game: the same end on the window thread, then the game again (gfx_present.c, main.c).
+void gfx_window_request_restart(void) {
+    if (g_win) post(EV_RESTART);
 }
 
 // ---- the display's refresh rate and size
@@ -136,15 +247,75 @@ int gfx_window_monitor_size(int *w, int *h) {
 
 static int video_up(void);
 
+// The 16:9 modes display d lists, as MKW_FULLSCREEN_MODE values, largest first (SDL's order).
+static int list_modes(SDL_DisplayID d, char (*vals)[24], int max) {
+    int n = 0, k = 0;
+    SDL_DisplayMode **m = SDL_GetFullscreenDisplayModes(d, &n);
+    for (int i = 0; m && i < n && k < max; i++) {
+        if (m[i]->w * 9 != m[i]->h * 16 || m[i]->h < 360) continue;
+        char v[24];
+        snprintf(v, sizeof v, "%dx%d@%d", m[i]->w, m[i]->h, (int)(m[i]->refresh_rate + 0.5f));
+        int dup = 0;
+        for (int j = 0; j < k && !dup; j++) dup = !strcmp(vals[j], v);
+        if (!dup) snprintf(vals[k++], sizeof vals[0], "%s", v);
+    }
+    SDL_free(m);
+    return k;
+}
+
+// The game's menu asks for the modes every frame it shows the row, from another thread, and SDL's display calls belong
+// to the window's: the window thread lists them when they can change, and the menu copies the list without waiting.
+enum { FS_MODES = 32 };
+static PlatMutex g_modes_lock = PLAT_MUTEX_INIT;
+static char g_modes[FS_MODES][24];
+static int g_nmodes;
+
+static void modes_update(void) {
+    char v[FS_MODES][24];
+    SDL_DisplayID d = chosen_display(0);
+    int n = list_modes(d ? d : SDL_GetDisplayForWindow(g_win), v, FS_MODES);
+    plat_mutex_lock(&g_modes_lock);
+    memcpy(g_modes, v, sizeof v[0] * (size_t)n);
+    g_nmodes = n;
+    plat_mutex_unlock(&g_modes_lock);
+}
+
+int gfx_window_fullscreen_modes(char (*vals)[24], int max) {
+    if (g_win) {
+        plat_mutex_lock(&g_modes_lock);
+        int n = g_nmodes < max ? g_nmodes : max;
+        memcpy(vals, g_modes, sizeof vals[0] * (size_t)n);
+        plat_mutex_unlock(&g_modes_lock);
+        return n;
+    }
+    // the start screen: SDL's video is up on its own thread, this one, and there is no game window
+    if (!SDL_WasInit(SDL_INIT_VIDEO)) return 0;
+    SDL_DisplayID d = chosen_display(0);
+    SDL_Window *w = SDL_GetKeyboardFocus();   // the start screen's window: where the game will open
+    return list_modes(d ? d : w ? SDL_GetDisplayForWindow(w) : SDL_GetPrimaryDisplay(), vals, max);
+}
+
 // The lines of the picture the window will show, for the game's output size before the window exists
-// (patches.c): the monitor's in fullscreen (its desktop mode, in pixels), else PW_WINDOW_SIZE's. 0 when unknown.
+// (patches.c): the monitor's in fullscreen (its desktop mode, in pixels), else MKW_WINDOW_SIZE's. 0 when unknown.
+// With 3D that gives each eye half of the window in its own shape (MKW_STEREO sbs-full, ou-full), that half.
+static int window_shape(int *w, int *h);
 int gfx_window_shape(int *w, int *h) {
+    if (!window_shape(w, h)) return 0;
+    GfxEyes e;
+    gfx_eyes_layout(vk_st_mode(), *w, *h, 0, &e);
+    *w = e.vw, *h = e.vh;
+    return 1;
+}
+static int window_shape(int *w, int *h) {
     if (!gfx_cfg_fullscreen()) {
         gfx_cfg_window_size(w, h);
         return *h > 0;
     }
     if (!video_up()) return 0;
-    const SDL_DisplayMode *m = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay());
+    SDL_DisplayMode ex;   // exclusive fullscreen: the mode the display will switch to
+    SDL_DisplayID display = chosen_display(0);
+    if (!display) display = g_win ? SDL_GetDisplayForWindow(g_win) : SDL_GetPrimaryDisplay();
+    const SDL_DisplayMode *m = exclusive_mode(display, &ex) ? &ex : SDL_GetDesktopDisplayMode(display);
     if (!m) return 0;
     *w = (int)(m->w * m->pixel_density + 0.5f), *h = (int)(m->h * m->pixel_density + 0.5f);
     return 1;
@@ -173,6 +344,8 @@ static void handle(const SDL_Event *e) {
         return;
     }
     if (e->type == g_ev_base + EV_CLOSE) gfx_window_closed();
+    if (e->type == g_ev_base + EV_TO_START) gfx_window_closed_to_start();
+    if (e->type == g_ev_base + EV_RESTART) gfx_window_closed_restart();
     if (!g_win) return;
     input_sdl_event(e);
     menu_sdl_event(e);
@@ -180,7 +353,7 @@ static void handle(const SDL_Event *e) {
     case SDL_EVENT_KEY_DOWN:
         if (e->key.scancode == SDL_SCANCODE_F11 && !e->key.repeat) {
             set_fullscreen(!is_fullscreen());
-            cfg_set("PW_FULLSCREEN", is_fullscreen() ? "1" : "0");   // the menu shows it; the next start keeps it
+            cfg_set("MKW_FULLSCREEN", is_fullscreen() ? "1" : "0");   // the menu shows it; the next start keeps it
             cfg_save();
             note_applied();
         }
@@ -197,7 +370,12 @@ static void handle(const SDL_Event *e) {
     case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:
         density_update();
         refresh_rate_update();
+        modes_update();
         gfx_window_mark_dirty();
+        break;
+    case SDL_EVENT_DISPLAY_ADDED:
+    case SDL_EVENT_DISPLAY_REMOVED:
+        modes_update();
         break;
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
     case SDL_EVENT_WINDOW_FOCUS_LOST:
@@ -213,12 +391,12 @@ static void handle(const SDL_Event *e) {
 void app_icon_set(SDL_Window *w);   // build/obj/rt/app_icon.c, drawn by tools/build/icon.py
 
 // Started by Steam on a Wayland desktop (cfg_steam_video_driver): XWayland lets Steam give the controller to the game,
-// but SDL's X11 driver cannot tell HDR (wsys_hdr: SDR there). So X11 only when the picture is SDR anyway: PW_HDR off,
+// but SDL's X11 driver cannot tell HDR (wsys_hdr: SDR there). So X11 only when the picture is SDR anyway: MKW_HDR off,
 // or no display in HDR as Wayland reports it (SDL fills the displays' HDR from wp_color_management at init, no window).
 static const char *steam_video_driver(void) {
     const char *drv = cfg_steam_video_driver();
     if (!drv) return NULL;
-    int hdr = 0, hdr_off = !strcmp(cfg_value("PW_HDR"), "off");
+    int hdr = 0, hdr_off = !strcmp(cfg_value("MKW_HDR"), "off");
     if (!hdr_off) {
         SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "wayland");
         if (SDL_InitSubSystem(SDL_INIT_VIDEO)) {
@@ -233,11 +411,11 @@ static const char *steam_video_driver(void) {
     }
     if (hdr) {
         rt_log("gfx: started by Steam in a Wayland session with a display in HDR: native Wayland keeps HDR, Steam may "
-               "not give the controller to the game (PW_HDR=off for SDL's %s driver)", drv);
+               "not give the controller to the game (MKW_HDR=off for SDL's %s driver)", drv);
         return NULL;
     }
     rt_log("gfx: started by Steam in a Wayland session, SDR (%s): SDL's %s driver, so Steam sees the window take the "
-           "focus (PW_STEAM_X11=0 for native Wayland)", hdr_off ? "PW_HDR off" : "no display in HDR", drv);
+           "focus (MKW_STEAM_X11=0 for native Wayland)", hdr_off ? "MKW_HDR off" : "no display in HDR", drv);
     return drv;
 }
 
@@ -247,13 +425,30 @@ static void window_main(void *arg) {
     // Wayland's app id: the desktop file and the taskbar match it. Our background runs take another one, so a
     // compositor rule can keep them from taking the focus without touching the player's window (KWin ignores
     // NOT_FOCUSABLE on a new window: tools/run/kwin-rule.sh).
-    const char *bg = cfg_get("PW_BACKGROUND_WINDOW");
-    SDL_SetHint(SDL_HINT_APP_ID, bg && strcmp(bg, "0") ? "portworld-run" : "portworld");
+    const char *bg = cfg_get("MKW_BACKGROUND_WINDOW");
+    SDL_SetHint(SDL_HINT_APP_ID, bg && strcmp(bg, "0") ? "mkw-recomp-run" : "mkw-recomp");
     SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "0");
+    // A controller keeps working while another window has the focus. SDL drops joystick events for an unfocused
+    // window unless this hint is set, so a pad went dead as soon as the player alt-tabbed to a second screen (couch
+    // play with the game on a TV while the PC is used for something else). The keyboard and mouse stay gated on the
+    // focus in input.c, where ikb_foreground() decides; the gamepad is read whatever the focus says.
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    // SDL's HIDAPI driver joins a left and a right Joy-Con into one Pro-like pad (its default); MKW_JOYCON_COMBINE=0
+    // keeps them apart, each a mini-gamepad, so two players can share the pair (discord help, discussion #814).
+    const char *joycon = cfg_get("MKW_JOYCON_COMBINE");
+    if (joycon && !strcmp(joycon, "0")) SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_COMBINE_JOY_CONS, "0");
     const char *steam_drv = steam_video_driver();   // started by Steam on a Wayland desktop, SDR: XWayland
     if (steam_drv) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, steam_drv);
     g_video_ok = SDL_Init(SDL_INIT_VIDEO);
-    if (!g_video_ok) rt_log("gfx: SDL video init failed (%s)", SDL_GetError());
+    if (!g_video_ok && steam_drv) {   // the driver asked for Steam's sake: without it, as if started from the desktop
+        rt_log("gfx: SDL's %s driver does not start (%s): SDL's own choice", steam_drv, SDL_GetError());
+        SDL_ResetHint(SDL_HINT_VIDEO_DRIVER);
+        g_video_ok = SDL_Init(SDL_INIT_VIDEO);
+    }
+    if (!g_video_ok) {
+        rt_log("gfx: SDL video init failed (%s)", SDL_GetError());
+        cfg_video_failed(SDL_GetError(), g_video_err, sizeof g_video_err);
+    }
     // SDL's Vulkan queries need its Vulkan loader, which a window would load at creation: the instance and the device
     // are made before the window.
     else if (!SDL_Vulkan_LoadLibrary(NULL)) {
@@ -270,6 +465,7 @@ static void window_main(void *arg) {
         SDL_Event e;
         if (SDL_WaitEventTimeout(&e, 100)) handle(&e);
         else input_sdl_idle();   // a cursor change requested from another thread meanwhile
+        input_sdl_screen_keep();
     }
 }
 
@@ -284,6 +480,8 @@ static int video_up(void) {
     plat_once(&g_thread_once, video_start, NULL);
     return g_video_ok;
 }
+
+const char *gfx_window_failed(void) { return g_video_err[0] ? g_video_err : NULL; }
 
 int gfx_window_vk_extensions(const char **out, int max) {
     if (!video_up()) return 0;
@@ -309,14 +507,14 @@ static void open_window(void *arg) {
     (void)arg;
     int w, h;
     gfx_cfg_window_size(&w, &h);
-    // PW_BACKGROUND_WINDOW=1 (our runs and replays, never the player's default): the window opens without taking the
+    // MKW_BACKGROUND_WINDOW=1 (our runs and replays, never the player's default): the window opens without taking the
     // focus or coming to the front, so a run started by an agent does not interrupt whoever is at the desktop (Adrià,
-    // 07/11/2026). The game would pause without focus: the run scripts pin it with PW_ASSUME_FOCUS.
+    // 07/11/2026). The game would pause without focus: the run scripts pin it with MKW_ASSUME_FOCUS.
     // =hidden (mkw --replay): no window on screen at all; the presents are read back from their textures.
-    const char *bg = cfg_get("PW_BACKGROUND_WINDOW");
+    const char *bg = cfg_get("MKW_BACKGROUND_WINDOW");
     int background = bg && strcmp(bg, "0"), hidden = bg && !strcmp(bg, "hidden");
     if (background) SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
-    g_win = SDL_CreateWindow("Port World", w, h,
+    g_win = SDL_CreateWindow("MKW Recomp", w, h,
                              SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY |
                                  (background ? SDL_WINDOW_NOT_FOCUSABLE : 0) | (hidden ? SDL_WINDOW_HIDDEN : 0));
     if (!g_win) {
@@ -325,11 +523,18 @@ static void open_window(void *arg) {
     }
     app_icon_set(g_win);
     set_pixel_size(w, h);   // w x h were window units; the setting is in pixels
+    move_to_chosen_display(1);   // MKW_DISPLAY: before the size, density and refresh of its display are read
     density_update();
     note_applied();
     refresh_rate_update();
-    if (background) rt_log("gfx: window opened in the background, not focusable (PW_BACKGROUND_WINDOW)");
-    if (gfx_cfg_fullscreen() && !background) SDL_SetWindowFullscreen(g_win, true);
+    modes_update();
+    if (background) rt_log("gfx: window opened in the background, not focusable (MKW_BACKGROUND_WINDOW)");
+    if (gfx_cfg_fullscreen() && !background) {
+        choose_fullscreen_mode();
+        SDL_SetWindowFullscreen(g_win, true);
+        SDL_SyncWindow(g_win);
+        fullscreen_to_chosen_display();
+    }
     SDL_SyncWindow(g_win);
     input_sdl_window(g_win);
     open_ok = 1;
@@ -362,20 +567,27 @@ void wsys_client_size(int *w, int *h) {
     if (g_win) SDL_GetWindowSizeInPixels(g_win, w, h);
 }
 
-int wsys_hdr(float *sdr_white, float *headroom) {
+int wsys_hdr(float *sdr_white, float *headroom) { return wsys_hdr_of(g_win, sdr_white, headroom); }
+
+int wsys_hdr_of(void *window, float *sdr_white, float *headroom) {
     *sdr_white = *headroom = 0;
-    if (!g_win) return -1;
-    SDL_PropertiesID p = SDL_GetWindowProperties(g_win);
+    SDL_Window *win = window;
+    if (!win) return -1;
+    SDL_PropertiesID p = SDL_GetWindowProperties(win);
     if (!p || !SDL_HasProperty(p, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN)) return -1;
     // SDL's X11 driver sets the property but never to true (it cannot know). Inside gamescope (its Xwayland: Steam
     // Deck's game mode) that is unknown, so the surface's formats decide (gfx_hdr.c: HDR10 only with its HDR on); hdr5,
     // 12/11/2026, was "not in HDR" there. Elsewhere on X11 it stays SDR: a driver may list HDR10 on an SDR screen.
-    const char *drv = SDL_GetCurrentVideoDriver();
+    // MKW_HDR_FORCE=1 makes the same call anywhere: on a Wayland session whose display is in HDR but whose window SDL
+    // reports SDR, the window stayed SDR (Linux, 22/11/2026); with it, the surface's HDR10 format turns HDR on.
+    const char *drv = SDL_GetCurrentVideoDriver(), *force = cfg_get("MKW_HDR_FORCE");
     int gamescope = drv && !strcmp(drv, "x11") && SDL_getenv("GAMESCOPE_WAYLAND_DISPLAY");
-    if (!SDL_GetBooleanProperty(p, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false)) return gamescope ? -1 : 0;
+    int forced = force && *force && strcmp(force, "0");
+    int on = SDL_GetBooleanProperty(p, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false);
+    if (!on && (gamescope || forced)) return -1;
     *sdr_white = SDL_GetFloatProperty(p, SDL_PROP_WINDOW_SDR_WHITE_LEVEL_FLOAT, 0.0f);
     *headroom = SDL_GetFloatProperty(p, SDL_PROP_WINDOW_HDR_HEADROOM_FLOAT, 0.0f);
-    return 1;
+    return on;
 }
 
 int wsys_minimized(void) { return g_win && (SDL_GetWindowFlags(g_win) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN)); }

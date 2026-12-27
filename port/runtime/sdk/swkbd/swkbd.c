@@ -1,21 +1,22 @@
-// Copyright (c) 2026 MacNativeGames contributors. MIT License.
-// The ShowKeyboardArg offsets, the UTF-8/UTF-16 conversions, the disabled-key filter and the result codes.
-// The text entry is a window of the host (swkbd.h text_entry_run: swkbd_sdl.c).
+// Adapted from MacNativeGames games/totk/runtime/swkbd_host.c @ b75be8cf (MIT, Copyright (c) 2026 MacNativeGames
+// contributors): the ShowKeyboardArg offsets, the UTF-8/UTF-16 conversions, the disabled-key filter and the result codes.
+// The macOS text bar is replaced by a window of the host (swkbd.h text_entry_run: swkbd_sdl.c).
 //
 // nn::swkbd::ShowKeyboard: text entry for the game. On the Switch the call starts the keyboard library applet, which
 // takes the screen until the player confirms or cancels. MKW 1.0.0 imports it once (one call site, with MakePreset,
 // SetHeaderText, SetGuideText and SetSubText: tools/analisis/bin/q.py imports swkbd); what it asks for is not traced yet.
 //
 // Front end: text_entry_run (swkbd.h), run on the guest thread that called (the call blocks, as on the Switch). The thread gives its virtual core up meanwhile, so the other guest threads keep running; it holds no
-// lock across the wait. The text starts as the game's initial text, else a default name from the catalog (ui_text.c),
-// selected, so a controller can confirm it: A = OK, B = cancel (each after it was seen released); Enter / Esc and the
-// buttons work too. While the window is open, and after it closes until everything is released, the game reads no
-// input (input_block). text_entry_run is the only front-end seam: an overlay (ImGui) can replace it.
+// lock across the wait. The text starts as the game's initial text, else a default name from the catalog (ui_text.c).
+// The entry is drawn by the overlay on the present path (swkbd_sdl.c: the UI kit's number pad or keyboard in the
+// native overlay, the menu's keypad with the classic UI), which a controller, the keys and the mouse work. While it is
+// up, and after it closes until everything is released, the game reads no input (input_block). text_entry_run is the
+// only front-end seam.
 //
 // Environment:
-//   PW_SWKBD_ANSWER=<text>|<cancel>|<initial>   answer without a window (probes, scripted runs); <initial> keeps the
+//   MKW_SWKBD_ANSWER=<text>|<cancel>|<initial>   answer without a window (probes, scripted runs); <initial> keeps the
 //                                                 starting text (the game's, else the default name)
-//   PW_SWKBD_TEST=ok|cancel                     open the window, then press OK / Cancel on the first timer tick
+//   MKW_SWKBD_TEST=ok|cancel                     open the window, then press OK / Cancel on the first timer tick
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -163,7 +164,7 @@ static void ov_show_keyboard(Cpu *c) {
     uint16_t u[KB_LIMIT * 2 + 1];
     size_t n = 0;
     int confirmed;
-    const char *forced = cfg_get("PW_SWKBD_ANSWER");
+    const char *forced = cfg_get("MKW_SWKBD_ANSWER");
     int away = kern_core_away();
     plat_mutex_lock(&one);
     request_from(arg, &req);
@@ -196,7 +197,7 @@ static void ov_show_keyboard(Cpu *c) {
     if (req.password) snprintf(shown, sizeof shown, "(password, %zu units, not logged)", n);
     rt_log("swkbd: from %s: \"%s\" (%d-%d units, disabled keys %#x, %s out, %s start)%s -> %s%s%s",
            ldr_describe(c->x[30] - 4, lr, sizeof lr), prompt, req.min_len, req.max_len, req.disabled,
-           utf8 ? "UTF-8" : "UTF-16", req.game_initial ? "game" : "default", forced && *forced ? " [PW_SWKBD_ANSWER]" : "",
+           utf8 ? "UTF-8" : "UTF-16", req.game_initial ? "game" : "default", forced && *forced ? " [MKW_SWKBD_ANSWER]" : "",
            confirmed ? "\"" : "cancelled", confirmed ? shown : "", confirmed ? "\"" : "");
     plat_mutex_unlock(&one);
     kern_core_back(&away);

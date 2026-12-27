@@ -1,4 +1,5 @@
-// Copyright (c) 2026 MacNativeGames contributors. MIT License.
+// Adapted from MacNativeGames games/totk/runtime/motion_fusion.c @ b75be8cf (MIT, Copyright (c) 2026 MacNativeGames
+// contributors).
 // Six-axis sensor states (nn::hid::SixAxisSensorState) from gyro and accelerometer samples. Input per sample, in the
 // Switch controller frame (x to the right, y toward the top edge, z out of the face): acceleration in G including
 // gravity, as gravity reads (lying face up z = -1 G), and rotation rate in rad/s. Output per sample, as the Switch
@@ -146,4 +147,27 @@ void motion_restart(MotionFusion *m) {
     plat_mutex_lock(&m->lock);
     m->restart = 1;
     plat_mutex_unlock(&m->lock);
+}
+
+// The shake action (discussion #1203): a controller shaken along its long side at SHAKE_HZ, as a hand shakes a Joy-Con:
+// SHAKE_G of acceleration along y with the flick's rotation about x (SHAKE_REV revolutions/s), added to what the sensor
+// reads. A state at rest is one sample every SHAKE_STEP_NS (the Switch's sensor runs at 200 Hz).
+#define SHAKE_HZ 6.0
+#define SHAKE_G 2.5
+#define SHAKE_REV 1.5
+enum { SHAKE_STEP_NS = 5000000 };
+
+void motion_shake(MotionState *s, int n, int64_t held_ns, uint64_t now_ns) {
+    int64_t t = held_ns;   // this state's time since the press: the newest is now, each older one its delta before
+    for (int i = 0; i < n && held_ns >= 0 && t >= 0; i++) {
+        if (!s[i].delta_ns) {
+            s[i].delta_ns = SHAKE_STEP_NS;
+            s[i].sampling = (int64_t)(now_ns / SHAKE_STEP_NS) - i;
+            s[i].attributes |= 1;
+        }
+        double ph = 2.0 * M_PI * SHAKE_HZ * (double)t / 1e9;
+        s[i].acc[1] += (float)(SHAKE_G * sin(ph));
+        s[i].gyro[0] += (float)(SHAKE_REV * cos(ph));
+        t -= s[i].delta_ns;
+    }
 }

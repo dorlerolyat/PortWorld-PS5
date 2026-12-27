@@ -16,7 +16,7 @@
 #include "vk_tex_internal.h"
 #include "platform/platform.h"
 
-// ---------------------------------------------------------------- aliases (PW_TEX_ALIAS)
+// ---------------------------------------------------------------- aliases (MKW_TEX_ALIAS)
 // Bytes per block and block size of the image's VkFormat (ASTC decodes to RGBA8, RGB expands to RGBA); 0 when the
 // VkFormat substitutes another one of unknown size.
 static int img_block(const Tex *e, int *bw, int *bh) {
@@ -49,7 +49,7 @@ static int alias_has_gpu_content(const Tex *src) {
 // Maxwell reads the same bytes through both descriptors: src's content goes into the new image e at the replay's
 // current position, before any later command of the submission uses e. Through a buffer, since bound images share
 // their memory and image copies may not overlap; e leaves UNDEFINED between the two halves, so its first transition
-// cannot clobber src's bytes before they are read. 0 when no replay is recording (e is then not initialised yet).
+// cannot clobber src's bytes before they are read. 1 copied, 0 needs initialisation, -1 leave a live alias alone.
 static int alias_copy(Tex *e, const Tex *src) {
     int reopen;
     VkCommandBuffer cb = vk_exec_inline_begin(&reopen);
@@ -60,7 +60,7 @@ static int alias_copy(Tex *e, const Tex *src) {
             rt_log("vk: alias copy %#llx: levels dropped %u and %u differ: not copied", (unsigned long long)e->pub.addr,
                    e->pub.drop, src->pub.drop);
         vk_exec_inline_end(reopen);
-        return 1;
+        return -1;
     }
     int bw, bh, bpb = img_block(e, &bw, &bh);
     uint32_t levels = e->pub.levels < src->pub.levels ? e->pub.levels : src->pub.levels;
@@ -102,6 +102,29 @@ static int alias_copy(Tex *e, const Tex *src) {
     return 1;
 }
 
+// Replacing the only remaining image transfers its write-back responsibility. A partial copy cannot stand
+// for all its bytes, and only a mirrored source has the CPU write history needed by a mirrored destination.
+static int released_match(const Tex *e, const Tex *src) {
+    return e->pub.drop == src->pub.drop && e->pub.levels == src->pub.levels && e->pub.layers == src->pub.layers &&
+           e->pub.mirrored == src->pub.mirrored && alias_compatible(e, src) && alias_has_gpu_content(src);
+}
+
+static void inherit_released(Tex *e, Tex *src) {
+    src->seen = submit_epoch;   // destroy_idle must wait for the copy
+    e->pub.gpu_owned = 1;
+    e->wr_fence = vk_exec_recording_fence();
+    if (!e->pub.mirrored) return;
+    // Preserve the original render order and CPU baseline. Taking a new snapshot here could mask a newer CPU write.
+    e->gpu_dirty = 1;
+    e->gpu_gen = src->gpu_gen;
+    e->gpu_base = src->gpu_base;
+    src->gpu_base = NULL;
+    e->gpu_seq = src->gpu_seq;
+    e->gpu_fence = e->wr_fence;
+    if (wb_at_fence(&e->t.d, e->t.L.size)) __atomic_store_n(&small_pending, 1, __ATOMIC_RELEASE);
+    own_add(e);
+}
+
 // The entries at a storage address, chained by next_at (ui/glyphs/glyphs.c re-uploads all of them). Texture lock held.
 Tex *entries_at(uint64_t addr) { return nvn_hm_get(&by_addr, &addr); }
 
@@ -111,36 +134,59 @@ Tex *entry_of(const tex_t *t) {
     Tex *e = nvn_hm_get(&by_key, &k);
     if (!e) {
         if (tex_alias < 0) {
-            tex_alias = cfg_bool("PW_TEX_ALIAS");
+            tex_alias = cfg_bool("MKW_TEX_ALIAS");
             rt_log("vk: texture aliases: %s", tex_alias ? "a new image takes the live image's content" : "a new image starts empty");
         }
         if (!(e = create_tex(t, &k, tex_alias))) return NULL;
         perf_count(PERF_CNT_TEX_NEW);
-        long long flk_gap = vk_tex_flk_on() ? vk_tex_flk_gone_gap(&k) : -2;
-        int flk_alias = 0;
-        vk_texture_trim_returned(&k);   // PW_TRIM_GUARD (vk_tex_evict.c): a texture a trim took, made again
         // released entries of another descriptor at this address are replaced by the new one; a live one holding
-        // GPU-written content is the alias source, preferring the one that differs only in swizzle (same_but_swizzle)
-        int alias = 0;
-        Tex *src = NULL;
+        // GPU-written content is the alias source (preferring same_but_swizzle), falling back to a compatible released
+        // one before destroying it (#996 precaution: a released GPU target re-opened under another descriptor).
+        int alias = 0, replaced = 0;
+        Tex *src = NULL, *rel_src = NULL;
         for (Tex *p = nvn_hm_get(&by_addr, &k.addr), *nx; p; p = nx) {
             nx = p->next_at;
-            if (p->released) { destroy_idle(p); continue; }
-            alias = 1;
+            if (p->released) {
+                if (tex_alias && (!rel_src || (same_but_swizzle(&p->key, &k) && !same_but_swizzle(&rel_src->key, &k))) &&
+                    released_match(e, p)) {
+                    if (rel_src) destroy_idle(rel_src), replaced++;
+                    rel_src = p;
+                } else {
+                    destroy_idle(p), replaced++;
+                }
+                continue;
+            }
+            alias++;
             if (tex_alias && (!src || (same_but_swizzle(&p->key, &k) && !same_but_swizzle(&src->key, &k))) &&
                 alias_compatible(e, p) && alias_has_gpu_content(p))
                 src = p;
         }
+        int from_rel = !src && rel_src != NULL;
+        if (from_rel) src = rel_src;
         if (alias) perf_count(PERF_CNT_TEX_ALIAS);
+        // MKW_TEX_NEW_LOG=<lines> (diagnosis, off): a line for each new texture entry, up to that many: is the game
+        // making new images each frame (Longshot 4c1a3ac0: a shadow map whose side drifted by a few texels a frame made
+        // one new render target a frame), and over storage it used before? pready1 counted 7.4 a frame while driving.
+        static int new_log = -1;
+        if (new_log < 0) new_log = cfg_get("MKW_TEX_NEW_LOG") ? atoi(cfg_get("MKW_TEX_NEW_LOG")) : 0;
+        if (new_log > 0) {
+            new_log--;
+            rt_log("vk: new texture %#llx %ux%ux%u fmt %#x target %d levels %u flags %#x frame %llu: replaces %d released, "
+                   "beside %d live", (unsigned long long)k.addr, t->d.width, t->d.height, t->d.depth, t->d.format,
+                   t->d.target, t->d.levels, t->d.flags, (unsigned long long)gfx_frame_next(),
+                   replaced + (rel_src != NULL), alias);
+        }
         if (tex_alias) {
-            if (src && alias_copy(e, src)) {
-                n_alias_copied++, flk_alias = 1;
+            int copied = src ? alias_copy(e, src) : 0;
+            if (copied > 0) {
+                n_alias_copied++;
+                if (from_rel) inherit_released(e, src);
                 if (e->pub.mirrored) {   // the content is src's GPU render, newer than the storage bytes
                     vk_mem_changed(e->pub.addr, e->t.L.size, 0, &e->wgen);
                     e->uploaded = 1;
                     e->pub.gpu_owned = 1;
                 }
-            } else {
+            } else if (!copied) {
                 init_image(e, vk_upload_begin());
                 vk_upload_end();
                 if (alias) {
@@ -149,16 +195,14 @@ Tex *entry_of(const tex_t *t) {
                 }
             }
         }
-        if (flk_gap > -2) vk_tex_flk_new(e, flk_gap, flk_alias);
+        if (rel_src) destroy_idle(rel_src), replaced++;
         e->next_at = nvn_hm_get(&by_addr, &k.addr);
         nvn_hm_put(&by_addr, &k.addr, e);
         nvn_hm_put(&by_key, &k, e);
         tex_gen_bump(k.addr);
     }
-    if (e->released) {
-        if (!e->pub.mirrored || e->pub.gpu_owned || e->gpu_dirty) vk_tex_note_gpu_rel_reused();
-        e->released = 0, nreleased--, rel_unlink(e), tex_gen_bump(k.addr);
-    }
+    if (e->pf) tex_pf_first_use(e, e->n_up);   // a lookup outside the slots (copies, vk_texture_get) uses it too
+    if (e->released) e->released = 0, nreleased--, rel_unlink(e), tex_gen_bump(k.addr);
     e->t = *t;
     return e;
 }
@@ -175,10 +219,26 @@ void vk_texture_debug(const VkTexImage *img, uint32_t *uploads, int *last_change
     unlock();
 }
 
+// Shared-lock read fast path: in 2P split-screen parallel replay chunks contended on tex_lock (~81 ms waits/60 frames
+// across vk_texture_lock, vk_texture_gpu_written, vk_texture_get and vk_texture_by_id; paired A/B on Ryzen 5 5600 +
+// RX 6600 XT 1080p: -0.26 ms/frame mean, -0.50 ms median, replay -0.33 ms).
 const VkTexImage *vk_texture_get(const tex_t *t) {
     if (!t || !t->mem) return NULL;
+    TexKey k;
+    make_key(t, &k);
+    lock_shared();
+    Tex *e = nvn_hm_get(&by_key, &k);
+    if (e && !e->pf && !e->released && (!e->pub.mirrored || e->pub.gpu_owned) &&
+        !memcmp(&e->t, t, sizeof *t) && !vk_guard_on()) {
+        uint32_t ep = __atomic_load_n(&submit_epoch, __ATOMIC_RELAXED);
+        if (__atomic_load_n(&e->seen, __ATOMIC_RELAXED) != ep)
+            __atomic_store_n(&e->seen, ep, __ATOMIC_RELAXED);
+        unlock_shared();
+        return &e->pub;
+    }
+    unlock_shared();
     lock();
-    Tex *e = entry_of(t);
+    e = entry_of(t);
     if (e) make_fresh(e), e->seen = submit_epoch;
     if (e && vk_guard_on()) vk_guard_note(&e->use);
     unlock();
@@ -210,10 +270,20 @@ int vk_texture_capture_state(const tex_t *t, uint32_t recent) {
 // e was written by the GPU in the submission being recorded (texture lock held): no re-upload from storage, and a
 // mirrored texture is written back to it (small ones at the fence, wb_at_fence)
 static void gpu_written_locked(Tex *e) {
+    // Its queued cache reads land (or fail, and it is uploaded anew through the GPU encoder) before it is GPU-owned:
+    // make_fresh does not look at a GPU-owned texture again, and a partial write would keep a failed read's zeros around
+    // it. Checked before make_fresh and again after it, which may have queued a new read; then the ticket is done with.
+    if (e->texpre_ticket) vk_texpre_reads_wait();
     make_fresh(e);   // a partial write keeps what the storage held before
+    if (e->texpre_ticket) {
+        vk_texpre_reads_wait();
+        if (vk_texpre_failed(e->texpre_ticket)) upload_again(e);   // its key is bad now: the GPU encoder, no ticket
+    }
+    e->texpre_ticket = 0;
     e->pub.gpu_owned = 1;
     uint64_t f = vk_exec_recording_fence();
     if (f > e->wr_fence) e->wr_fence = f;
+    if (e->outrun) e->outrun = 0, tex_gen_bump(e->key.addr);
     if (!e->pub.mirrored) return;
     e->gpu_dirty = 1;
     storage_rewritten(e, 0, &e->gpu_gen);   // CPU writes up to here are older than this one
@@ -222,6 +292,25 @@ static void gpu_written_locked(Tex *e) {
     e->gpu_fence = f;
     if (wb_at_fence(&e->t.d, e->t.L.size)) __atomic_store_n(&small_pending, 1, __ATOMIC_RELEASE);
     own_add(e);
+}
+
+// A texture the GPU wrote is gpu_owned: its image is newer than the storage, so make_fresh never uploads it again. A
+// plugin's native image (nvn2.c) is the other way round: the game renders its placeholder into its own textures over
+// the image's pool once (1.8.0's GameChat camera textures, built at boot over each native image's pool, flags 0x40),
+// then samples them while the plugin rewrites the pixels. The host's rewrite takes them back: no write-back of the
+// GPU render, and the next check uploads the storage (whose pages vk_guest_written just stamped).
+void vk_texture_host_rewrote(uint64_t addr) {
+    static volatile int32_t logged;
+    lock();
+    for (Tex *p = entries_at(addr); p; p = p->next_at) {
+        if (p->released || !p->pub.mirrored || !p->pub.gpu_owned) continue;
+        p->pub.gpu_owned = 0;
+        p->gpu_dirty = 0;
+        if (plat_inc32(&logged) <= 16)
+            rt_log("vk: texture at %#llx (%ux%u fmt %#x flags %#x) takes its storage again over its GPU render",
+                   (unsigned long long)addr, p->t.d.width, p->t.d.height, p->t.d.format, p->t.d.flags);
+    }
+    unlock();
 }
 
 void vk_texture_gpu_written(const tex_t *t) {
@@ -233,25 +322,39 @@ void vk_texture_gpu_written(const tex_t *t) {
                t->d.width, t->d.height, t->d.depth, t->d.format, (unsigned long long)off);
     }
     vk_exec_frame_written(t);
+    if (rt_trace & RT_TRACE_PRESENT) vk_present_tex_write(t);
+    TexKey k;
+    make_key(t, &k);
+    lock_shared();
+    Tex *e = nvn_hm_get(&by_key, &k);
+    if (e && !e->pf && !e->released && !e->outrun && !e->texpre_ticket && !e->pub.mirrored && e->pub.gpu_owned &&
+        !memcmp(&e->t, t, sizeof *t)) {
+        uint64_t f = vk_exec_recording_fence();
+        uint64_t cur = __atomic_load_n(&e->wr_fence, __ATOMIC_RELAXED);
+        while (f > cur && !__atomic_compare_exchange_n(&e->wr_fence, &cur, f, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+        unlock_shared();
+        return;
+    }
+    unlock_shared();
     lock();
-    Tex *e = entry_of(t);
+    e = entry_of(t);
     if (e) gpu_written_locked(e);
     unlock();
 }
 
 void vk_texture_compute_written(int id) {
     // A compute dispatch's storage-image store lands in the image only; the storage keeps what the CPU put there.
-    // The game's water collision height map (a 256x256 pitch-linear R16G16B16A16_SNORM texture that must reach
+    // The game's water collision height map (a 256x256 pitch-linear R16G16B16A16_SNORM texture Eglantine publishes to
     // guest memory after its compute pass) is read back by the CPU for tricks and wave riding: without this mark the
     // write-back paths (owned_dirty) never see it and physics reads a flat road while the GPU shows waves (#410).
     // As vk_texture_gpu_written above, resolved by slot: the dispatch binds by handle, not by tex_t.
     if (id < 0 || id >= (1 << 20)) return;
-    lock();
+    vk_texture_lock();   // by_id_locked needs tex then slots
     view_t v;
     int hv = 0;
     const VkTexImage *pub = vk_texture_by_id_locked(id, &v, &hv);
     if (pub) gpu_written_locked((Tex *)pub);   // pub is Tex's first member
-    unlock();
+    vk_texture_unlock();
 }
 
 void vk_texture_release(const tex_t *t) {
@@ -278,7 +381,10 @@ void vk_texture_range_gone(uint64_t lo, uint64_t size, VmaAllocation alloc) {
         Tex *e = by_key.vals[i];
         if (e && ((e->key.addr >= lo && e->key.addr - lo < size) || (alloc && e->bound_to == alloc))) list[n++] = e;
     }
-    for (int i = 0; i < n; i++) destroy_tex(list[i]);
+    // Through destroy_idle, like every other destruction: a pool finalized while the submission being recorded still
+    // names one of its textures would otherwise free the image with only the parts already sent (destroy_tex's own
+    // defer) and not the recording submission, whose draws and copies still use it.
+    for (int i = 0; i < n; i++) destroy_idle(list[i]);
     free(list);
     unlock();
 }

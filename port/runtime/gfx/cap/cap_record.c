@@ -1,9 +1,9 @@
-// PW_CAPTURE=1: the back end is wrapped from the boot so the state a capture starts from is known (live pools in init
+// MKW_CAPTURE=1: the back end is wrapped from the boot so the state a capture starts from is known (live pools in init
 // order, the MapVirtual requests of the live virtual pools, the texture and sampler slots). A capture starts at a
-// present asked for with PW_CAPTURE_AT=<present> or the control channel (`capture DIR [FRAMES]`, ctl.c); it drains the
+// present asked for with MKW_CAPTURE_AT=<present> or the control channel (`capture DIR [FRAMES]`, ctl.c); it drains the
 // queue, writes the guest memory and that state, then every back end call that changes what the GPU sees until FRAMES
-// presents later (PW_CAPTURE_FRAMES, default 2), each submit and present preceded by the guest pages written since the
-// last record. The run then ends (PW_CAPTURE_EXIT=0 keeps it going). Without PW_CAPTURE nothing is wrapped.
+// presents later (MKW_CAPTURE_FRAMES, default 2), each submit and present preceded by the guest pages written since the
+// last record. The run then ends (MKW_CAPTURE_EXIT=0 keeps it going). Without MKW_CAPTURE nothing is wrapped.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +17,7 @@
 #include "vk.h"
 
 static const GfxBackend *in;   // the wrapped back end
+_Static_assert(sizeof(nvn_mapping_t) == 0x28, "a MapVirtual request is 0x28 bytes (CAP_MAPV)");
 static PlatMutex lock = PLAT_MUTEX_INIT;
 
 // ---- state since the boot (lock)
@@ -48,7 +49,7 @@ static char want_dir[400];
 static int want_frames;
 static uint64_t want_at = UINT64_MAX, presents, first, frames_left;
 
-// Without the lock: the control commands of PW_SEQ_CTL run inside the back end's present (perf_present), while
+// Without the lock: the control commands of MKW_SEQ_CTL run inside the back end's present (perf_present), while
 // w_present holds it. The present after the next one picks the request up (maybe_start).
 static char req_dir[400];
 static volatile int req_frames;
@@ -144,7 +145,7 @@ static uint64_t write_gpu_textures(int *count) {
             wd = wd ? wd : 1, ht = ht ? ht : 1, dp = dp ? dp : 1;
             uint32_t bx = (wd + (uint32_t)bw - 1) / (uint32_t)bw, by = (ht + (uint32_t)bh - 1) / (uint32_t)bh;   // blocks
             // Slices of at most SLICE bytes (layers, then block rows): ReadTexels stages the whole region at once, and a
-            // 256x256x401 array took 288 MiB of staging at the title (cap-race4) and failed under PW_GPU_MEM_LIMIT.
+            // 256x256x401 array took 288 MiB of staging at the title (cap-race4) and failed under MKW_GPU_MEM_LIMIT.
             const uint64_t SLICE = 16ull << 20, row = (uint64_t)bpb * bx, layer = row * by;
             uint32_t nz = layer >= SLICE ? 1 : (uint32_t)(SLICE / layer),
                      ny = (layer >= SLICE ? (uint32_t)(SLICE / row) : by) * (uint32_t)bh;   // in texels, whole blocks
@@ -265,6 +266,16 @@ static void w_pool_fini(pool_t *p) {
         if (pools[i] == p) memmove(&pools[i], &pools[i + 1], sizeof *pools * (size_t)(--npools - i)), i--;
     for (int i = 0; i < nmapv; i++)
         if (mapv[i].pool == p) free(mapv[i].req), memmove(&mapv[i], &mapv[i + 1], sizeof *mapv * (size_t)(--nmapv - i)), i--;
+    // The requests that mapped virtual pages to it, as a physical pool, now unmap them: kept as they were, the start
+    // state of a capture taken later named a pool the replay never made (bridge58, the third race of a Grand Prix:
+    // "MapVirtual request 0 names physical pool ... that has no Vulkan memory", then "cap: MapVirtual refused"), or,
+    // with a new pool made at the same address since, mapped those pages to it. Here, not when the state is written,
+    // so a later pool at that address is not taken for this one.
+    for (int i = 0; i < nmapv; i++)
+        for (int k = 0; k < mapv[i].n; k++) {
+            nvn_mapping_t *r = (nvn_mapping_t *)(void *)(mapv[i].req + (size_t)k * sizeof *r);
+            if ((const void *)r->physical_pool == (const void *)p) r->physical_pool = NULL;
+        }
     if (out) {
         uint64_t a = (uintptr_t)p;
         cap_out(out, CAP_POOL_FINI, &a, sizeof a, NULL, 0);
@@ -334,32 +345,6 @@ static void w_program_release(const prog_t *p) {
     in->program_release(p);
 }
 
-// The pinned tex_t pointers of a payload (host heap: written out by value).
-static int tex_fields(const op_hdr *h, uint32_t off[9]) {
-    const uint8_t *p = (const uint8_t *)nvn_op_payload(h);
-    uint32_t base = (uint32_t)sizeof *h;
-    int n = 0;
-    switch (h->op) {
-    case OP_SET_RT:
-        for (int i = 0; i < 8; i++)
-            if (((const p_set_rt *)p)->color[i]) off[n++] = base + (uint32_t)offsetof(p_set_rt, color[i]);
-        if (((const p_set_rt *)p)->depth) off[n++] = base + (uint32_t)offsetof(p_set_rt, depth);
-        break;
-    case OP_COPY_B2T:
-    case OP_COPY_T2B:
-        if (((const p_copy_b2t *)p)->tex) off[n++] = base + (uint32_t)offsetof(p_copy_b2t, tex);
-        break;
-    case OP_COPY_T2T:
-        if (((const p_copy_t2t *)p)->src) off[n++] = base + (uint32_t)offsetof(p_copy_t2t, src);
-        if (((const p_copy_t2t *)p)->dst) off[n++] = base + (uint32_t)offsetof(p_copy_t2t, dst);
-        break;
-    case OP_CLEAR_TEX:
-        if (((const p_clear_tex *)p)->tex) off[n++] = base + (uint32_t)offsetof(p_clear_tex, tex);
-        break;
-    }
-    return n;
-}
-
 static void write_handle(uint64_t handle) {
     const op_hdr *h0 = nvn_op_first(handle), *h = h0;
     static uint32_t *offs;
@@ -368,7 +353,7 @@ static void write_handle(uint64_t handle) {
     int nfix = 0;
     for (;; h = nvn_op_next(h)) {
         uint32_t off[9];
-        int k = tex_fields(h, off);
+        int k = nvn_op_tex_fields(h, off);
         offs = grow(offs, &cap_offs, nfix + k + 1, sizeof *offs);
         ptrs = grow(ptrs, &cap_ptrs, nfix + k + 1, sizeof *ptrs);
         for (int i = 0; i < k; i++) {
@@ -392,7 +377,7 @@ static uint64_t handle_record_bytes(uint64_t handle) {
     uint64_t nfix = 0;
     for (;; h = nvn_op_next(h)) {
         uint32_t off[9];
-        nfix += (uint64_t)tex_fields(h, off);
+        nfix += (uint64_t)nvn_op_tex_fields(h, off);
         if (h->op == OP_END) break;
     }
     uint64_t bytes = (uint64_t)((const uint8_t *)nvn_op_next(h) - (const uint8_t *)h0);
@@ -451,10 +436,10 @@ static void w_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
             out = NULL;
             rt_log("cap: capture done at present %llu: %.0f MiB of records", (unsigned long long)presents,
                    (double)bytes / (1 << 20));
-            const char *e = cfg_get("PW_CAPTURE_EXIT");
+            const char *e = cfg_get("MKW_CAPTURE_EXIT");
             if (!e || strcmp(e, "0")) {
                 plat_mutex_unlock(&lock);
-                rt_log("cap: run ends (PW_CAPTURE_EXIT=0 keeps it going)");
+                rt_log("cap: run ends (MKW_CAPTURE_EXIT=0 keeps it going)");
                 vk_pipeline_save();
                 plat_exit(0);
             }
@@ -495,25 +480,8 @@ static void w_guest_written(uint64_t addr, uint64_t size) {
 
 static GfxBackend wrapped;
 
-// rt_fatal_hook: a capture still being written is closed, so it can be replayed up to the fatal (a GPU hang that ends
-// the run: the last submits are its records). The lock is waited for 200 ms at most; past that it is held by the thread
-// in the fatal itself (a wrapper calling into the back end) or by a writer that is stuck, and the file is closed anyway.
-static void close_on_fatal(void) {
-    int held = 0;
-    for (uint64_t end = plat_now_ns() + 200000000u; !(held = plat_mutex_trylock(&lock)) && plat_now_ns() < end;)
-        plat_sleep_ms(1);
-    if (out) {
-        uint64_t bytes = cap_out_bytes(out);
-        cap_out_close(out);
-        out = NULL;
-        rt_log("cap: capture closed at the fatal, present %llu: %.0f MiB of records", (unsigned long long)presents,
-               (double)bytes / (1 << 20));
-    }
-    if (held) plat_mutex_unlock(&lock);
-}
-
 const GfxBackend *cap_wrap(const GfxBackend *b) {
-    const char *e = cfg_get("PW_CAPTURE");
+    const char *e = cfg_get("MKW_CAPTURE");
     if (!e || !strcmp(e, "0") || b != &gfx_vulkan_backend) return b;
     in = b;
     wrapped = *b;
@@ -524,11 +492,10 @@ const GfxBackend *cap_wrap(const GfxBackend *b) {
     wrapped.submit = w_submit, wrapped.present = w_present, wrapped.finish = w_finish;
     if (b->held_fill) wrapped.held_fill = w_held_fill;
     wrapped.write_texels = w_write_texels, wrapped.guest_written = w_guest_written;
-    const char *at = cfg_get("PW_CAPTURE_AT"), *dir = cfg_get("PW_CAPTURE_DIR"), *fr = cfg_get("PW_CAPTURE_FRAMES");
+    const char *at = cfg_get("MKW_CAPTURE_AT"), *dir = cfg_get("MKW_CAPTURE_DIR"), *fr = cfg_get("MKW_CAPTURE_FRAMES");
     snprintf(want_dir, sizeof want_dir, "%s", dir && *dir ? dir : "build/cap/capture");
     want_frames = fr && atoi(fr) > 0 ? atoi(fr) : 2;
     if (at && *at) want_at = strtoull(at, NULL, 0);
-    rt_fatal_hook = close_on_fatal;
-    rt_log("cap: back end wrapped for a capture (PW_CAPTURE); %s", at && *at ? "starts at PW_CAPTURE_AT" : "waits for ctl capture");
+    rt_log("cap: back end wrapped for a capture (MKW_CAPTURE); %s", at && *at ? "starts at MKW_CAPTURE_AT" : "waits for ctl capture");
     return &wrapped;
 }

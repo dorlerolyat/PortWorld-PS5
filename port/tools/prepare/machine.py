@@ -4,8 +4,11 @@ the tool processes tied to this one, and the memory that sizes the parallel jobs
 Why apart: prepare.py holds the steps; this is what they run with. Not run on its own.
 """
 
+import faulthandler
 import json
 import os
+import platform
+import shutil
 import subprocess
 import sys
 import time
@@ -16,15 +19,27 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/build"))
 import build  # (mem_total_gb, windows_memory_gb)
 
 
+# Seconds without an event before logs/setup.log gets every thread's Python stack (prepare.py sets it once the log is
+# open): restarted at each event, so only a setup that stopped moving dumps. A fixed two-minute repeat wrote ~1 000
+# lines of stacks into a healthy 12-minute setup (0.1.14's release check), which read like an error.
+STALL_S = 0
+stdout_event: Callable[..., str] | None = None
+
+
 def emit(*words: object) -> None:
     """One event for the start screen (stdout) and the same line for logs/setup.log (stderr). A start screen that is
     gone (the player closed the game while an update was set up beside it, prepare.py --next) does not stop the setup:
     its events go on to the log alone, and the next start resumes from the state."""
     try:
-        print(*words, flush=True)
+        if stdout_event:
+            print(stdout_event(*words), flush=True)
+        else:
+            print(*words, flush=True)
     except OSError:  # BrokenPipeError on Linux, EINVAL on Windows
         sys.stdout = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
     print(*words, file=sys.stderr)
+    if STALL_S:
+        faulthandler.dump_traceback_later(STALL_S, repeat=True, file=sys.stderr)
 
 
 class Failed(Exception):
@@ -37,6 +52,16 @@ class Failed(Exception):
 
 
 # ---- the package's tools (setup/ next to the executable), else the system's
+def runtime_exe(runtime: Path) -> Path:
+    """The runtime's executable in runtime/: the one that started this setup when it is there (MKW_RUNTIME_EXE, set by
+    runtime/core/boot/main.c: a renamed mkw.exe, #1283), else mkw.exe or mkw. An update's setup runs from the version
+    still played and prepares the new one beside it: that executable is not the new folder's."""
+    own = os.environ.get("MKW_RUNTIME_EXE", "")
+    if own and Path(own).parent.resolve() == runtime.resolve() and Path(own).is_file():
+        return Path(own)
+    return runtime / ("mkw.exe" if os.name == "nt" else "mkw")
+
+
 def package_dir(game: Path) -> Path:
     # In a release the sources live in setup/src. Tools stay there when the player chooses another installation
     # folder; resolving this file also follows the AppImage's setup symlink into its current mount.
@@ -179,6 +204,30 @@ def own_children() -> None:
 
 _JOB = None  # own_children's job on Windows: children_cpu reads its accounting
 
+ES_CONTINUOUS_SYSTEM_REQUIRED = 0x80000001
+_AWAKE = None
+
+
+def hold_awake() -> None:
+    if os.name == "nt":
+        import ctypes  # noqa: PLC0415
+
+        held = ctypes.WinDLL("kernel32").SetThreadExecutionState(ES_CONTINUOUS_SYSTEM_REQUIRED)
+        state = "held off" if held else "not held off"
+        print(f"setup: system sleep {state} while the setup runs; the screen may sleep", file=sys.stderr)
+        return
+    inhibit = shutil.which("systemd-inhibit")
+    if not inhibit:
+        print("setup: no systemd-inhibit: the system may sleep during the setup", file=sys.stderr)
+        return
+    global _AWAKE
+    _AWAKE = subprocess.Popen(
+        [inhibit, "--what=sleep", "--mode=block", "--who=mkw-recomp", "--why=Setting the game up",
+         "tail", f"--pid={os.getpid()}", "-f", "/dev/null"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )  # fmt: skip
+    print("setup: system sleep held off while the setup runs (systemd-inhibit); the screen may sleep", file=sys.stderr)
+
 
 def children_cpu() -> float:
     """CPU seconds of the finished tools so far: os.times' children on POSIX. On Windows those are 0, so the job's
@@ -226,6 +275,54 @@ def shader_jobs(share: float = 1.0) -> int:
     to 0.75 GB on the largest programs (translate.py). Half the cores, as before, left 8 of 12 idle: 40 min."""
     cores = min(os.cpu_count() or 1, 61) if os.name == "nt" else os.cpu_count() or 1  # Windows' pool limit (#222)
     return max(1, min(cores, int(mem_available_gb() * share / 0.75)))
+
+
+def wine_version() -> str | None:
+    """Wine's version when this Windows process runs under Wine or Proton (ntdll exports wine_get_version there only),
+    else None."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes  # noqa: PLC0415
+
+        get = ctypes.WinDLL("ntdll").wine_get_version
+        get.restype = ctypes.c_char_p
+        return get().decode("ascii", "replace")
+    except AttributeError, OSError:
+        return None
+
+
+DRIVE_KINDS = {2: "removable", 3: "fixed", 4: "network", 5: "optical", 6: "ram disk"}
+
+
+def drive_kind(path: Path) -> str:
+    """The kind of drive a Windows path is on (GetDriveTypeW: fixed, network, removable...), else "unknown"."""
+    if os.name != "nt" or not path.anchor:
+        return "unknown"
+    try:
+        import ctypes  # noqa: PLC0415
+
+        return DRIVE_KINDS.get(ctypes.windll.kernel32.GetDriveTypeW(path.anchor), "unknown")
+    except AttributeError, OSError:
+        return "unknown"
+
+
+def environment(game: Path) -> str:
+    """The "env:" line of logs/setup.log: the system, whether it is Wine or Proton, the drive the game folder is on and
+    its free space, and the zig cache folder if the player set one. The setup fails differently under Wine (#406: zig's
+    cache cannot be locked), on a network share (#439) or on a full disk, and the log did not say which one it was."""
+    parts = [platform.platform(terse=True)]
+    if os.name == "nt":
+        wine = wine_version()
+        parts.append(f"Wine {wine}" if wine else "native Windows")
+    parts.append(f"{drive_kind(game)} drive")
+    try:
+        parts.append(f"{shutil.disk_usage(game).free / 2**30:.1f} GB free")
+    except OSError:
+        parts.append("free space unknown")
+    if cache := os.environ.get("ZIG_GLOBAL_CACHE_DIR"):
+        parts.append(f"ZIG_GLOBAL_CACHE_DIR={cache}")
+    return ", ".join(parts)
 
 
 def mem_gb() -> float:

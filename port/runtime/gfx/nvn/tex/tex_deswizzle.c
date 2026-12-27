@@ -1,11 +1,11 @@
 // Tegra X1 block-linear <-> linear copies.
-// Copyright (c) 2026 jhaizhou. MIT License.
+// Ported from MacNativeGames games/totk/third_party/d2r_gfx/gfx/tex/nvn_deswizzle.c @ b75be8cf (MIT, Copyright (c) 2026 jhaizhou); comments translated, the copy loop split out as tex_bl_copy.
 //
-// Layout (public descriptions: deko3d, BlockLinearLayout):
+// Layout (public descriptions: deko3d, Ryujinx BlockLinearLayout):
 //   GOB = 64 bytes x 8 rows = 512 bytes; offset of (x byte, y row) within a GOB on the Tegra X1 =
 //     (x%64/32)*256 + (y%8/2)*64 + (x%32/16)*32 + (y%2)*16 + x%16
-//   Switch 2 swaps offset bits 5 and 6 inside a GOB (a fact taken,
-//   no code): bit 5 comes from y bit 1 and bit 6 from x bit 4 =
+//   Switch 2 swaps offset bits 5 and 6 inside a GOB (eden-nx2 NX2_NOTES.md rows 48 and 69, decoders.cpp
+//   NativeGobOffset; a fact taken, no code): bit 5 comes from y bit 1 and bit 6 from x bit 4 =
 //     (x%64/32)*256 + (y%8/4)*128 + (x%32/16)*64 + (y%4/2)*32 + (y%2)*16 + x%16
 //   With the X1 order MKW's textures came out in interleaved 16-byte strips (run59's loading screen).
 //   block = 1 GOB wide x 2^th GOBs high x 2^td GOBs deep, ordered y first then z inside a block; blocks fill the level
@@ -79,6 +79,35 @@ void tex_bl_copy(uint8_t *bl, uint8_t *lin, size_t pitch, uint32_t row_bytes, ui
     bl_copy_rows(bl, lin, pitch, row_bytes, rows, th, td, to_linear, 0, rows * slices);
 }
 
+// A box of slice z: bytes [x, x + wb) of block rows [y, y + h), to or from rows `pitch` apart. As bl_copy_rows, the
+// address once a row and then GOB column by GOB column; it was once every 16 bytes. With big boxes split over the texture
+// workers (vk_texture_astc_copy), 2.6 -> 9.2 GB/s: four in-run A/Bs of a Shell Cup at 150cc (Ryzen 9 5900X, 22/12/2026),
+// 114 race frames with copies a side, 471 -> 129 ms in all, those of 5 ms or more 45 -> 0, the longest 11.2 -> 3.2 ms.
+static void bl_box(uint8_t *bl, uint8_t *lin, size_t pitch, uint32_t x, uint32_t y, uint32_t z, uint32_t wb, uint32_t h,
+                   uint32_t row_bytes, uint32_t rows, unsigned th, unsigned td, int to_linear) {
+    static const uint32_t seg[4] = {0, 64, 256, 320};
+    uint64_t block = 512ull << th << td;
+    for (uint32_t r = 0; r < h; r++) {
+        uint8_t *q = lin + r * pitch, *g = bl + nvn_bl_offset(x & ~63u, y + r, z, row_bytes, rows, th, td);
+        uint32_t o = x % 64;   // where in its GOB column the row goes on
+        for (uint32_t i = 0; i < wb; o = 0, g += block) {
+            if (!o && wb - i >= 64) {
+                if (to_linear) for (int s = 0; s < 4; s++) memcpy(q + i + 16 * s, g + seg[s], 16);
+                else for (int s = 0; s < 4; s++) memcpy(g + seg[s], q + i + 16 * s, 16);
+                i += 64;
+                continue;
+            }
+            while (o < 64 && i < wb) {
+                uint32_t n = 16 - o % 16;   // contiguous up to the end of its 16-byte segment
+                if (n > wb - i) n = wb - i;
+                uint8_t *p = g + seg[o / 16] + o % 16;
+                if (to_linear) memcpy(q + i, p, n); else memcpy(p, q + i, n);
+                i += n, o += n;
+            }
+        }
+    }
+}
+
 int nvn_deswizzle_rows(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src_storage, void *dst_linear,
                        size_t dst_pitch, uint32_t r0, uint32_t r1, uint32_t *n_rows) {
     uint32_t row_bytes, rows, slices, bpb; uint64_t base; unsigned th, td;
@@ -113,6 +142,8 @@ static int move(const nvn_texdesc *d, unsigned level, unsigned layer, uint8_t *b
     return 0;
 }
 
+uint64_t nvn_texels_box_bl;
+
 int nvn_texels_box(const nvn_texdesc *d, unsigned level, unsigned layer, uint32_t x, uint32_t y, uint32_t z, uint32_t wb,
                    uint32_t h, void *storage, void *rows, size_t pitch, int to_linear) {
     uint8_t *st = storage, *ln = rows;
@@ -132,16 +163,8 @@ int nvn_texels_box(const nvn_texdesc *d, unsigned level, unsigned layer, uint32_
     uint32_t row_bytes, nrows, slices, bpb; uint64_t base; unsigned th, td;
     if (nvn_deswizzle_geom(d, level, layer, &row_bytes, &nrows, &slices, &base, &th, &td, &bpb)) return -1;
     if (x + (uint64_t)wb > row_bytes || y + (uint64_t)h > nrows || z >= slices) return -1;
-    for (uint32_t r = 0; r < h; r++) {
-        uint8_t *q = ln + r * pitch;
-        for (uint32_t i = 0; i < wb;) {
-            uint32_t xb = x + i, n = 16 - xb % 16;   // contiguous up to the end of its 16-byte segment
-            if (n > wb - i) n = wb - i;
-            uint8_t *p = st + base + nvn_bl_offset(xb, y + r, z, row_bytes, nrows, th, td);
-            if (to_linear) memcpy(q + i, p, n); else memcpy(p, q + i, n);
-            i += n;
-        }
-    }
+    __atomic_fetch_add(&nvn_texels_box_bl, (uint64_t)wb * h, __ATOMIC_RELAXED);
+    bl_box(st + base, ln, pitch, x, y, z, wb, h, row_bytes, nrows, th, td, to_linear);
     return 0;
 }
 

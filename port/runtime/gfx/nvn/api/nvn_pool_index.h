@@ -1,4 +1,5 @@
-// Copyright (c) 2026 jhaizhou. MIT License.
+// Ported from MacNativeGames games/totk/third_party/d2r_gfx/gfx/nvn/nvn_pool_index.h @ b75be8cf (MIT, Copyright (c)
+// 2026 jhaizhou; origin d2r-mobile); code unchanged, the Metal residency note of `res` generalised.
 #pragma once
 /* memory pools sorted by guest address.
    The world scene keeps about 3,200 pools alive, and the replay resolves several dozen buffer addresses per draw

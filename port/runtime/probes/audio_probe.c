@@ -60,7 +60,7 @@ static void probe_client(Cpu *c) {
     rt_call(c, stub(SYM_INIT_PARAM), 1, (uint64_t)(uintptr_t)param);
     printf("sdk: InitializeAudioRendererParameter -> %d Hz x%d, mix buffers %d, revision word %#x (REV%d)\n", param[0],
            param[1], param[2], (uint32_t)param[13], revision_number((uint32_t)param[13]));
-    // Switch 2 spells it "REv" (lowercase v): only the revision byte is compared
+    // Switch 2 spells it "REv" (lowercase v; eden-nx2 NX2_NOTES.md row 39): only the revision byte is compared
     CHECK(param[0] == 48000 && param[1] == 240 && (uint32_t)param[13] == (AUDREN_REV(15) | 0x200000u),
           "SDK default parameter (MKW's SDK 19.3.3 builds REv15 requests)");
     // A renderer like MKW's: final mix plus submixes, two sinks
@@ -108,7 +108,31 @@ static void probe_client(Cpu *c) {
     CHECK(audren_renderers_live() == 0, "SDK CloseAudioRenderer");
 }
 
+// A real-time thread that never sleeps must lose its priority, not end the process (RLIMIT_RTTIME: SIGXCPU at 100 ms,
+// SIGKILL at 200). Skipped without RealtimeKit, as in a container.
+static int rt_got;
+static void realtime_hog(void *arg) {
+    (void)arg;
+    rt_got = plat_thread_realtime();
+    for (uint64_t end = plat_now_ns() + 400000000ull; rt_got && plat_now_ns() < end;) {}
+    plat_thread_realtime_end();
+}
+
+static void probe_realtime(void) {
+    PlatThread *t = plat_thread_new(realtime_hog, NULL, "rt hog");
+    CHECK(t, "no thread");
+    if (!t) return;
+    plat_thread_join(t);
+    if (!rt_got) {
+        printf("  real time: not granted here, not checked\n");
+        return;
+    }
+    CHECK(!plat_thread_realtime(), "real time granted again after an overrun");
+    printf("  real time: 400 ms without sleeping survived\n");
+}
+
 int probe_audio(void) {
+    probe_realtime();
     ldr_load(rt_config()->exefs);
     kern_run_on_guest_main(probe_client);
     RtStats s = rt_stats();

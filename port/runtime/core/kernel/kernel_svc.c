@@ -1,6 +1,5 @@
 // Part of the kernel (kernel.c; split from it 06/11/2026, same sources and licences as its header).
 // Synchronization objects and the thread and synchronization SVCs (kern_svc).
-#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -57,6 +56,7 @@ static uint32_t handle_close(uint32_t h) {
         if (ok) {
             g_h[i].type = O_FREE;
             g_h[i].obj = NULL;
+            if ((int)i < g_h_hint) g_h_hint = (int)i;
         }
     }
     unlock();
@@ -88,6 +88,11 @@ int kern_svc(Cpu *c, uint32_t imm) {
             return 1;
         }
         RtThread *t = thr_new(prio, core >= 0 ? core : MAIN_CORE, core >= 0 ? 1ull << core : APP_MASK);
+        if (core == -1) t->ideal = -1;   // don't care (a console refuses it here; ours takes it): none to report
+        // Horizon gives a new user thread its creator's FPCR (Atmosphère KThreadContext::CloneFpuStatus, from
+        // nxnative b9be94f7): 46 of MKW's first 102 threads are made from one with FZ set (fpcr40, 12/12/2026), and
+        // ours began with 0, flushing no denormals there. thread_main puts it on the host thread.
+        t->cpu->fpcr = c->fpcr;
         t->entry = x[1];
         t->arg = x[2];
         t->stack_top = x[3] & ~15ull;
@@ -97,8 +102,9 @@ int kern_svc(Cpu *c, uint32_t imm) {
         if (!plat_thread_spawn(thread_main, t, "guest", HOST_STACK)) rt_fatal("kernel: cannot start a guest thread");
         if (rt_trace & RT_TRACE_SVC) {
             char d[128];
-            rt_log("CreateThread %#x entry %s stack %#llx prio %d core %d", t->handle,
-                   ldr_describe(t->entry, d, sizeof d), (unsigned long long)t->stack_top, prio, core);
+            rt_log("CreateThread %#x entry %s stack %#llx prio %d core %d, creator's fpcr %#llx", t->handle,
+                   ldr_describe(t->entry, d, sizeof d), (unsigned long long)t->stack_top, prio, core,
+                   (unsigned long long)c->fpcr);
         }
         x[0] = R_OK;
         x[1] = t->handle;
@@ -137,13 +143,16 @@ int kern_svc(Cpu *c, uint32_t imm) {
             t->wobj = (uint64_t)ns;
             t->nblk++;
             unlock();
-            uint64_t t0 = kern_now_ns();
+            int sched = (rt_trace & RT_TRACE_SCHED) != 0;
+            uint64_t t0 = sched ? kern_now_ns() : 0;
             sleep_ns(t, ns);
-            uint64_t took = kern_now_ns() - t0;
+            uint64_t took = sched ? kern_now_ns() - t0 : 0;
             lock();
-            t->sl_n++;
-            t->sl_req += (uint64_t)ns;
-            t->sl_act += took;
+            if (sched) {
+                t->sl_n++;
+                t->sl_req += (uint64_t)ns;
+                t->sl_act += took;
+            }
             core_take(t);
             unlock();
             return 1;
@@ -187,7 +196,10 @@ int kern_svc(Cpu *c, uint32_t imm) {
         RtThread *t = h_get((uint32_t)x[2], O_THREAD);
         x[0] = t ? R_OK : R_BAD_HANDLE;
         if (t) {
-            x[1] = (uint64_t)(uint32_t)t->core;
+            // the guest's ideal core, not our hint: Atmosphère's KThread::GetCoreMask returns the virtual ideal core,
+            // -1 after SetThreadCoreMask(-1, ...); the hint (0 for a thread created with -1) next to a mask without
+            // it made a pair the game copies to its network thread and SetThreadCoreMask refuses (#343)
+            x[1] = (uint64_t)(uint32_t)t->ideal;
             x[2] = t->mask;
         }
         unlock();
@@ -200,7 +212,7 @@ int kern_svc(Cpu *c, uint32_t imm) {
         uint64_t mask = core == -2 ? 1ull << MAIN_CORE : x[2];   // -2: the process's ideal core, alone
         if (core == -2) core = MAIN_CORE;
         // the checks of Atmosphère's kern_svc_thread.cpp SetThreadCoreMask (-1/-3: svc_types_common.hpp)
-        int keep = core == -3 && t ? t->core : core;   // no update: the ideal core stays and must be in the mask
+        int keep = core == -3 && t ? t->ideal : core;   // no update: the ideal core stays and must be in the mask
         uint32_t bad = (mask & ~APP_MASK) || core < -3 || core >= NCORE ? R_INVALID_CORE
                        : !mask || (keep >= 0 && !(mask >> keep & 1)) ? R_INVALID_COMBINATION : R_OK;
         if (t && bad) {
@@ -209,7 +221,8 @@ int kern_svc(Cpu *c, uint32_t imm) {
             return 1;
         }
         if (t) {
-            if (core >= 0) t->core = core;   // -1: no ideal core; ours stays a hint, core_take checks the mask
+            if (core != -3) t->ideal = core;   // -1: no ideal core (KThread::SetCoreMask stores it as is)
+            if (core >= 0) t->core = core;     // -1: ours stays a hint, core_take checks the mask
             t->mask = mask;
             if (t == tcur && t->cur_core >= 0 && !core_allowed(t, t->cur_core)) {   // move off a forbidden core
                 core_put(t);
@@ -222,7 +235,7 @@ int kern_svc(Cpu *c, uint32_t imm) {
     }
     case 0x10: {   // GetCurrentProcessorNumber: the virtual core held
         RtThread *t = cur(imm);
-        if (t->cur_core < 0) {   // PW_CORE_NUM_GATE: a core of its own while it uses the number
+        if (t->cur_core < 0) {   // MKW_CORE_NUM_GATE: a core of its own while it uses the number
             lock();
             core_take_num(t);
             unlock();
@@ -337,13 +350,14 @@ int kern_svc(Cpu *c, uint32_t imm) {
                     ok = 0;
                     break;
                 }
-        if (!ok) r = R_BAD_STATE;
-        else {
+        if (!ok) {
+            r = R_BAD_STATE;
+            plat_mutex_unlock(q.m);
+        } else {
             t->waddr = addr;
             t->wobj = addr;
             r = addr_block(t, q, (int64_t)x[3]);
         }
-        plat_mutex_unlock(q.m);
         x[0] = r;
         return 1;
     }
@@ -364,7 +378,7 @@ int kern_svc(Cpu *c, uint32_t imm) {
         if (type != 0) {
             int32_t nv = val + 1;
             if (type == 2) {
-                if (cnt <= 0) nv = nw > 0 ? val - 1 : val + 1;
+                if (cnt <= 0) nv = nw > 0 ? val - 2 : val + 1;   // - 2 since 7.0.0 (- 1 before): KAddressArbiter
                 else nv = nw == 0 ? val + 1 : nw <= cnt ? val - 1 : val;
             }
             uint32_t e = (uint32_t)val;
@@ -423,7 +437,8 @@ int kern_svc(Cpu *c, uint32_t imm) {
             x[0] = R_BAD_STATE;
             return 1;
         }
-        uint64_t start = kern_now_ns();
+        uint64_t start = 0;
+        int have_start = 0;
         uint32_t r;
         int idx = -1;
         lock();
@@ -447,12 +462,17 @@ int kern_svc(Cpu *c, uint32_t imm) {
             }
             int64_t left = ns;
             if (ns > 0) {
-                uint64_t spent = kern_now_ns() - start;
-                if (spent >= (uint64_t)ns) {
-                    r = R_TIMEOUT;
-                    break;
+                if (!have_start) {   // defer clock read until actually blocking with a finite timeout
+                    start = kern_now_ns();
+                    have_start = 1;
+                } else {
+                    uint64_t spent = kern_now_ns() - start;
+                    if (spent >= (uint64_t)ns) {
+                        r = R_TIMEOUT;
+                        break;
+                    }
+                    left = ns - (int64_t)spent;
                 }
-                left = ns - (int64_t)spent;
             }
             t->wobj = n ? hs[0] | (uint64_t)n << 32 : 0;
             g_sync_blocks++;

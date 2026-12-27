@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Report of a Windows sampling profile (PW_PROFILE=<path>, runtime/core/diag/prof_win.c): samples per thread, per module
+"""Report of a Windows sampling profile (MKW_PROFILE=<path>, runtime/core/diag/prof_win.c): samples per thread, per module
 and per function. Functions of mkw.exe and mkwgame.dll are named with llvm-symbolizer (llvm-mingw of build/win) from the
 binaries of build/dist/windows; other modules (the NVIDIA driver, ntdll, kernel32) are summed by module.
-Slow-frame dumps (PW_PROFILE_SLOW=<ms>: PROFILE.f<frame>, `tstack` lines with the thread) are summed per thread
-instead: for each thread its samples, the functions it was in (leaf) and the first frame of ours under a driver or
-system call, over every dump given.
+Slow-frame dumps (MKW_PROFILE_SLOW=<ms>: PROFILE.f<frame>, `tstack` lines with the thread) are summed per thread
+instead: main, render and replay first, then the threads that ran most; for each its samples, how many were not a wait,
+the functions it was in (leaf), the first frame of ours under a driver or system call and the game's functions of its
+commonest chains (f_<guest address>), over every dump given.
 
 Usage: uv run tools/analisis/windows/prof_win.py PROFILE [--top 40] [--bin-dir build/dist/windows]
        uv run tools/analisis/windows/prof_win.py PROFILE.f* [--top 8]
@@ -17,9 +18,12 @@ from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-ROLES = {1: "main", 2: "render", 3: "replay", 0: "other"}
+# prof_win.c's thread roles: 4-6 from the thread's name (vk chunks, other guest threads, other vk threads)
+ROLES = {1: "main", 2: "render", 3: "replay", 4: "vk chunks", 5: "guest", 6: "vk", 7: "MKW_PROFILE_HANDLE", 0: "other"}
 SYMBOLIZER = ROOT / "build/win/llvm-mingw/bin/llvm-symbolizer"
 OBJDUMP = ROOT / "build/win/llvm-mingw/bin/llvm-objdump"
+NM = ROOT / "build/win/llvm-mingw/bin/llvm-nm"
+WAITS = ("[ntdll.dll]", "[win32u.dll]")  # where a blocked thread's leaf is
 
 
 def image_base(path: Path) -> int:
@@ -40,7 +44,22 @@ def symbolize(path: Path, addrs: list[int]) -> dict[int, str]:
         input="".join(f"0x{a:x}\n" for a in addrs), capture_output=True, text=True, check=True,
     ).stdout.split("\n")
     # GNU style: two lines per address (function, file:line)
-    return {a: res[2 * i] for i, a in enumerate(addrs)}
+    out = {a: res[2 * i] for i, a in enumerate(addrs)}
+    if "??" in out.values():  # mkwgame.dll has a symbol table and no debug info, which the symbolizer needs
+        table = functions(path)
+        starts = [s for s, _ in table]
+        for a, name in out.items():
+            # a return address may be the next function's first byte (a call that does not return)
+            if name == "??" and (i := bisect.bisect_right(starts, a - 1)):
+                out[a] = table[i - 1][1]
+    return out
+
+
+def functions(path: Path) -> list[tuple[int, str]]:
+    """The functions of a binary's symbol table by address (mkwgame.dll: f_<guest address>)."""
+    out = subprocess.run([NM, "--defined-only", path], capture_output=True, text=True, check=True).stdout
+    rows = (line.split() for line in out.splitlines())
+    return sorted((int(r[0], 16), r[2]) for r in rows if len(r) == 3 and r[1] in "tT")
 
 
 class Names:
@@ -104,20 +123,28 @@ def per_thread(paths: list[Path], bin_dir: Path, top: int) -> None:
     names.resolve({r for _, st in stacks for r in st})
     leaf: dict[int, Counter[str]] = {}
     ours: dict[int, Counter[str]] = {}
+    guest: dict[int, Counter[str]] = {}  # the game's functions of each chain, the innermost first
     for tid, st in stacks:
         if not st:
             continue
         leaf.setdefault(tid, Counter())[names.cache[st[0]]] += 1
         first = next((r for r in st if names.ours(r)), None)
         ours.setdefault(tid, Counter())[names.cache[first] if first else "-"] += 1
+        chain = " < ".join(n for r in st if (n := names.cache[r]).startswith("f_"))
+        guest.setdefault(tid, Counter())
+        if chain:
+            guest[tid][chain] += 1
     print(f"{len(paths)} dumps, frames of {min(frames):.0f}-{max(frames):.0f} ms (mean {sum(frames) / len(frames):.0f})")
-    for tid, c in sorted(leaf.items(), key=lambda kv: -sum(kv[1].values()))[:10]:
+    running = {tid: sum(k for name, k in c.items() if name not in WAITS) for tid, c in leaf.items()}
+    for tid, c in sorted(leaf.items(), key=lambda kv: (kv[0] not in roles, -running[kv[0]]))[:10]:
         n = sum(c.values())
-        print(f"\nthread {tid} {roles.get(tid, '')}: {n} samples ({n / len(paths):.0f} per dump)")
+        print(f"\nthread {tid} {roles.get(tid, '')}: {n} samples ({n / len(paths):.0f} per dump), {running[tid]} running")
         for name, k in c.most_common(top):
             print(f"  leaf {100 * k / n:5.1f}%  {name[:120]}")
         for name, k in ours[tid].most_common(top):
             print(f"  ours {100 * k / n:5.1f}%  {name[:120]}")
+        for chain, k in guest[tid].most_common(min(top, 3)):
+            print(f"  game {100 * k / n:5.1f}%  {chain[:200]}")
 
 
 def modules_seen(modules: list[tuple[int, int, str]], w: list[str]) -> bool:
@@ -143,15 +170,17 @@ def main() -> None:
             continue
         if w[0] == "samples":
             total = int(w[1])
-        elif w[0] == "thread":
+        elif w[0] == "thread":   # a fifth field: the thread's role by its name (older profiles: none)
             threads.append((int(w[1]), int(w[2]), int(w[3])))
+            if len(w) > 4 and int(w[4]) in ROLES and int(w[4]):
+                roles.setdefault(int(w[1]), ROLES[int(w[4])])
         elif w[0] == "module":
             modules.append((int(w[1], 16), int(w[2], 16), " ".join(w[3:])))
         elif w[0] == "rip":   # a fourth field: the thread role (1 main, 2 render, 3 replay, 0 other)
             rips.append((int(w[1], 16), int(w[2]), int(w[3]) if len(w) > 3 else 0))
         elif w[0] in ("main", "render", "replay"):
             roles.update({int(w[i + 1]): w[i] for i in range(0, len(w) - 1, 2)})
-        elif w[0] == "stack":   # PW_PROFILE_CHAINS / _RENDER: count, then the chain from the sampled Rip
+        elif w[0] == "stack":   # MKW_PROFILE_CHAINS / _RENDER: count, then the chain from the sampled Rip
             chains.append((int(w[1]), [int(x, 16) for x in w[2:]]))
     modules.sort()
     starts = [m[0] for m in modules]
@@ -217,8 +246,8 @@ def main() -> None:
     for role in sorted(by_role, key=lambda r: (r == 0, r)):
         c = by_role[role]
         n_r = sum(c.values())
-        print(f"\n{ROLES[role]} thread{'s' if role == 0 else ''}: {n_r} samples (functions; other modules in [ ])")
-        for fn, n in c.most_common(min(a.top, 15)):
+        print(f"\n{ROLES.get(role, role)} thread{'s' if role in (0, 4, 5, 6) else ''}: {n_r} samples (functions; other modules in [ ])")
+        for fn, n in c.most_common(a.top if role in (3, 4) else min(a.top, 15)):   # the recording's threads in full
             print(f"  {100 * n / n_r:5.1f}%  {fn[:150]}")
 
 

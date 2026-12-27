@@ -124,8 +124,8 @@ spin sdk 6559a0 655b04   # 32 instructions; loads
 # zstd on the host's libzstd (runtime/sdk/ov/ov_zstd.c): in run50 18.5 % of the CPU was the lifted zstd decoder.
 # main+0x407e00 is ZSTD_decompressMultiFrame (dctx, dst, cap, src, size, dict, dict size, ddict; it uses OF_base,
 # ML_base, LL_base and BIT_mask through main+0x408310); main+0x407d34, the game's one-shot wrapper, and main+0x87ea40
-# call it. PW_ZSTD_NATIVE=0 keeps the guest decoder.
-set zstd PW_ZSTD_NATIVE 1
+# call it. MKW_ZSTD_NATIVE=0 keeps the guest decoder.
+set zstd MKW_ZSTD_NATIVE 1
 site zstd main 407dc8 9400000e 94c0248a   # bl ZSTD_decompressMultiFrame -> host_multiframe (patch page + 0xff0)
 site zstd main 87ec68 97ee2466 94ae48e2   # same
 # The loads stream: main+0x6532b4 (stream, src, size, ddict) feeds chunks to ZSTD_decompressContinue (main+0x653620)
@@ -133,45 +133,48 @@ site zstd main 87ec68 97ee2466 94ae48e2   # same
 site zstd main 653274 94000010 94b6f75b   # bl main+0x6532b4 -> host_stream (patch page + 0xfe0)
 
 # The game's output size (the window textures and the main 2560x1440 target, GraphicsSystem's constructor
-# main+0xcf3514): fixed in code, not in the RomFS. With PW_RESOLUTION
+# main+0xcf3514): fixed in code, not in the RomFS. With MKW_RESOLUTION
 # other than original the runtime turns this on and writes width | height << 32 at patch page + 0xfd0 (patches.c).
-set output PW_OUTPUT_PATCH 0
+set output MKW_OUTPUT_PATCH 0
 site output main cf3574 d281400a @page:x10 f947e94a   # mov x10, #0xa00 -> adrp x10, page; ldr x10, [x10, #0xfd0]
 site output main cf3578 f2c0b40a d503201f            # movk x10, #0x5a0, lsl #32 -> nop
 
-# Camera aspect (PW_ASPECT, Screen tab): main+0x460c10 stores each camera's aspect, its viewport's width / height, at
+# Camera aspect (MKW_ASPECT, Screen tab): main+0x460c10 stores each camera's aspect, its viewport's width / height, at
 # [x8+0xb0] with these two divisions. host_aspect (patches.c) divides and widens a 16:9 view, or an 8:9 one (half of a
 # two-player split), to the output's aspect, as the 32:9 mod of issue #77 does. The bl overwrites x30, which the
 # function's prologue saved (main+0x460c18).
-set aspect PW_ASPECT_PATCH 0
+set aspect MKW_ASPECT_PATCH 0
 site aspect main 460d40 1e211800 94bec090   # fdiv s0, s0, s1 -> bl host_aspect (patch page + 0xf80)
 site aspect main 460dfc 1e211800 94bec061   # same
 # The 2D layouts (menus, HUD): the two draw constant-buffer setups of nn::ui2d take DrawInfo's projection with its
-# getter (main+0x1682c9c); host_ui_proj copies it and narrows a full-screen 16:9 orthographic one to the middle 16:9.
+# getter (main+0x1682c9c); host_ui_proj copies it (set uiproj fitted it) and widens it for the panes over the picture.
 site aspect main 1689110 97ffe6e3 94761f98   # bl getter -> bl host_ui_proj (patch page + 0xf70)
 site aspect main 169aeb0 97ff9f7b 9475d830   # same
-# A view-projection product made on the CPU (main+0x168a22c) reads the projection's rows itself: host_ui_rows loads
-# them with the x row narrowed. The bl overwrites x30, which the function's prologue saved.
-site aspect main 168a624 ad408e82 94761a4f   # ldp q2, q3, [x20, #0x10] -> bl host_ui_rows (patch page + 0xf60)
 # nn::vfx2's view constants (ViewParam, 0x250 bytes) reach the GPU buffer a group draw binds as c8 through a memcpy in
 # main+0xd60a0: host_fx_view makes that copy and, for the screen effects (Knockout Tour's checkpoint rainbow, issue
 # #425), gives the GPU copy 16:9's x scale. The bl's return address is the original's.
 site aspect main d6160 949d5604 94cceb70    # bl memcpy -> bl host_fx_view (patch page + 0xf20)
+# nn::ui2d's pane global-matrix builder main+0x168defc (1.8.0's main+0x17f89f0, same pane fields): its only three
+# callers call host_pane_matrix (patches.c), which calls it and then places the list masks, the prompts and
+# (MKW_HUD_POSITION=edges) the HUD for a wider output (#959: the HUD stayed in the middle 16:9 on 1.0.0).
+site aspect main b10f0 94577383 94cd7f40       # bl main+0x168defc -> bl host_pane_matrix (patch page + 0xdf0)
+site aspect main 1681be4 940030c6 94763c83     # same
+site aspect main 168eba0 97fffcd7 94760894     # same
 
-# LAN play (PW_LAN=1): the title menu's fourth entry is Wireless Play (ldn, the console's radio, which a PC does not
+# LAN play (MKW_LAN=1): the title menu's fourth entry is Wireless Play (ldn, the console's radio, which a PC does not
 # have) or LAN Play, after L+R and a left stick click on it. The page keeps that choice in a byte at +0x77c: its setup
 # (main+0xbf1cf8) clears it, picks the entry's label from it (main+0xbf21a0: message 2104 or 2106 "LAN Play"), and the
 # entry's decision copies it to the menu context (+0x70, main+0xc6cfc0), which takes the menu to the LanLobby state,
 # the LAN session (network mode 3) and nn::socket (ov_socket.c). The combo does not switch the entry here yet, so this
 # set opens the menu with LAN Play chosen: the setup stores w21, 1 since main+0xbf1d2c, instead of zero.
 # Tested: lan19c, 12/11/2026: the entry reads "Mode LAN", and creating a group reaches the character select.
-set lan PW_LAN 0
+set lan MKW_LAN 0
 site lan main bf1d44 391df27f 391df275   # strb wzr, [x19, #0x77c] -> strb w21: LAN Play chosen
 
-# Cascaded shadow map size (PW_SHADOW_SIZE): the game fixes 3072 docked / 2048 handheld
+# Cascaded shadow map size (MKW_SHADOW_SIZE): the game fixes 3072 docked / 2048 handheld
 # in code before this call; main+0x233358 creates the gsys RenderBuffer and reads its width and height from [x0+0x68]
 # and [x0+0x88], as do later passes (shadow_map_reduce_depth). The host function sets them and calls it.
-set shadow PW_SHADOW_PATCH 0
+set shadow MKW_SHADOW_PATCH 0
 site shadow main 22d5a0 9400176e 94c78e88   # bl main+0x233358 -> host_shadow_rb (patch page + 0xfc0)
 # The shadow map comes from the game's render-buffer allocator (main+0x37b520), set up by main+0x8e91b0 through
 # main+0x8eb6b0 (x1: its config) with one pool of 250 MiB. Sized for 3072, a larger map leaves no room for the
@@ -184,11 +187,11 @@ site shadow main 8e93a0 940008c4 94ac9efc   # bl main+0x8eb6b0 -> host_shadow_po
 site shadow main 8eb7e8 52800101 52800201   # mov w1, #8 -> #16: the pool table's bytes
 site shadow main 8eb7fc 52800029 52800049   # mov w9, #1 -> #2: its slots
 
-# Same randomness every run (PW_SEED): main+0xf0c80 seeds the game's random generator (sead's
+# Same randomness every run (MKW_SEED): main+0xf0c80 seeds the game's random generator (sead's
 # xorshift: seed ^ seed >> 30 times 0x6c078965) from nn::os::GetSystemTick, and 20 more functions do the same inline
 # (scratchpad search of the lifted C: a GetSystemTick call followed by that constant; hk-s1/hk-s2: the title's course
 # changed with only the first). The host function gives the seed's sequence instead of the clock (core/hacks/seed.c).
-set seed PW_SEED_PATCH 0
+set seed MKW_SEED_PATCH 0
 site seed main f0ca0 949ce9b4 94cc80c4   # bl nn::os::GetSystemTick -> host_seed_tick (patch page + 0xfb0)
 site seed main 266238 9497144e 94c6ab5e   # same
 site seed main 2c2d68 9495a182 94c53892   # same
@@ -214,5 +217,96 @@ site seed main 15585a4 944b4b73 947ae283   # same
 # Race FOV after aspect assignment and before its half-angle caches are stored (1.0.0 only).
 # The projection update (225a84, including its inlined path) and frustum read the same corrected fields.
 # Separate set: an old game table must not enable tall output without this hook.
-set vertplus PW_VERTPLUS_PATCH 0
+set vertplus MKW_VERTPLUS_PATCH 0
 site vertplus main 45fba4 1e2d0808 94bec4e3   # fmul s8, s0, s13 -> bl host_camera_fov (page + 0xf30)
+
+# First-person race camera (MKW_FPCAM, core/boot/fpcam.c, #1133): the chase camera main+0x2dfb04 ends with two calls to
+# the camera manager's view setter main+0x2e1c60 (x0 manager, w1 player, x2 &mode, x3 {eye, at, up}), mode 0 and 1;
+# host_fpcam_view rewrites the packet from the kart's frame when the setting is on, then calls the setter. On by
+# default: with MKW_FPCAM off it only calls the setter.
+set fpcam MKW_FPCAM_PATCH 1
+site fpcam main 2e0a78 9400047a 94c4c09e   # bl main+0x2e1c60 (mode 0) -> bl host_fpcam_view (patch page + 0xcf0)
+site fpcam main 2e0a98 94000472 94c4c096   # same (mode 1)
+# The camera shakes: the blender main+0x495f00 adds them to the final view with main+0x497414 (x0, x1), or clears them
+# with main+0x7b2ff4 (same arguments) when its bit 4 says so; host_fpcam_shake clears them in first person unless
+# MKW_FPCAM_SHAKE is on.
+site fpcam main 496c20 940001fd 94bde830   # bl main+0x497414 -> bl host_fpcam_shake (patch page + 0xce0)
+
+# Game logic at any rate (MKW_LOGIC_HZ, core/boot/game.c): the ModuleSystem (main+0x80c14c builds it; its 27 modules,
+# Actor to XLink, are named by Gyml/ModuleCalcDependencyGParam) writes its step record {1/60 s, 1.0, interval} at
+# [sys+0x500] and hands it to every module (+0x58): each frame in main+0x45e7ec, and before the one-off calcs of its
+# events 0, 8 and 0xe in main+0x159fe4 (a virtual). The interval comes from [sys+0x50c], where the frame's delegate
+# (main+0x45e6c8 inlined, or main+0x261bb3c) copies NVN's present interval: the host stores it unchanged (never 0:
+# main+0x1ca400 hangs on it) and sets the image's LogicData in the patch page (patches.c: the step's values at N and
+# its 60 Hz frames); at each writer the host writes {1/N s, 60/N frames} through x8 instead of {1/60, 1.0}.
+set logichz MKW_LOGIC_HZ_PATCH 0
+site logichz main 45e814 b9000109 94bec973   # str w9, [x8] (1/60) -> bl host_logic_step (patch page + 0xde0)
+site logichz main 45e820 b9000509 d503201f   # str w9, [x8, #4] (1.0) -> nop
+site logichz main 45e790 b9050e68 94bec990   # str w8, [x19, #0x50c] (present interval) -> bl host_logic_copy (patch page + 0xdd0)
+site logichz main 261bb80 b9050e68 9437d494  # the same copy in the delegate's own body (main+0x261bb3c)
+site logichz main 15a0b8 b9000109 94cadb4a   # str w9, [x8] (1/60) -> bl host_logic_step (patch page + 0xde0)
+site logichz main 15a0c4 b9000509 d503201f   # str w9, [x8, #4] (1.0) -> nop
+site logichz main 15a114 b9000109 94cadb33   # str w9, [x8] (1/60) -> bl host_logic_step (patch page + 0xde0)
+site logichz main 15a120 b9000509 d503201f   # str w9, [x8, #4] (1.0) -> nop
+site logichz main 15a168 b9000109 94cadb1e   # str w9, [x8] (1/60) -> bl host_logic_step (patch page + 0xde0)
+site logichz main 15a174 b9000509 d503201f   # str w9, [x8, #4] (1.0) -> nop
+# Job graph check (MKW_GRAPH_CHECK=1, a diagnostic: runtime/core/diag/graphchk.c): the fill of the ModuleSystem's
+# nested job graphs against their capacity when built, and jobs not done when one is reset, for the hang at
+# MKW_LOGIC_HZ=120. main+0x1ca594 and main+0x256417c save x30 in their frame, so the bl costs them nothing.
+set graphchk MKW_GRAPH_CHECK 0
+site graphchk main 1ca650 a94082a1 94c919dc    # ldp x1, x0, [x21, #8] (graph built) -> bl host_graph_built (patch page + 0xdc0)
+site graphchk main 2564270 aa1403e0 943ab2d0   # mov x0, x20 (graph built, before its start) -> bl host_graph_built2 (+ 0xdb0)
+site graphchk main 2564334 aa1403e0 943ab29f   # the same, second graph
+site graphchk main 1ca60c aa1503e0 94c919e5    # mov x0, x21 (before the reset main+0x1ca6d8) -> bl host_graph_reset (+ 0xda0)
+site graphchk main 256424c aa1503e0 943ab2d5   # the same
+site graphchk main 25642fc aa1503e0 943ab2a9   # the same
+# A full ring drops the job: main+0x68a88 (a job done: its successors) and main+0x1cab40 (a graph started: its roots)
+# compare the ring's fill with capacity - 6 and return without pushing. Both save x30.
+site graphchk main 68ae8 5100194a 94cea0aa     # sub w10, w10, #6 (ring 0) -> bl host_ring_w10 (+ 0xd90)
+site graphchk main 68bf4 5100194a 94cea067     # the same, ring 2
+site graphchk main 68ca0 5100194a 94cea03c     # the same, ring 1
+site graphchk main 1cabf0 51001863 94c91864    # sub w3, w3, #6 (ring 1) -> bl host_ring_w3 (+ 0xd80)
+site graphchk main 1cac50 51001863 94c9184c    # the same, ring 0
+site graphchk main 1caca0 51001863 94c91838    # the same, ring 2
+# Ring 3 ([ctx+0x58]): main+0x663e0, the worker, pushes there a job with instances left to start, with the same drop
+# when full. It saves x30.
+site graphchk main 66b5c 5100196b 94cea885     # sub w11, w11, #6 (ring 3) -> bl host_ring_w11 (+ 0xd70)
+site graphchk main 66cc4 5100196b 94cea82b     # the same
+site graphchk main 67ec8 5100196b 94cea3aa     # the same
+# Late edges (graphchk_edge.c): the predecessor's state right after an edge is pushed onto it, in the add-edge leaf
+# main+0x22612cc (it does not save x30, but the lifted ret is a C return, so the bl's x30 is never used) and in
+# main+0x13e480's loop (it saves x30).
+site graphchk main 2261324 b9402849 9446be8f   # ldr w9, [x2, #0x28] -> bl host_edge (+ 0xd60)
+site graphchk main 13e5ac b9400200 94cb49e9    # ldr w0, [x16] -> bl host_edge2 (+ 0xd50)
+# Decrements from 0 (graphchk_edge.c): the job's count right before each decrement, in the finishing job's walk
+# (main+0x663e0), the dispatch's walk of an empty job (main+0x68a88) and the gate main+0x1c7d14; all three save x30.
+site graphchk main 664d8 b9402829 94ceaa1a    # ldr w9, [x1, #0x28] -> bl host_dec_walk (+ 0xd40)
+site graphchk main 68c3c b9402829 94cea03d    # ldr w9, [x1, #0x28] -> bl host_dec_empty (+ 0xd30)
+site graphchk main 1c7d48 b9402829 94c923f6   # ldr w9, [x1, #0x28] -> bl host_dec_gate (+ 0xd20)
+
+# DrawInfo's projection copy main+0x657b4 (1.8.0's 2f47f0, byte-identical): all nine BL callers, as in 1.8.0, to
+# host_ui_set (patch page + 0xd00), which fits the 2D to each player's own viewport (#197); the UI renderer's vtable is
+# version.c's ui_renderer_vtable.
+set uiproj MKW_UI_PROJ_PATCH 0
+site uiproj main 343f3c 97f4861e 94c33371    # 1.8.0's 9c3e0
+site uiproj main 6528c 9400014a 94ceae9d    # 1.8.0's 2f446c
+site uiproj main e348e8 97c8c3b3 94977106    # 1.8.0's 2f4dc8
+site uiproj main 76c320 97e3e525 94b29278    # 1.8.0's 2f5014
+site uiproj main 76be20 97e3e665 94b293b8    # 1.8.0's 2f8510
+site uiproj main 1681cd0 97a78eb9 94763c0c    # 1.8.0's 17ec9cc
+site uiproj main 1681d48 97a78e9b 94763bee    # 1.8.0's 17eca48
+site uiproj main 233981c 9774afe6 94435d39    # 1.8.0's 267ab88
+site uiproj main 23423c4 97748cfc 94433a4f    # 1.8.0's 2683eb8
+
+# Free roam's round minimap (SubMonitor, #1033) is a second camera's view of the world, drawn every frame. Its manager's
+# step (main+0x589174) takes a request {int views, bool set; int second, bool set} and draws the second view when `second`
+# is 1; the set reads 0 there, the value the game itself asks for when it closes the map.
+set submap MKW_HIDE_FREE_MAP 0
+site submap main 5893d8 b940094a 2a1f03ea   # ldr w10, [x10, #8] -> mov w10, wzr
+
+# The 3D scene's size on a wide output (#388): main+0xc0ff60, the graphics settings, gives the GParam's lines 16:9's
+# columns (lines / 9 * 16) for the twelve sizes at [settings + 0x2d8], the scene's and the screen's. Its last call comes
+# after the writes: host_render_sizes (patches.c) widens them and makes it. On with a MKW_ASPECT wider than 16:9; 1.8.0
+# and 1.9.0 take the shape at the display's size instead (set display).
+set rendersize MKW_RENDER_SIZE_PATCH 0
+site rendersize main c10410 94000118 94a00214   # bl main+0xc10870 -> bl host_render_sizes (patch page + 0xc60)

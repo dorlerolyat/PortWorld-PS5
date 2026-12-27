@@ -2,7 +2,7 @@
 # requires-python = ">=3.12"
 # ///
 """Moderates the GitHub Discussions: a bug report is sent to the issue forms (or to the issue of its known error) and a
-question the FAQ answers gets its answer; both are closed, and their author's reply reopens them.
+question the FAQ answers gets its answer and is closed (its author's reply reopens it); a bug report stays open.
 
 Why: of the first 59 discussions (17/11/2026), 13 were bug reports without their log and 20 repeated an answered
 question; "open an issue with logs/mkw.log" was written by hand 11 times. It runs from .github/workflows/discussions.yml
@@ -12,19 +12,24 @@ Rules (never on maintainers' posts, nor where a maintainer or the bot already re
 - asks for the game or its keys: answered and closed
 - a known error (signatures.toml) in its text or attached logs: "looks like #N", closed as a duplicate
 - a question in topics.toml (by its title): the answer and its FAQ section, closed as a duplicate
-- a failure or slowdown described: sent to the bug or performance form, closed
+- a failure or slowdown described: sent to the bug or performance form, left open for a person (28/11/2026: the
+  words of a failure also fill posts that share ideas or ask for features, #944 measurements of a PS5 port and #563 a
+  feature request were closed as bugs; Adrià: «evita que se cierren en un futuro»)
 - its author replying after the bot closed it: reopened
+- a maintainer's reply that settles it closes it (10/12/2026: #1203 and others closed by hand in the same step):
+  "Fixed in vX", "is in `main`" or "is not part of this project" as RESOLVED, "is the same as #N" as DUPLICATE
 
 Usage: uv run tools/github/moderate_discussions.py discussion N | comment N | backlog [--apply]
 """
 
 import argparse
-import json
 import os
+import re
 import subprocess
 
 import classify
 import discuss
+import ghapi
 from moderate import MAINTAINERS, MARK, attached_logs
 
 FIELDS = """
@@ -51,12 +56,12 @@ TEXT = {
     "[performance form]({repo_url}/issues/new?template=performance.yml) for frame rate and slowdowns) and attach "
     "`logs/mkw.log` from the game folder ([where it is]({repo_url}/wiki/Installation#where-things-live)). Known "
     "problems and what to do about them are in [Troubleshooting]({repo_url}/wiki/Troubleshooting). Discussions are for "
-    "questions and ideas, so this one is closed.",
+    "questions and ideas: if this is one of those, a maintainer will answer it here.",
     "dup": "Thanks for the report. This looks like #{issue}: {what}{fixed}. Please follow that issue, and add your "
     "`logs/mkw.log` there if it still happens on the [latest release]({repo_url}/releases/latest). This discussion "
     "is closed.",
     "fixed": ", fixed in {fixed}",
-    "game": "Only Mario Kart World 1.0.0 or 1.8.0 dumped from your own console is supported; nothing of the game is "
+    "game": "Only Mario Kart World 1.0.0, 1.8.0 or 1.9.0 dumped from your own console is supported; nothing of the game is "
     "shared here, and requests for it, its files or keys are closed.",
 }
 
@@ -70,13 +75,7 @@ class GitHub:
         self.apply = apply
 
     def query(self, q: str, **v: str | int) -> dict:
-        args = ["gh", "api", "graphql", "-f", f"query={q}"]
-        for k, val in v.items():
-            args += ["-F" if isinstance(val, int) else "-f", f"{k}={val}"]
-        r = subprocess.run(args, capture_output=True, text=True)
-        if r.returncode:
-            raise SystemExit(f"gh api graphql: {r.stderr.strip() or r.stdout.strip()}")
-        return json.loads(r.stdout)["data"]
+        return ghapi.graphql(q, **v)
 
     def discussion(self, n: int) -> dict:
         return self.query(ONE % FIELDS, o=self.owner, r=self.name, n=n)["repository"]["discussion"]
@@ -108,6 +107,10 @@ class GitHub:
         body = f"{text}{TEXT['reopen']}\n\n{MARK.format(kind)}"
         self.write(f"comment {kind}: {text[:90]}...", COMMENT, id=d["id"], body=body)
         self.write(f"close {reason}", CLOSE, id=d["id"], why=reason)
+
+    def reply_open(self, d: dict, kind: str, text: str) -> None:
+        """A reply that leaves the discussion open: a person decides whether it is a bug report."""
+        self.write(f"comment {kind}: {text[:90]}...", COMMENT, id=d["id"], body=f"{text}\n\n{MARK.format(kind)}")
 
 
 def login(node: dict) -> str:
@@ -151,15 +154,33 @@ def on_discussion(gh: GitHub, d: dict, releases: set[str], topics: list, sigs: l
         gh.reply_and_close(d, f"topic-{t.id}", text, "DUPLICATE")
         return
     if discuss.bug_report(title, body):
-        gh.reply_and_close(d, "bug", TEXT["bug"].format(repo_url=url), "RESOLVED")
+        gh.reply_open(d, "bug", TEXT["bug"].format(repo_url=url))
         return
     print("  left to a person")
 
 
+# a fix that landed: a discussion asks for a change, so "in `main`" settles it (an issue waits for the release)
+IN_MAIN = re.compile(r"\b(?:is|are) (?:now )?in `main`", re.I)
+
+
+def settled(body: str) -> str | None:
+    """How a maintainer's reply closes a discussion: RESOLVED, DUPLICATE or None (left open)."""
+    decision = classify.reply_decision(body)
+    if decision:
+        return "DUPLICATE" if decision[0] == "duplicate" else "RESOLVED"
+    return "RESOLVED" if IN_MAIN.search(body) else None
+
+
 def on_comment(gh: GitHub, d: dict) -> None:
-    """Its author's latest comment on a discussion the bot closed reopens it (the bot's reading was wrong, or there is
-    more to it); a person reads it next."""
+    """A maintainer's latest comment that settles an open discussion closes it (settled); its author's latest comment
+    on a discussion the bot closed reopens it (the bot's reading was wrong, or there is more to it)."""
     comments = posts(d)
+    if not d["closed"] and comments and comments[-1]["authorAssociation"] in MAINTAINERS:
+        why = settled(comments[-1]["body"])
+        if why:
+            print(f"#{d['number']} {d['title'][:70]}: a maintainer's reply settles it ({why})")
+            gh.write(f"close {why}", CLOSE, id=d["id"], why=why)
+        return
     if not d["closed"] or not comments or login(comments[-1]) != login(d):
         return
     if any(c["authorAssociation"] in MAINTAINERS for c in comments) or not any(
@@ -174,7 +195,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("event", choices=["discussion", "comment", "backlog"])
     ap.add_argument("number", nargs="?", type=int)
-    ap.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY") or None, required=not os.environ.get("GITHUB_REPOSITORY"))
+    ap.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", "adriadam10/mkw-recomp"))
     ap.add_argument("--apply", action="store_true", help="act; without it, print what it would do")
     a = ap.parse_args()
     gh = GitHub(a.repo, a.apply)

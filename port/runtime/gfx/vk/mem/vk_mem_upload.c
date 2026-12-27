@@ -23,15 +23,13 @@ typedef struct {
     VkDeviceSize stg_bytes;   // staging the batch holds (vk_upload_flush_over)
     uint64_t texels;          // ASTC texels its dispatches decode (vk_upload_work)
     uint32_t calls;           // vk_upload_begin calls that recorded into it
-    int ut;                   // PW_UPLOAD_TIME slot, -1: untimed
+    int ut;                   // MKW_UPLOAD_TIME slot, -1: untimed
     uint32_t crumb;           // its start mark (diag/vk_crumbs.c), 0 none
-    int max_chunk;            // H-UPORD probe: the highest PW_REPLAY_PAR chunk that recorded into it, -1 none
-    uint32_t chunk_calls;     // H-UPORD probe: its vk_upload_begin calls made while recording a chunk
 } Batch;
 
 enum { DEAD_IMAGE = 1, DEAD_IMAGE_VMA, DEAD_VIEW, DEAD_BUFFER_VMA, DEAD_CALL };
 // seq: the upload batch, tl: the submission part (vk_sync_part_done) and fence: the submission (timeline value) that may
-// still use it; vma: NULL = the runtime's; use: PW_GPU_GUARD, the newest part that named it (vk_mem_defer_use)
+// still use it; vma: NULL = the runtime's; use: MKW_GPU_GUARD, the newest part that named it (vk_mem_defer_use)
 typedef struct { int kind; uint64_t handle; VmaAllocation alloc; uint64_t seq, tl, fence; VmaAllocator vma; uint64_t use; } Dead;
 
 static PlatRMutex cmd_lock;
@@ -44,6 +42,7 @@ static Batch *inflight;
 static int ninflight, cap_inflight;
 static Batch *spare;                  // completed batches whose command buffer and fence are reused
 static int nspare, cap_spare;
+static int fence_waiters;   // flushes waiting for a batch's fence without cmd_lock (vk_upload_flush)
 static uint64_t next_seq, done_seq;   // batches handed out / completed (all batches up to done_seq)
 static Dead *dead;
 static int ndead, cap_dead;
@@ -66,12 +65,20 @@ static void free_staging(VkCtx *c, Batch *b) {
     b->nstg = 0;
 }
 
+// A wait of the replay for the GPU to finish uploads is one more fence wait in the frame-time summary: uncounted, frames
+// of 200-600 ms that were such waits read "replay 575, fence/present wait 0.2" (swap1, 22/12/2026).
+static void batch_wait(VkCtx *c, VkFence fence) {
+    uint64_t p0 = perf_begin();
+    vkWaitForFences(c->device, 1, &fence, VK_TRUE, UINT64_MAX);
+    perf_end(PERF_FENCE, p0);
+}
+
 // Batches complete in submission order (one queue): retire from the front while their fences are signalled.
 static void retire(VkCtx *c, int wait_all) {
     int k = 0;
     for (; k < ninflight; k++) {
         Batch *b = &inflight[k];
-        if (wait_all) vkWaitForFences(c->device, 1, &b->fence, VK_TRUE, UINT64_MAX);
+        if (wait_all) batch_wait(c, b->fence);
         else if (vkGetFenceStatus(c->device, b->fence) != VK_SUCCESS) break;
         free_staging(c, b);
         vk_uptime_done(b->ut, b->seq, b->stg_bytes, b->texels, b->calls);
@@ -83,188 +90,26 @@ static void retire(VkCtx *c, int wait_all) {
     ninflight -= k;
 }
 
-static void destroy_dead_item(VkCtx *c, const Dead *d) {
-    switch (d->kind) {
-    case DEAD_IMAGE: vkDestroyImage(c->device, (VkImage)(uintptr_t)d->handle, NULL); break;
-    case DEAD_IMAGE_VMA: vmaDestroyImage(c->vma, (VkImage)(uintptr_t)d->handle, d->alloc); break;
-    case DEAD_VIEW: vkDestroyImageView(c->device, (VkImageView)(uintptr_t)d->handle, NULL); break;
-    case DEAD_BUFFER_VMA: vmaDestroyBuffer(d->vma ? d->vma : c->vma, (VkBuffer)(uintptr_t)d->handle, d->alloc); break;
-    case DEAD_CALL: ((void (*)(void *))(uintptr_t)d->handle)((void *)d->alloc); break;
-    }
-}
-
-// (Port World) V9 (PW_DEFER_THREAD, default 0; 1 on, "ab" in B blocks): offload completed image/view/buffer destruction
-// to a dedicated background thread so vk_upload_flush (replay thread), vk_sync (completion thread) and system_pressure
-// (present thread) do not stall holding cmd_lock while VMA/RADV frees hundreds of images. Lock order: cmd_lock -> bg_lock
-// (the background thread never acquires cmd_lock; bg_drain is only called without cmd_lock).
-static PlatMutex bg_lock = PLAT_MUTEX_INIT;
-static PlatCond bg_cv, bg_done_cv;
-static PlatThread *bg_thr;
-static VkCtx *bg_ctx;
-static Dead *bg_q;
-static int bg_n, bg_cap, bg_busy, bg_stop, bg_inited;
-static uint64_t bg_items, bg_batches, bg_ns, sync_items, sync_ns;
-
-static int defer_thread_mode(void) {
-    static int mode = -1;
-    if (mode < 0) {
-        mode = rt_knob("DEFER_THREAD", "0");
-        if (mode) rt_log("vk: deferred image/buffer destruction on background thread%s (PW_DEFER_THREAD)",
-                         mode == 2 ? " in the B blocks" : "");
-    }
-    return mode;
-}
-
-static void bg_worker(void *arg) {
-    (void)arg;
-    Dead *batch = NULL;
-    int bcap = 0;
-    for (;;) {
-        plat_mutex_lock(&bg_lock);
-        while (!bg_n && !bg_stop) plat_cond_wait(&bg_cv, &bg_lock);
-        if (!bg_n && bg_stop) {
-            plat_mutex_unlock(&bg_lock);
-            break;
-        }
-        int n = bg_n;
-        if (n > bcap) {
-            bcap = n;
-            batch = realloc(batch, (size_t)bcap * sizeof *batch);
-            if (!batch) rt_fatal("vk: out of memory (bg destroy batch)");
-        }
-        memcpy(batch, bg_q, (size_t)n * sizeof *batch);
-        bg_n = 0;
-        bg_busy = 1;
-        VkCtx *c = bg_ctx;
-        plat_mutex_unlock(&bg_lock);
-
-        uint64_t t0 = plat_now_ns();
-        for (int i = 0; i < n; i++) destroy_dead_item(c, &batch[i]);
-        uint64_t dt = plat_now_ns() - t0;
-
-        plat_mutex_lock(&bg_lock);
-        bg_items += (uint64_t)n;
-        bg_batches++;
-        bg_ns += dt;
-        bg_busy = 0;
-        if (!bg_n) plat_cond_broadcast(&bg_done_cv);
-        if (bg_batches <= 8 || !(bg_batches & (bg_batches - 1)) || !(bg_batches % 256))
-            rt_log("vk: defer thread: %llu batches, %llu items destroyed off-thread in %.1f ms (sync %llu items in %.1f ms)",
-                   (unsigned long long)bg_batches, (unsigned long long)bg_items, bg_ns / 1e6,
-                   (unsigned long long)sync_items, sync_ns / 1e6);
-        plat_mutex_unlock(&bg_lock);
-    }
-    free(batch);
-}
-
-static void bg_enqueue(VkCtx *c, const Dead *items, int n) {
-    if (n <= 0) return;
-    plat_mutex_lock(&bg_lock);
-    if (!bg_inited) {
-        plat_cond_init(&bg_cv);
-        plat_cond_init(&bg_done_cv);
-        bg_inited = 1;
-    }
-    bg_ctx = c;
-    if (!bg_thr) {
-        bg_stop = 0;
-        bg_thr = plat_thread_new(bg_worker, NULL, "vk defer");
-        if (!bg_thr) {
-            plat_mutex_unlock(&bg_lock);
-            for (int i = 0; i < n; i++) destroy_dead_item(c, &items[i]);
-            return;
-        }
-    }
-    if (bg_n + n > bg_cap) {
-        int nc = bg_cap ? bg_cap * 2 : 256;
-        while (nc < bg_n + n) nc *= 2;
-        bg_q = realloc(bg_q, (size_t)nc * sizeof *bg_q);
-        if (!bg_q) rt_fatal("vk: out of memory (bg destroy queue)");
-        bg_cap = nc;
-    }
-    memcpy(bg_q + bg_n, items, (size_t)n * sizeof *items);
-    bg_n += n;
-    plat_cond_signal(&bg_cv);
-    plat_mutex_unlock(&bg_lock);
-}
-
-static void bg_drain(void) {
-    plat_mutex_lock(&bg_lock);
-    if (bg_thr) {
-        while (bg_n || bg_busy) plat_cond_wait(&bg_done_cv, &bg_lock);
-    }
-    plat_mutex_unlock(&bg_lock);
-}
-
-static void bg_shutdown(void) {
-    plat_mutex_lock(&bg_lock);
-    PlatThread *t = bg_thr;
-    if (t) {
-        bg_stop = 1;
-        plat_cond_broadcast(&bg_cv);
-    }
-    plat_mutex_unlock(&bg_lock);
-    if (t) {
-        plat_thread_join(t);
-        plat_mutex_lock(&bg_lock);
-        bg_thr = NULL;
-        free(bg_q);
-        bg_q = NULL, bg_n = bg_cap = 0;
-        plat_mutex_unlock(&bg_lock);
-    }
-}
-
-static void collect_locked(VkCtx *c, int async) {
+static void collect_locked(VkCtx *c) {
     retire(c, 0);
-    if (!ndead) return;
     uint64_t tl = vk_sync_part_done(), fdone = 0;
     if (c->timeline) vkGetSemaphoreCounterValue(c->device, c->timeline, &fdone);
-    int use_bg = async && RT_KNOB_ON(defer_thread_mode());
-    Dead stack_ready[64];
-    Dead *ready = use_bg ? (ndead <= 64 ? stack_ready : malloc((size_t)ndead * sizeof *ready)) : NULL;
-    int k = 0, nr = 0;
-    uint64_t t0 = use_bg ? 0 : plat_now_ns();
-    uint64_t nsync = 0;
+    int k = 0;
     for (int i = 0; i < ndead; i++) {
         Dead *d = &dead[i];
         if (d->seq > done_seq || d->tl > tl || d->fence > fdone) { dead[k++] = *d; continue; }
         if (d->use && d->kind != DEAD_CALL)
             vk_guard_dead(d->kind == DEAD_VIEW ? "image view" : d->kind == DEAD_BUFFER_VMA ? "buffer" : "image",
                           d->handle, 0, d->use);
-        if (ready && d->kind != DEAD_CALL) {
-            ready[nr++] = *d;
-        } else {
-            destroy_dead_item(c, d);
-            nsync++;
+        switch (d->kind) {
+        case DEAD_IMAGE: vkDestroyImage(c->device, (VkImage)(uintptr_t)d->handle, NULL); break;
+        case DEAD_IMAGE_VMA: vmaDestroyImage(d->vma ? d->vma : c->vma, (VkImage)(uintptr_t)d->handle, d->alloc); break;
+        case DEAD_VIEW: vkDestroyImageView(c->device, (VkImageView)(uintptr_t)d->handle, NULL); break;
+        case DEAD_BUFFER_VMA: vmaDestroyBuffer(d->vma ? d->vma : c->vma, (VkBuffer)(uintptr_t)d->handle, d->alloc); break;
+        case DEAD_CALL: ((void (*)(void *))(uintptr_t)d->handle)((void *)d->alloc); break;
         }
     }
     ndead = k;
-    if (ready) {
-        if (nr) bg_enqueue(c, ready, nr);
-        if (ready != stack_ready) free(ready);
-    } else if (nsync) {
-        sync_items += nsync;
-        sync_ns += plat_now_ns() - t0;
-    }
-}
-
-// H-UPORD probe (23/11/2026, auditoría total S4): the PW_REPLAY_PAR chunk this thread is recording, -1 none. A split
-// sends the open batch before its part (vk_sync_split_with), and chunks after that part may already have added to it:
-// vk_upload_open_max_chunk tells the split, which counts it (vk_exec_par.c send_ready). Measurement only.
-static _Thread_local int up_chunk = -1;
-void vk_upload_chunk_set(int k) { up_chunk = k; }
-static void note_chunk(void) {
-    if (up_chunk < 0) return;
-    if (up_chunk > open_b.max_chunk) open_b.max_chunk = up_chunk;
-    open_b.chunk_calls++;
-}
-int vk_upload_open_max_chunk(uint32_t *calls) {
-    plat_once(&cmd_once, cmd_init, NULL);
-    plat_rmutex_lock(&cmd_lock);
-    int k = open_active ? open_b.max_chunk : -1;
-    if (calls) *calls = open_active ? open_b.chunk_calls : 0;
-    plat_rmutex_unlock(&cmd_lock);
-    return k;
 }
 
 VkCommandBuffer vk_upload_begin(void) {
@@ -274,7 +119,6 @@ VkCommandBuffer vk_upload_begin(void) {
     if (!c) rt_fatal("vk: upload before vk_init");
     depth++;
     if (open_active) {
-        note_chunk();
         open_b.calls++;
         vk_uptime_call(open_b.ut, __builtin_return_address(0));
         return open_b.cb;
@@ -287,7 +131,7 @@ VkCommandBuffer vk_upload_begin(void) {
     }
     retire(c, 0);
     memset(&open_b, 0, sizeof open_b);
-    if (nspare) {
+    if (nspare && !fence_waiters) {   // a spare's fence may be one a flush waits for without cmd_lock
         Batch s = spare[--nspare];
         open_b.cb = s.cb, open_b.fence = s.fence, open_b.stg = s.stg, open_b.cap = s.cap;
         vkResetCommandBuffer(open_b.cb, 0);
@@ -303,30 +147,29 @@ VkCommandBuffer vk_upload_begin(void) {
     VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     vkBeginCommandBuffer(open_b.cb, &bi);
-    vk_diag_full_barrier(open_b.cb);
     open_b.seq = ++next_seq;
     open_b.crumb = vk_crumb_begin(open_b.cb, VK_CRUMB_UPLOAD, (uint32_t)open_b.seq, 0, 0, 0, NULL, 0);
     open_b.calls = 1;
-    open_b.max_chunk = -1;
-    note_chunk();
     open_b.ut = vk_uptime_begin(open_b.cb);
     vk_uptime_call(open_b.ut, __builtin_return_address(0));
     open_active = 1;
     return open_b.cb;
 }
 
-// (fase 2, congelados p237-V5/p238/p240) The upload batch's lock alone, for vk_sparse.c: whoever takes sp_lock and may
-// make a slot block (new_block, slot_get: vk_upload_begin under sp_lock) takes this first, so the order is always
-// cmd_lock -> sp_lock, as in the ASTC upload (vk_sparse_clip_copies inside the batch) and vk_upload_flush.
-void vk_upload_lock(void) {
-    plat_once(&cmd_once, cmd_init, NULL);
-    plat_rmutex_lock(&cmd_lock);
-}
-void vk_upload_unlock(void) { plat_rmutex_unlock(&cmd_lock); }
-
 void vk_upload_end(void) {
     depth--;
     plat_rmutex_unlock(&cmd_lock);
+}
+
+// Whether upload batch seq (vk_upload_flush's answer) is done on the GPU; no wait
+int vk_upload_done(uint64_t seq) {
+    VkCtx *c = vk_ctx();
+    plat_once(&cmd_once, cmd_init, NULL);
+    plat_rmutex_lock(&cmd_lock);
+    if (c) retire(c, 0);
+    int done = done_seq >= seq;
+    plat_rmutex_unlock(&cmd_lock);
+    return done;
 }
 
 void vk_upload_work(uint64_t texels) {
@@ -355,9 +198,9 @@ static void wait_and_collect(VkCtx *c) {
     vk_sync_part_wait(parts);
     plat_rmutex_lock(&cmd_lock);
     retire(c, 1);
-    collect_locked(c, 0);
+    collect_locked(c);
     plat_rmutex_unlock(&cmd_lock);
-    bg_drain();
+    mirror_retire_wait();
 }
 
 // NULL when out of memory and fatal is 0.
@@ -409,7 +252,7 @@ static void *staging(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc, int
     // the preferred one fails (heap1's host-visible types on the Radeon 660M; h0b, 07/11/2026: heap0 at 200 MiB
     // replays the race without failing). cap-race1, cap-race6 and img-par4 died with both heaps at their caps.
 #ifdef __PROSPERO__
-    if (r != VK_SUCCESS) {   // P28: the spare run of direct memory given back, for one free run large enough
+    if (r != VK_SUCCESS) {
         int ps5_spare_release(const char *why);
         if (ps5_spare_release("a staging buffer")) r = vmaCreateBuffer(c->vma, &bi, &aci, &b, &a, &info);
     }
@@ -430,6 +273,22 @@ static void *staging(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc, int
 }
 
 void *vk_staging(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc) { return staging(size, buf, alloc, 1); }
+void *vk_staging_try(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc) {
+    VkCtx *c = vk_ctx();
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size ? size : 16,
+                             .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    VmaAllocationCreateInfo aci = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                                   .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
+    // the staging pool once staging() made it (the first upload); the default pool before
+    if (__atomic_load_n(&stg_pool_tried, __ATOMIC_ACQUIRE) && stg_pool && bi.size <= STG_BLOCK / 2) aci.pool = stg_pool;
+    VmaAllocationInfo info;
+    VkResult r = vmaCreateBuffer(c->vma, &bi, &aci, buf, alloc, &info);
+    if (r != VK_SUCCESS && aci.pool) aci.pool = NULL, r = vmaCreateBuffer(c->vma, &bi, &aci, buf, alloc, &info);
+    return r == VK_SUCCESS ? info.pMappedData : NULL;
+}
+
+// Whether this thread holds cmd_lock (it is inside a vk_upload_begin).
+int vk_upload_held(void) { return __atomic_load_n(&cmd_lock.owner, __ATOMIC_RELAXED) == plat_thread_id(); }
 
 // Out of memory: released and idle textures go (vk_texture_trim), and, with no vk_upload_begin open (this thread's or
 // another's: the lock waits for it), the open batch is sent and waited for; then the GPU and the batches in flight are
@@ -437,23 +296,12 @@ void *vk_staging(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc) { retur
 // and nothing inside the batch can send it (tt4, 09/11/2026: 978 releases still pending after waiting for the GPU).
 void vk_mem_relieve(uint64_t bytes, const char *what) {
     static volatile int32_t n_logged;
-    static volatile uint64_t empty_until_ns;
     VkCtx *c = vk_ctx();
     if (!c) return;
     uint64_t t0 = plat_now_ns();
-    int urgent = what && strcmp(what, "an image") != 0 && strcmp(what, "ctl trim") != 0;
-    int pend = dead_pending();
-    // (Port World) p199: a non-urgent empty trim backoff must never block urgent allocations (render targets, staging,
-    // transient buffers, physical pool chunks) from running their >= 2-submission emergency eviction.
-    if (!urgent && !pend && t0 < __atomic_load_n(&empty_until_ns, __ATOMIC_RELAXED)) return;
-    int got = vk_texture_trim_ex(bytes, urgent);
-    pend = dead_pending();
-    if (!got && !pend) {
-        if (!urgent) __atomic_store_n(&empty_until_ns, t0 + 250000000ull, __ATOMIC_RELAXED);
-        vk_mem_collect();
-        return;
-    }
+    vk_texture_trim(bytes);
     plat_once(&cmd_once, cmd_init, NULL);
+    if (!vk_upload_held()) vk_sparse_binds_now();   // as vk_upload_flush
     plat_rmutex_lock(&cmd_lock);
     int outside = !depth;
     if (outside) vk_upload_flush(1);
@@ -473,7 +321,7 @@ VkCommandBuffer vk_upload_begin_staging(VkDeviceSize size, VkBuffer *buf, void *
         *map = vk_staging(size, buf, NULL);
         return cb;
     }
-    if (!rt_fail_site("staging") && (*map = staging(size, buf, NULL, 0))) return cb;
+    if ((*map = staging(size, buf, NULL, 0))) return cb;
     vk_upload_end();
     vk_mem_relieve(size * 2 + (8ull << 20), "staging");
     cb = vk_upload_begin();
@@ -485,7 +333,7 @@ VkCommandBuffer vk_upload_begin_staging(VkDeviceSize size, VkBuffer *buf, void *
 // `limit` bytes of staging, UPLOAD_TEXELS ASTC texels to decode or UPLOAD_CALLS recordings: the batch is only sent with
 // the next submission, and the title capture's 8 155 writes in one batch ran the staging out of memory (wt1). The other
 // two bound its GPU time under amdgpu's 2 s job timeout, which the race capture's load passed (xb-*, hang1): its
-// batches took 170-430 ms per ~67 M texels, and 752-1 112 ms with 642 textures (PW_UPLOAD_TIME up1, up2; each a full
+// batches took 170-430 ms per ~67 M texels, and 752-1 112 ms with 642 textures (MKW_UPLOAD_TIME up1, up2; each a full
 // barrier, the GPU-only ones a clear of the whole image). Not inside a vk_upload_begin.
 #define UPLOAD_TEXELS (64ull << 20)
 #define UPLOAD_CALLS 128
@@ -500,10 +348,17 @@ void vk_upload_flush_over(VkDeviceSize limit) {
 
 uint64_t vk_upload_flush(int wait) {
     plat_once(&cmd_once, cmd_init, NULL);
+    // The sparse binds still pending first, as a frame part does (vk_sync.c): a copy in this batch into a tile mapped
+    // since the last submission (WriteTexels) landed on unbound memory and was lost (probe-vkmem's sparse tile,
+    // 24/11/2026). Before cmd_lock, and not when this thread already holds it (vk_mem_relieve, a flush inside
+    // vk_upload_begin): sp_lock -> cmd_lock, the inverse, was slot_get's order when this was written (73968b7f). Nothing
+    // records an upload under sp_lock any more (vk_sparse.c fills_drain).
+    if (__atomic_load_n(&cmd_lock.owner, __ATOMIC_RELAXED) != plat_thread_id()) vk_sparse_binds_now();
     plat_rmutex_lock(&cmd_lock);
     VkCtx *c = vk_ctx();
     uint64_t seq = next_seq;
     if (c && open_active) {
+        vk_texpre_reads_wait();   // texture cache reads into this batch's staging (vk_texpre.c)
         for (int i = 0; i < open_b.nstg; i++) vmaFlushAllocation(c->vma, open_b.stg[i].alloc, 0, VK_WHOLE_SIZE);
         vk_uptime_end(open_b.cb, open_b.ut);
         vk_crumb_end(open_b.cb, VK_CRUMB_UPLOAD, open_b.crumb);
@@ -517,26 +372,38 @@ uint64_t vk_upload_flush(int wait) {
                                             .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &so.signal};
         if (so.ssem) si.pNext = &tl, si.signalSemaphoreCount = 1, si.pSignalSemaphores = &so.ssem;
         if (so.ssem && so.wait) si.waitSemaphoreCount = 1, si.pWaitSemaphores = &so.wsem, si.pWaitDstStageMask = &ws;
-        VkResult r = vkQueueSubmit(c->gfx_queue, 1, &si, open_b.fence);
+        VkResult r;
+        int ms = 0;
+        do r = vkQueueSubmit(c->gfx_queue, 1, &si, open_b.fence);
+        while (vk_submit_again(r, &ms));
         vk_queue_unlock();
-        if (r == VK_ERROR_DEVICE_LOST) vk_exec_recent_log();
+        if (vk_lost(r)) vk_exec_recent_log();
         if (r != VK_SUCCESS) rt_fatal("vk: upload submit failed (%d)", (int)r);
         if (ninflight == cap_inflight) vk_mem_grow((void **)&inflight, &cap_inflight, sizeof *inflight);
         inflight[ninflight++] = open_b;
         open_active = 0;
     }
+    // The wait leaves cmd_lock (unless this thread holds it further out): the replay sends every submission's uploads
+    // under it (vk_sync.c), and the game's thread waiting here for a texture write-back's copies held it through the
+    // GPU's time (sim2-lock-ahead: 18 ms a second of holds a thread slept on). The fence waited for is not reused
+    // meanwhile (fence_waiters: vk_upload_begin makes a new one instead of resetting a spare's).
     if (c && wait) {
         while (ninflight && done_seq < seq) {
-            vkWaitForFences(c->device, 1, &inflight[0].fence, VK_TRUE, UINT64_MAX);
+            VkFence f = inflight[0].fence;
+            fence_waiters++;
+            plat_rmutex_unlock(&cmd_lock);
+            batch_wait(c, f);
+            plat_rmutex_lock(&cmd_lock);
+            fence_waiters--;
             retire(c, 0);
         }
     }
-    if (c) collect_locked(c, !wait);
+    if (c) collect_locked(c);
     plat_rmutex_unlock(&cmd_lock);
     return seq;
 }
 
-static _Thread_local VmaAllocator defer_vma;   // vk_defer_buffer_in: the allocator of the buffer being deferred
+static _Thread_local VmaAllocator defer_vma;   // vk_defer_buffer_in, vk_defer_image_in: the object's own allocator
 // What a recording thread destroys may be named by the part it has not sent yet, or by a chunk not sent yet: it waits
 // for the whole submission. A texture released or idle in it (vk_mem_defer_idle) waits only for the parts already sent:
 // 07/11/2026, tying those to the submission too left the race's load (ht1) out of memory with 852-5 250 of them pending,
@@ -558,7 +425,7 @@ uint64_t vk_mem_defer_fence(uint64_t fence) {
 static void defer(int kind, uint64_t handle, VmaAllocation alloc) {
     plat_once(&cmd_once, cmd_init, NULL);
     plat_rmutex_lock(&cmd_lock);
-    // PW_GPU_GUARD: tied to the submission being recorded, every part of it is covered; otherwise only the parts sent.
+    // MKW_GPU_GUARD: tied to the submission being recorded, every part of it is covered; otherwise only the parts sent.
     uint64_t fence = defer_fence ? defer_fence : idle_defer ? 0 : rec_fence;
     if (defer_use && !fence)
         vk_guard_tie(kind == DEAD_VIEW ? "image view" : kind == DEAD_BUFFER_VMA ? "buffer" : "image", handle, 0,
@@ -575,14 +442,16 @@ int dead_pending(void) {
     plat_rmutex_lock(&cmd_lock);
     int n = ndead;
     plat_rmutex_unlock(&cmd_lock);
-    plat_mutex_lock(&bg_lock);
-    n += bg_n;
-    plat_mutex_unlock(&bg_lock);
     return n;
 }
 
 void vk_defer_image(VkImage img, VmaAllocation alloc) {
     if (img) defer(alloc ? DEAD_IMAGE_VMA : DEAD_IMAGE, (uint64_t)(uintptr_t)img, alloc);
+}
+void vk_defer_image_in(VmaAllocator vma, VkImage img, VmaAllocation alloc) {
+    defer_vma = vma;
+    vk_defer_image(img, alloc);
+    defer_vma = NULL;
 }
 void vk_defer_view(VkImageView view) { if (view) defer(DEAD_VIEW, (uint64_t)(uintptr_t)view, NULL); }
 void vk_defer_buffer(VkBuffer buf, VmaAllocation alloc) {
@@ -609,17 +478,19 @@ void vk_mem_collect(void) {
     if (!c) return;
     plat_once(&cmd_once, cmd_init, NULL);
     plat_rmutex_lock(&cmd_lock);
-    collect_locked(c, 0);
+    collect_locked(c);
     plat_rmutex_unlock(&cmd_lock);
-    bg_drain();
 }
 
-void vk_mem_collect_async(void) {
+// The completion thread's (vk_sync.c): not while another thread is inside an upload. That one may be waiting for this
+// thread to say a submission is done (staging out of memory, wait_and_collect), and with two of them in flight the first
+// one's collect stopped here for good. The next completion or vk_upload_flush frees what this one leaves.
+void vk_mem_collect_try(void) {
     VkCtx *c = vk_ctx();
     if (!c) return;
     plat_once(&cmd_once, cmd_init, NULL);
-    plat_rmutex_lock(&cmd_lock);
-    collect_locked(c, 1);
+    if (!plat_rmutex_trylock(&cmd_lock)) return;
+    collect_locked(c);
     plat_rmutex_unlock(&cmd_lock);
 }
 
@@ -627,13 +498,13 @@ uint64_t upload_batches(void) { return next_seq; }
 
 // vk_mem_shutdown, the device idle: every batch and dead object goes, and the staging pool.
 void upload_shutdown(VkCtx *c) {
-    bg_shutdown();
+    vk_texpre_shutdown();   // its writers hold staging buffers until they finish
     plat_rmutex_lock(&cmd_lock);
     retire(c, 1);
     uint64_t keep = tl_noted;
     tl_noted = 0;
     for (int i = 0; i < ndead; i++) dead[i].seq = dead[i].tl = dead[i].fence = 0;   // the device is idle
-    collect_locked(c, 0);
+    collect_locked(c);
     tl_noted = keep;
     for (int i = 0; i < nspare; i++) {
         vkDestroyFence(c->device, spare[i].fence, NULL);

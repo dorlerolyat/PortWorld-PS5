@@ -1,6 +1,5 @@
 // Part of the kernel (kernel.c; split from it 06/11/2026, same sources and licences as its header).
 // The six virtual cores: the gate guest threads hold while they run guest code, spin waits and checkpoints.
-#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,21 +14,21 @@
 // and gives it up only where Horizon would switch threads (waits, sleep, yield, exit, blocking host calls); a free
 // core goes to the best waiting thread. A waiter better than a holder asks one holder to give its core up (core_kick),
 // which it does at its next SVC or indirect call (kern_checkpoint, rt_dispatch), as Horizon runs the better thread at
-// once; guest code without either keeps the core until it reaches one. PW_FREE_CORES=1 turns the gate off (the game
-// crashes); PW_CORE_NUM_GATE keeps it only for threads that read their core number (core_take_num).
+// once; guest code without either keeps the core until it reaches one. MKW_FREE_CORES=1 turns the gate off (the game
+// crashes); MKW_CORE_NUM_GATE keeps it only for threads that read their core number (core_take_num).
 RtThread *g_core_owner[NCORE], *g_core_wait;
-static int g_cores_on = -1, g_num_gate, g_held_max;
+static int g_cores_on = -1, g_num_gate, g_held, g_held_max;
 
 
-// Whether every guest thread needs a core to run guest code now (PW_CORE_NUM_GATE: only those that use the number).
+// Whether every guest thread needs a core to run guest code now (MKW_CORE_NUM_GATE: only those that use the number).
 int cores_enabled(void) {
     if (g_cores_on < 0) {
-        g_cores_on = !cfg_bool("PW_FREE_CORES");   // "0" keeps the gate, like unset
+        g_cores_on = !cfg_bool("MKW_FREE_CORES");   // "0" keeps the gate, like unset
         g_num_gate = g_cores_on ? rt_knob("CORE_NUM_GATE", "0") : 0;
         diag_init();
         ap_init();
         if (g_num_gate)
-            rt_log("kernel: virtual cores only for threads that read their core number%s (PW_CORE_NUM_GATE)",
+            rt_log("kernel: virtual cores only for threads that read their core number%s (MKW_CORE_NUM_GATE)",
                    g_num_gate == 2 ? " in the B blocks" : "");
     }
     return g_cores_on && !RT_KNOB_ON(g_num_gate);
@@ -39,12 +38,10 @@ int core_allowed(const RtThread *t, int c) { return (int)((t->mask >> c) & 1); }
 
 
 static void core_count(void) {
-    int n = 0;
-    for (int i = 0; i < NCORE; i++) n += g_core_owner[i] != NULL;
-    if (n > g_held_max) g_held_max = n;
+    if (g_held > g_held_max) g_held_max = g_held;
 }
 
-static struct DgRel g_dg_rel;   // PW_CORE_DIAG: the owner core_put is releasing, for core_grant
+static struct DgRel g_dg_rel;   // MKW_CORE_DIAG: the owner core_put is releasing, for core_grant
 
 static void core_grant(int c) {
     RtThread *b = NULL, **bp = NULL;
@@ -63,6 +60,7 @@ static void core_grant(int c) {
     b->cnext = NULL;
     b->cur_core = c;
     g_core_owner[c] = b;
+    g_held++;
     core_count();
     if (g_diag > 0) b->dg_rel = g_dg_rel;
     if (rt_trace & RT_TRACE_SCHED) b->grant_at = kern_now_ns();
@@ -89,6 +87,7 @@ void core_put(RtThread *t) {
     t->cur_core = -1;
     t->preempt = 0;
     g_core_owner[c] = NULL;
+    g_held--;
     // t may exit and be freed next (thread_finish): no waiter's ap_try may still read it
     for (RtThread *w = g_core_wait; w; w = w->cnext)
         if (w->target == t) w->target = NULL;
@@ -157,8 +156,8 @@ void core_take(RtThread *t) {
     core_take_gated(t);
 }
 
-// SVC 0x10 on a thread without a core. PW_CORE_NUM_GATE: threads run guest code without a core, and the game keys
-// per-core data by the core number without locks (with PW_FREE_CORES=1 two
+// SVC 0x10 on a thread without a core. MKW_CORE_NUM_GATE: threads run guest code without a core, and the game keys
+// per-core data by the core number without locks (with MKW_FREE_CORES=1 two
 // threads reported core 0 at once and the game crashed in frame 1), so one that asks for it takes a core through the
 // gate and keeps it until its next wait, host call or preemption: two threads running at once never report the same
 // number. Also a thread left without a core when the A/B blocks turn the whole gate back on. Holding G.
@@ -176,6 +175,7 @@ static void core_take_gated(RtThread *t) {
     if (c >= 0) {
         t->cur_core = c;
         g_core_owner[c] = t;
+        g_held++;
         core_count();
         acct(t, S_RUN);
         return;
@@ -194,7 +194,11 @@ static void core_take_gated(RtThread *t) {
     if (g_ap_int && t->target && t->cur_core < 0) {   // most waits end within microseconds: spin before interrupting
         uint64_t end = kern_now_ns() + AP_FIRST_NS;
         unlock();
-        while (__atomic_load_n(&t->cur_core, __ATOMIC_RELAXED) < 0 && kern_now_ns() < end) plat_pause();
+        while (__atomic_load_n(&t->cur_core, __ATOMIC_RELAXED) < 0) {
+            // Batch 64 pause iterations between clock polls to avoid hammering QPC/clock_gettime in the spin.
+            for (int i = 0; i < 64 && __atomic_load_n(&t->cur_core, __ATOMIC_RELAXED) < 0; i++) plat_pause();
+            if (__atomic_load_n(&t->cur_core, __ATOMIC_RELAXED) >= 0 || kern_now_ns() >= end) break;
+        }
         lock();
         if (t->cur_core >= 0) g_ap_spin_ok++;
     }
@@ -256,15 +260,16 @@ void kern_core_back(int *away) {
 }
 
 // ---- spin waits (recomp/patches.py `spin` lines, found by tools/spin_waits.py)
-// Copyright (c) 2026 MacNativeGames contributors; Copyright (c) 2026 seedds. MIT License.
+// Adapted from MacNativeGames games/totk/runtime/threads.c runtime_spin_wait @ a038e6b and nxnative dm/host/hle_thread.c
+// dm_spin_wait @ 6d34984 (MIT, Copyright (c) 2026 MacNativeGames contributors, Copyright (c) 2026 seedds).
 // A pass of a guest loop that polls memory until another thread changes it. On the Switch it fills only its own core,
 // where a better thread pinned there preempts it; here it holds a virtual core and a host core, and pollers that take a
 // lock on every pass hand its cache line between their host cores so the thread whose item it is rarely gets it
-// (first seen in Breath of the Wild's job queue). Every pass pauses the host core once. A wait is a run of
-// passes through the same loop at most SPIN_GAP_NS apart; once one has lasted PW_SPIN_HANDOFF_US (default 50) and a
+// (nxnative found this in Breath of the Wild's job queue). Every pass pauses the host core once. A wait is a run of
+// passes through the same loop at most SPIN_GAP_NS apart; once one has lasted MKW_SPIN_HANDOFF_US (default 50) and a
 // thread waits for a virtual core, each pass gives the core to the waiter, whatever its priority, yields the host CPU
 // and takes a core again. Shorter waits keep the core: a lock held for a moment would otherwise make the next pass wait
-// for another thread's next SVC. PW_SPIN=0 keeps the core always (the gate's own cost only).
+// for another thread's next SVC (MacNativeGames). MKW_SPIN=0 keeps the core always (the gate's own cost only).
 #define SPIN_GAP_NS 20000ull
 static int g_spin_on = -1;
 static uint64_t g_spin_handoff_ns;
@@ -276,21 +281,21 @@ void rt_spin_gate(Cpu *c, uint64_t head) {
     RtThread *t = tcur;
     if (!t) return;
     if (g_spin_on < 0) {
-        const char *e = cfg_get("PW_SPIN_HANDOFF_US");
+        const char *e = cfg_get("MKW_SPIN_HANDOFF_US");
         g_spin_handoff_ns = (uint64_t)(e && *e ? atoll(e) : 50) * 1000;
-        g_spin_on = !(cfg_get("PW_SPIN") && !cfg_bool("PW_SPIN"));
+        g_spin_on = !(cfg_get("MKW_SPIN") && !cfg_bool("MKW_SPIN"));
     }
     t->sp_n++;
     t->sp_site = head;
+    // Check contention before reading the clock: uncontended spin loops never need QPC (racy look at g_core_wait).
+    if (!g_spin_on || t->cur_core < 0 || !__atomic_load_n(&g_core_wait, __ATOMIC_RELAXED)) return;
     uint64_t now = kern_now_ns();
     if (head != sw_head || now - sw_last > SPIN_GAP_NS) {   // a new wait
         sw_head = head;
         sw_t0 = now;
     }
     sw_last = now;
-    if (!g_spin_on || t->cur_core < 0 || now - sw_t0 < g_spin_handoff_ns ||
-        !__atomic_load_n(&g_core_wait, __ATOMIC_RELAXED))   // a racy look: a waiter missed now is seen at the next pass
-        return;
+    if (now - sw_t0 < g_spin_handoff_ns) return;
     t->sp_ho++;
     int away = kern_core_away();
     plat_yield();

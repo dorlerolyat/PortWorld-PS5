@@ -118,8 +118,6 @@ typedef struct Dec {
     PlatCond cv;                  // input queued, stop, a packet done
     Packet *queue;                // submitted and not decoded yet, oldest first
     int nqueue, cqueue, busy, stop;   // busy: dec_main decodes a packet outside the lock
-    volatile int stage;           // dec_main's step, read without the lock by a flush that waits long (PS5 runs 42-47)
-    volatile uint64_t stage_ns, stage_bytes;
     struct Dec *next;
 } Dec;
 
@@ -164,7 +162,7 @@ static void wake(void) {
 }
 
 // A decoded picture as NV12 (w * h luma, then interleaved CbCr), made outside the lock: 5.5 MB a 2560x1440 frame, which
-// ReadDecoderOutputImageNv12 on the player's thread would otherwise wait for (PW_HOST_TIME, live34).
+// ReadDecoderOutputImageNv12 on the player's thread would otherwise wait for (MKW_HOST_TIME, live34).
 static uint8_t *nv12_of(const vpx_image_t *img) {
     uint32_t w = img->d_w, h = img->d_h, cw = (w + 1) / 2, ch = (h + 1) / 2;
     uint8_t *out = malloc((size_t)w * h + (size_t)cw * 2 * ch);
@@ -204,19 +202,10 @@ static void push_frame(Dec *d, uint8_t *nv12, uint32_t w, uint32_t h, int64_t pt
     TRACE(T_FRAME, "decoder %u frame %llu %ux%u eos %d", d->id, (unsigned long long)f->ord, w, h, eos);
 }
 
-// A libvpx built without threads (the PS5's, --disable-multithread) must not get row multithreading: its row job queue
-// then waits for jobs with a no-op condition wait, and vp9_jobq_dequeue spins forever on the first frame (PS5 runs
-// 42-48: the decoder thread 44 s inside vpx_codec_decode with nothing decoded, the movie's flush and the game frozen).
 static int vpx_open(Dec *d) {
-    static int threaded = -1;
-    if (threaded < 0) {
-        const char *b = vpx_codec_build_config();
-        threaded = !(b && strstr(b, "--disable-multithread"));
-        if (!threaded) rt_log("codec: libvpx built without threads: VP9 decodes on one thread, no row multithreading");
-    }
-    vpx_codec_dec_cfg_t cfg = {.threads = threaded ? 4 : 1};
+    vpx_codec_dec_cfg_t cfg = {.threads = 4};
     if (vpx_codec_dec_init(&d->vpx, vpx_codec_vp9_dx(), &cfg, 0) != VPX_CODEC_OK) return 0;
-    if (threaded) vpx_codec_control(&d->vpx, VP9D_SET_ROW_MT, 1);
+    vpx_codec_control(&d->vpx, VP9D_SET_ROW_MT, 1);
     d->live = 1;
     return 1;
 }
@@ -233,7 +222,7 @@ static void queue_drop(Dec *d) {   // lock held
 
 // The decoder thread: one packet at a time, libvpx outside the lock (only this thread touches d->vpx while busy).
 static void dec_main(void *arg) {
-    plat_thread_background();   // off the frame's fast cores (PW_FAST_CORES)
+    plat_thread_background();   // off the frame's fast cores (MKW_FAST_CORES)
     Dec *d = arg;
     plat_mutex_lock(&lock);
     for (;;) {
@@ -242,7 +231,6 @@ static void dec_main(void *arg) {
         Packet p = d->queue[0];
         memmove(d->queue, d->queue + 1, sizeof *d->queue * (size_t)--d->nqueue);
         d->busy = 1;
-        d->stage_bytes = p.size, d->stage_ns = kern_now_ns(), d->stage = 1;   // 1: libvpx decode
         plat_mutex_unlock(&lock);
         uint64_t t0 = kern_now_ns();
         vpx_codec_err_t err = p.size ? vpx_codec_decode(&d->vpx, p.data, (unsigned)p.size, NULL, 0) : VPX_CODEC_OK;
@@ -250,14 +238,12 @@ static void dec_main(void *arg) {
         uint8_t *pics[4];
         uint32_t pw[4], ph[4];
         int npics = 0;
-        d->stage_ns = kern_now_ns(), d->stage = 2;   // 2: pictures out of libvpx, to NV12
         if (p.size) {
             vpx_codec_iter_t it = NULL;
             const vpx_image_t *img;
             while ((img = vpx_codec_get_frame(&d->vpx, &it)) != NULL && npics < 4)
                 pics[npics] = nv12_of(img), pw[npics] = img->d_w, ph[npics] = img->d_h, npics++;
         }
-        d->stage_ns = kern_now_ns(), d->stage = 3;   // 3: taking the lock back
         plat_mutex_lock(&lock);
         if (p.size) {
             note_decode(took);
@@ -270,7 +256,7 @@ static void dec_main(void *arg) {
         }
         if (p.eos) push_frame(d, NULL, 0, 0, p.pts, 1), seqwatch_movie_end();
         free(p.data);
-        d->busy = 0, d->stage = 0;
+        d->busy = 0;
         // a packet with no picture leaves room the player may be waiting for
         if (pending_frames(d) < AHEAD) kern_signal_system_event(d->ready_ev);
         wake();
@@ -419,7 +405,7 @@ static void ov_vp9_fini(Cpu *c) {
     memset(o + 8, 0, 8);
     rt_log("codec: VP9 decoder %u finalized", d->id);
     free(d);
-    skip_movie_closed();   // core/hacks/skip.c: PW_SKIP_MOVIES stops pressing
+    skip_movie_closed();   // core/hacks/skip.c: MKW_SKIP_MOVIES stops pressing
     ret_x(c, 0);
 }
 
@@ -439,21 +425,7 @@ static void ov_vp9_flush(Cpu *c) {   // drops what was submitted and not decoded
     Dec *d = dec_of(c, 0);
     plat_mutex_lock(&lock);
     queue_drop(d);
-    // A flush that waits more than 2 s says what the decoder thread is doing (the PS5 title froze here in runs 42, 45
-    // and 47 with every guest thread waiting): its step (0 idle, 1 in libvpx, 2 converting, 3 retaking the lock), for
-    // how long, the packet's size. busy with step 0 would be a lost wakeup.
-    uint64_t since = kern_now_ns(), next_note = 2000000000ull;
-    while (d->busy) {
-        plat_cond_wait_ms(&d->cv, &lock, 500);
-        uint64_t now = kern_now_ns();
-        if (d->busy && now - since >= next_note) {
-            rt_log("codec: VP9 decoder %u flush waiting %.1f s: decoder busy %d, step %d for %.1f s, packet %llu bytes, "
-                   "queued %d, decoded %llu, acquired %llu", d->id, (now - since) / 1e9, d->busy, d->stage,
-                   (now - d->stage_ns) / 1e9, (unsigned long long)d->stage_bytes, d->nqueue,
-                   (unsigned long long)d->decoded, (unsigned long long)d->acquired);
-            next_note = next_note < 8000000000ull ? next_note * 2 : next_note + 8000000000ull;
-        }
-    }
+    while (d->busy) plat_cond_wait(&d->cv, &lock);
     if (d->live) vpx_codec_destroy(&d->vpx), d->live = 0;
     vpx_open(d);
     plat_mutex_unlock(&lock);

@@ -1,6 +1,8 @@
 // NVN front end, second slice: descriptor pools, textures, samplers, programs,
-// windows with present pacing, and the state objects. Copyright (c) 2026 jhaizhou. MIT License.
-// Rendering calls go to gfx_backend() (gfx.h).
+// windows with present pacing, and the state objects. Ported from MacNativeGames
+// games/totk/third_party/d2r_gfx/gfx/nvn/hle_nvn.c @ b75be8cf (MIT, Copyright (c) 2026 jhaizhou; origin d2r-mobile),
+// lines 254-535, 1775-1829, 2070-2215 and 2579-2727, and nvn_pace.h; Metal, mach, the translation thread, frame
+// interpolation and Apple diagnostics dropped. Calls that reached Metal go to gfx_backend() (gfx.h).
 //
 // Objects are stored in place in the NVN object memory the game provides (nvn_obj.h); every argument is read from the
 // AAPCS64 registers (host.h arg_x / arg_s / arg_p) and every result returned with ret_x. Command-buffer procs are in
@@ -182,7 +184,6 @@ int nvn_tex_live_at(const void *mem, tex_t *out) {
 // Releases the back end's texture and the live entry of an initialized texture object.
 static void tex_release(tex_t *o) {
     live_del(o);
-    nvn_cmd_tex_unpin(o->serial);
     gfx_backend()->texture_release(o);
 }
 
@@ -214,13 +215,13 @@ NVN_API(nvnTextureInitialize) {
     live_put(o);
     NVN_LOG("Texture %p %ux%ux%u lv%u fmt=%#x tgt=%d flags=%#x size=%#llx", (void *)o, o->d.width, o->d.height,
             o->d.depth, o->d.levels, o->d.format, o->d.target, o->d.flags, (unsigned long long)o->L.size);
-    // PW_TRACE_SHADOW_SIZE=1: the guest call chain that creates the cascaded shadow
+    // MKW_TRACE_SHADOW_SIZE=1: the guest call chain that creates the cascaded shadow
     // map (D16, 3 layers; 3072 docked, 2048 handheld), to find where the game picks its size.
-    if (o->d.format == 0x32 && o->d.depth == 3 && o->d.width >= 1024 && cfg_get("PW_TRACE_SHADOW_SIZE")) {
+    if (o->d.format == 0x32 && o->d.depth == 3 && o->d.width >= 1024 && cfg_get("MKW_TRACE_SHADOW_SIZE")) {
         rt_log("nvn: shadow map %ux%ux3 created, lr %#llx", o->d.width, o->d.height, (unsigned long long)c->x[30]);
         kern_backtrace(c);
     }
-    if ((o->d.flags & NVN_TEXTURE_FLAGS_SPARSE) && cfg_get("PW_SPARSE_TRACE"))   // tools/gpu/sparse_fit.py
+    if ((o->d.flags & NVN_TEXTURE_FLAGS_SPARSE) && cfg_get("MKW_SPARSE_TRACE"))   // tools/gpu/sparse_fit.py
         rt_log("sparse: tex %#llx %ux%ux%u lv%u fmt %#x tgt %d size %#llx layer %#llx tileH %u",
                (unsigned long long)(uintptr_t)o->mem, o->d.width, o->d.height, o->d.depth, o->d.levels, o->d.format,
                o->d.target, (unsigned long long)o->L.size, (unsigned long long)o->L.layer_size, o->L.tileH);
@@ -473,7 +474,9 @@ NVN_API(nvnProgramSetShadersExt) {
 }
 
 // ---------- State objects: packed in place (nvn_obj.h)
-#define ST(T, c) ((T *)arg_p(c, 0))
+// Every use below writes the object. It lives in the game's memory and the GPU never reads it, so its page needs no mark;
+// MKW_PAGE_MARKS=check is told, or it counts the page as written by nobody it knows (200 pages of a Grand Prix's load).
+#define ST(T, c) (mem_marks_covered(arg_x(c, 0), sizeof(T)), (T *)arg_p(c, 0))
 NVN_API(nvnBlendStateSetDefaults) {
     *ST(blend_st, c) = (blend_st){0, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ZERO, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ZERO,
                                   NVN_BLEND_EQUATION_ADD, NVN_BLEND_EQUATION_ADD};
@@ -510,8 +513,9 @@ NVN_API(nvnChannelMaskStateSetChannelMask) {
     o->mask = (o->mask & ~(0xfu << (4 * i))) | m << (4 * i);
 }
 NVN_API(nvnMultisampleStateSetDefaults) {
-    memset(arg_p(c, 0), 0, sizeof(ms_st));
-    ST(ms_st, c)->enable = 1;
+    ms_st *o = ST(ms_st, c);
+    memset(o, 0, sizeof *o);
+    o->enable = 1;
 }
 NVN_API(nvnMultisampleStateSetMultisampleEnable) { ST(ms_st, c)->enable = nvn_arg_bool(c, 1) != 0; }
 NVN_API(nvnMultisampleStateSetSamples) { ST(ms_st, c)->samples = (uint8_t)arg_x(c, 1); }
@@ -652,14 +656,15 @@ NVN_API(nvnWindowSetCrop) {
 }
 
 // ---------- Present pacing
-// The vsync thread ticks at a fixed 60 Hz whatever the monitor does, so one game frame lasts `interval` ticks; the turbo
-// (core/hacks/turbo.c) makes them `turbo_speed` times shorter.
-#define VSYNC_HZ 60ull
+// The vsync thread ticks at a fixed rate whatever the monitor does (60 Hz, MKW_LOGIC_HZ), so one game frame lasts
+// `interval` ticks; the turbo (core/hacks/turbo.c) makes them `turbo_speed` times shorter.
+uint64_t gfx_vsync_tick_ns(void);   // gfx_present.c: 1/MKW_LOGIC_HZ s, or locked to the display's refresh
+int64_t gfx_pace_nudge_take(void);   // gfx_present.c: a move of the present phase to make, once
 static uint64_t present_period(const win_t *o) {
-    return (o->interval > 0 ? (uint64_t)o->interval : 1ull) * 1000000000ull / VSYNC_HZ / (uint64_t)turbo_speed();
+    return (o->interval > 0 ? (uint64_t)o->interval : 1ull) * gfx_vsync_tick_ns() / (uint64_t)turbo_speed();
 }
 
-// The present slot is the previous slot plus one period. Early: wait for the slot. Late by
+// MacNativeGames nvn_pace.h: the present slot is the previous slot plus one period. Early: wait for the slot. Late by
 // less than a period: present at once and keep the phase. Behind by a period or more: restart from now, no catch-up
 // burst. Returns the ns to wait.
 static uint64_t pace(uint64_t *target, uint64_t now, uint64_t period) {
@@ -671,6 +676,16 @@ static uint64_t pace(uint64_t *target, uint64_t now, uint64_t period) {
 }
 
 static void sleep_until(uint64_t deadline) {
+    // MKW_ACQUIRE_HIRES=ab compares the high-resolution timer already used by present with the old millisecond
+    // acquire wait in one run. Keep the display deadline and the GPU release fence unchanged: only the OS wait differs.
+    static int hires = -1;
+    // off by default: A/B ab2 (15/11/2026, timer_1ms 0, one Windows machine) gave p90 window max 22.3 vs 33.7 ms;
+    // it changes every player's present wait, so it waits for an A/B on more machines (PR 462 review)
+    if (hires < 0) hires = rt_knob("ACQUIRE_HIRES", "0");
+    if (RT_KNOB_ON(hires)) {
+        plat_sleep_until_ns(deadline);
+        return;
+    }
     for (;;) {
         uint64_t now = kern_now_ns();
         if (now >= deadline) return;
@@ -686,8 +701,8 @@ static void sleep_until(uint64_t deadline) {
 // and with acquires paced only by time the game wrote frame N+2's half while the GPU still drew frame N from it (a
 // dark tree for one frame; dumps lf6-lf9 and fe2, 06/11/2026). release[i]: the fence of the submits before the present
 // that replaced image i. The window object is the game's (its size is fixed): the fences live in a table of their own.
-// PW_ACQUIRE_GPU (default 1; "ab"): 0 paces by time only, as before.
-static struct { const win_t *w; uint64_t release[4], acquired[4]; int last; } relt[4];   // acquired: PW_LOW_LATENCY
+// MKW_ACQUIRE_GPU (default 1; "ab"): 0 paces by time only, as before.
+static struct { const win_t *w; uint64_t release[4], acquired[4]; int last; } relt[4];   // acquired: MKW_LOW_LATENCY
 static PlatMutex rel_lock = PLAT_MUTEX_INIT;
 static int acq_mode = -1;
 static uint64_t acq_n, acq_waits, acq_ns;
@@ -731,8 +746,8 @@ static uint64_t acquired_of(const win_t *w, int idx) {
 static void acquire_wait(const win_t *w, int idx) {
     if (acq_mode < 0) {
         acq_mode = rt_knob("ACQUIRE_GPU", "1");
-        rt_log("nvn: an acquired image waits for the GPU to finish the frame that replaced it %s (PW_ACQUIRE_GPU)",
-               acq_mode == 2 ? "in the B blocks" : acq_mode ? "on" : "off");
+        rt_log("nvn: an acquired image waits for the GPU to finish the frame that replaced it %s (MKW_ACQUIRE_GPU)",
+               acq_mode == 2 ? "in the B blocks" : acq_mode == 3 ? "in the A blocks" : acq_mode ? "on" : "off");
     }
     if (!RT_KNOB_ON(acq_mode)) return;
     plat_mutex_lock(&rel_lock);
@@ -770,7 +785,7 @@ NVN_API(nvnWindowAcquireTexture) {
         perf_end(PERF_PACE, p0);
     }
     acquire_wait(o, idx);
-    // PW_LOW_LATENCY (core/boot/frame_jit.c): no earlier than the frame's measured work before its slot
+    // MKW_LOW_LATENCY (core/boot/frame_jit.c): no earlier than the frame's measured work before its slot
     uint64_t jit = frame_jit_start(o->pace ? o->pace + present_period(o) : 0);
     if (jit > kern_now_ns()) {
         uint64_t p0 = perf_begin();
@@ -801,12 +816,13 @@ NVN_API(nvnQueuePresentTexture) {
     o->presents++;
     turbo_poll();
     release_note(o, idx);
-    nvn_present_fence_note();   // PW_TRACE=perf: which frame each blocking SyncWait waits for
+    nvn_present_fence_note();   // MKW_TRACE=perf: which frame each blocking SyncWait waits for
     if (rt_trace & RT_TRACE_PERF) nvn_sync_wait_window();
     const tex_t *t = (const tex_t *)o->tex[idx];
     uint64_t period = present_period(o), now = kern_now_ns();
+    if (o->pace) o->pace += (uint64_t)gfx_pace_nudge_take();   // the vblank phase moved (gfx_present.c)
     uint64_t slot = now + pace(&o->pace, now, period);
-    lat_game_present(slot);   // PW_LATENCY, before the present thread can flip it
+    lat_game_present(slot);   // MKW_LATENCY, before the present thread can flip it
     frame_jit_present(slot, acquired_of(o, idx));
     gfx_backend()->present(t, o->crop, slot);
     o->ticket[idx] = o->presents;
@@ -814,5 +830,5 @@ NVN_API(nvnQueuePresentTexture) {
     frame_step_present(slot, o->interval);   // game.c: the game clock counts presents
     rt_frame_presented(t, o->presents);
     freeze_present();   // core/hacks/freeze.c: the game waits here while frozen
-    nvn2_write_watch_arm();   // PW_WRITE_WATCH diagnosis
+    nvn2_write_watch_arm(0, 0);   // MKW_WRITE_WATCH diagnosis
 }

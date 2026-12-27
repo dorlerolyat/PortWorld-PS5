@@ -1,4 +1,4 @@
-# NVN1 proc names (TotK 1.2.1, MIT)
+# NVN1 proc names (TotK 1.2.1), from totk-pc-recomp runtime/nvn_procs.inc @ c3b9a4e (MIT)
 nvnBlendStateGetAdvancedMode
 nvnBlendStateGetAdvancedNormalizedDst
 nvnBlendStateGetAdvancedOverlap

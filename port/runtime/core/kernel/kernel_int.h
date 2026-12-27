@@ -2,10 +2,6 @@
 // kernel_fiber.c): the thread record, the kernel lock G and what one file uses of another. Not for other files
 // (they use kernel.h or host.h).
 #pragma once
-#ifdef _WIN32
-#define __USE_MINGW_SETJMP_NON_SEH   // setjmp(b) = _setjmp(b, NULL): longjmp restores registers, no SEH unwinding
-#endif
-#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,8 +9,10 @@
 #include "cfg.h"
 #include "host.h"
 #include "kernel.h"
+#include "platform/plat_jmp.h"
 #include "platform/platform.h"
 
+#undef R_OK   // io.h / unistd.h defines R_OK as 4; kernel files use it for Horizon ResultSuccess
 #define R_OK 0u
 #define R_TIMEOUT KERN_R_TIMEOUT
 #define R_CANCELLED KERN_R_CANCELLED
@@ -43,7 +41,7 @@ _Static_assert(O_EVENT_W < O_TMEM, "handle kinds");
 enum { W_NONE = KERN_WAIT_NONE, W_LOCK = KERN_WAIT_LOCK, W_CONDVAR = KERN_WAIT_CONDVAR, W_ADDRESS = KERN_WAIT_ADDRESS,
        W_SYNC = KERN_WAIT_SYNC };
 
-// Scheduler accounting states (PW_TRACE=sched).
+// Scheduler accounting states (MKW_TRACE=sched).
 enum { S_OFF, S_RUN, S_CORE, S_HOST, S_SLEEP, S_SYNC, S_CV, S_LOCK, S_ADDR, S_N };
 extern const char *const s_name[S_N];
 
@@ -55,10 +53,12 @@ struct RtThread {
     int host_depth;            // second member: host calls and SVCs in progress, while kern_host_track (host.h)
     uint32_t handle;
     uint64_t id;
+    uint64_t svcs;             // SVCs made by this thread (summed in rt_stats; avoids global atomic RMW)
     Cpu *cpu;                  // the thread's own context
     Cpu *cur;                  // the context running now: cpu, or the current fiber's
     uint64_t entry, arg, stack_top;
-    int prio, core;
+    int prio, core;            // core: the scheduler's hint (core_take), always a real core
+    int ideal;                 // the ideal core the guest set and GetThreadCoreMask reports: -1 after "don't care"
     uint64_t mask;
     int started, exited, closed, cancel, is_main;
     PlatCond cv;
@@ -74,13 +74,13 @@ struct RtThread {
     uint64_t cseq;
     RtThread *cnext;
     uint8_t *tlr, *tls;
-    jmp_buf exit_jmp;          // the thread start; ExitThread longjmps to it
+    PlatJmp exit_jmp;          // the thread start; ExitThread jumps to it (plat_jmp.h: not ucrtbase's longjmp)
     // fibers
     PlatFiber *base_fiber;     // the host thread as a host fiber, after the first switch
     Fiber *fiber;              // current guest fiber, NULL on the thread's own context
     Fiber *leaving;            // fiber just switched away from, released by whoever resumes next
     int exit_pending;          // ExitThread on a fiber: unwind once back on the thread's own context
-    // PW_TRACE=sched accounting (holding G)
+    // MKW_TRACE=sched accounting (holding G)
     uint32_t tid;              // host thread id
     int st;                    // S_* state since st_since
     uint64_t st_since, st_ns[S_N], nblk, npre, pre_since, cpu_last;
@@ -88,21 +88,22 @@ struct RtThread {
     uint32_t waker;            // the thread whose signal ended the last wait (0: a host thread or a timeout)
     uint64_t wake_at, grant_at;   // when a wait was signalled and a core granted, until the thread runs again
     uint64_t lw_ns, lw_n, lw_max, lg_ns, lg_n, lg_max, sl_n, sl_req, sl_act;   // those latencies; SleepThread asked/took
+    uint64_t blk_at, wd[4];    // MKW_TRACE=sched: when the wait began; waits signalled within 20 us, 100 us, 1 ms, later
     uint64_t sp_n, sp_ho, sp_site;   // spin wait passes and core handoffs, the last loop head (the thread writes them)
     RtThread *target;          // as a core waiter: the owner core_kick asked to give its core up for it (holding G)
-    // PW_ASYNC_PREEMPT (holding G)
+    // MKW_ASYNC_PREEMPT (holding G)
     PlatIntr *hthr;            // the host thread, for plat_intr_stop / resume; open while it may own a core
     uint64_t ap_rip;           // the interrupted host rip kern_ap_stub returns to
     uint64_t ap_last;          // the last redirect attempt on this owner
     int ap_pending;            // redirected to kern_ap_stub, which has not reached kern_ap_yield yet
-    // PW_CORE_DIAG (holding G, except dg_host_end, which only the thread itself writes)
+    // MKW_CORE_DIAG (holding G, except dg_host_end, which only the thread itself writes)
     uint64_t dg_since;         // as a waiter: core wait start
     int dg_cls;                // as a waiter: DG_* class at the start of the wait
     uint64_t dg_kick;          // as an owner: the preempt request
     uint64_t dg_host_end;      // as an owner: the return from the host call or SVC it was in at the request
     uint64_t dg_pc, dg_lr;     // as an owner: guest pc and lr at the checkpoint that gave the core up
     int dg_host_kick;          // as an owner: in a host call or SVC at the request
-    uint32_t dg_svc;           // the thread's latest SVC (PW_CORE_DIAG: what an owner in a host call is in)
+    uint32_t dg_svc;           // the thread's latest SVC (MKW_CORE_DIAG: what an owner in a host call is in)
     struct DgRel { uint64_t kick, host_end, pc, lr; int host, pre, prio; uint32_t h; } dg_rel;   // as a waiter: the
                                                                                                  // owner that released
 };
@@ -110,11 +111,13 @@ struct RtThread {
 extern PlatMutex G;   // the kernel lock
 typedef struct { int type; void *obj; } HandleSlot;
 extern HandleSlot g_h[MAX_H];
+extern int g_h_hint;
 extern _Thread_local RtThread *tcur;
 _Static_assert(offsetof(RtThread, preempt) == 0, "host.h kern_preempt_pending reads the first int");
 _Static_assert(offsetof(RtThread, host_depth) == sizeof(int), "host.h kern_host_depth reads the second int");
 extern RtThread *g_all, *g_wait, *g_main;
-extern uint64_t g_next_id, g_wseq, g_created;
+extern int g_wait_locks;   // W_LOCK waiters currently on g_wait (holding G); 0 lets eff_prio skip the scan
+extern uint64_t g_next_id, g_wseq, g_created, g_svcs_exited;
 extern uint64_t g_main_stack;
 
 static inline void lock(void) { plat_mutex_lock(&G); }
@@ -149,7 +152,7 @@ RtThread *pick_in(RtThread *list, int kind, uint64_t a);   // kernel.c
 void wake_in(RtThread **list, RtThread *t, uint32_t res);   // kernel.c
 typedef struct { PlatMutex *m; RtThread **list; } AddrQueue;   // the lock and wait list of one address
 AddrQueue addr_queue(uint64_t addr);   // kernel.c
-uint32_t addr_block(RtThread *t, AddrQueue q, int64_t ns);   // kernel.c, holding q.m
+uint32_t addr_block(RtThread *t, AddrQueue q, int64_t ns);   // kernel.c, enters holding q.m, returns unlocked
 void wake(RtThread *t, uint32_t res);   // kernel.c
 void wake_sync_waiters(void);   // kernel.c
 uint32_t block_inner(RtThread *t, int kind, int64_t ns);   // kernel.c
@@ -170,6 +173,7 @@ void core_kick(void);   // kernel_cores.c
 void core_take(RtThread *t);   // kernel_cores.c
 uint32_t block(RtThread *t, int kind, int64_t ns);   // kernel_cores.c
 void ap_sync(RtThread *t);   // kernel_cores.c
+extern uintptr_t g_gen_lo, g_gen_hi;   // kernel_preempt.c
 extern int g_crit_on;   // kernel_diag.c
 void crit_add(int kind, uint32_t a, uint32_t b, int st, uint64_t obj, uint64_t ts);   // kernel_diag.c
 extern uint64_t g_pre_req, g_pre_n, g_pre_ns, g_pre_max, g_pre_stale;   // kernel_diag.c

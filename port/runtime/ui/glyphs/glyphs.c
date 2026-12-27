@@ -5,13 +5,13 @@
 // bottom-up) of one 1024x1024 RGBA8 sRGB sheet: a white button, a grey symbol, a translucent black outline. The prompts'
 // text tags pick the characters, so the sheet is what changes, not the texts: as the sheet is uploaded
 // (vk_tex_upload.c) its cells are redrawn for the device in use, and it is uploaded again when that changes
-// (glyphs_generation). The idea: Copyright (c) 2026 Revivedx and the Savage Wind Recomp contributors. MIT License.
-// The shapes are in ui/glyphs/glyph_draw.c.
+// (glyphs_generation). The idea is SavageWindRecomp's runtime/nvn/glyphs.c (https://github.com/Revivedx/SavageWindRecomp,
+// branch exp/recorder, MIT), where BOTW's sheet is a BC4 font; the shapes are its (ui/glyphs/glyph_draw.c).
 //
 // The icons follow the bindings (input_map.h): the cell of Switch A shows the controller button or the key that presses
 // A now. Nothing of Nintendo's ships: Xbox and PlayStation buttons, keycaps and mice are drawn, labels set in Roboto.
 //
-// PW_GLYPH_DUMP=<dir>: every RGBA8 1024x1024 upload is saved as <dir>/glyph_<addr>.rgba (raw rows, as uploaded) with
+// MKW_GLYPH_DUMP=<dir>: every RGBA8 1024x1024 upload is saved as <dir>/glyph_<addr>.rgba (raw rows, as uploaded) with
 // its hash in the log, and the redrawn sheet beside it as glyph_<addr>_<kind>.rgba.
 #include <stdio.h>
 #include <stdlib.h>
@@ -56,7 +56,7 @@ static const Meaning k_cells[40] = {
 
 // ---- which icons
 int glyphs_kind(void) {
-    const char *s = cfg_value("PW_BUTTON_ICONS");
+    const char *s = cfg_value("MKW_BUTTON_ICONS");
     if (!strcmp(s, "nintendo")) return GLYPHS_NINTENDO;
     if (!strcmp(s, "xbox")) return GLYPHS_XBOX;
     if (!strcmp(s, "playstation")) return GLYPHS_PLAYSTATION;
@@ -73,7 +73,7 @@ static InputMap g_map;   // the bindings the sheet was drawn with (glyphs_apply)
 // The gamepad button bound to action, PAD_NONE when none; and the first key
 static int pad_of(const InputMap *m, int action) {
     int layout = input_pad_layout();
-    if (layout < 0) layout = !strcmp(cfg_value("PW_PAD_LAYOUT"), "nintendo") ? PAD_LAYOUT_NINTENDO : PAD_LAYOUT_XBOX;
+    if (layout < 0) layout = !strcmp(cfg_value("MKW_PAD_LAYOUT"), "nintendo") ? PAD_LAYOUT_NINTENDO : PAD_LAYOUT_XBOX;
     for (int i = 0; i < m->npads[layout]; i++)
         if (m->pads[layout][i].action == action) return m->pads[layout][i].pad;
     return PAD_NONE;
@@ -89,6 +89,7 @@ uint32_t glyphs_generation(void) {
     int kind = glyphs_kind();
     InputMap m;
     input_map_snapshot(&m);
+    input_pointer_map(&m);
     uint32_t h = 2166136261u ^ (uint32_t)kind;
     if (kind == GLYPHS_KEYBOARD)
         for (int a = 0; a < ACTION_COUNT; a++) h = (h ^ (uint32_t)key_of(&m, a)) * 16777619u;
@@ -234,7 +235,7 @@ static uint64_t fnv1a(const uint8_t *p, uint64_t n, uint64_t h) {
 }
 
 static void dump(const char *name, uint64_t addr, const uint8_t *lin, uint32_t row) {
-    const char *dir = cfg_get("PW_GLYPH_DUMP");
+    const char *dir = cfg_get("MKW_GLYPH_DUMP");
     if (!dir || !*dir) return;
     char path[1024];
     snprintf(path, sizeof path, "%s/glyph_%llx%s.rgba", dir, (unsigned long long)addr, name);
@@ -267,6 +268,7 @@ int glyphs_apply(uint64_t addr, int format, uint32_t w, uint32_t h, uint8_t *lin
     for (uint32_t y = 0; y < SHEET; y++) memcpy(lin + (size_t)y * row, g_orig + (size_t)y * SHEET * 4, SHEET * 4);
     int kind = glyphs_kind();
     input_map_snapshot(&g_map);
+    input_pointer_map(&g_map);
     static GlyphCanvas cv;
     static const GlyphLook look = {{245, 245, 245}, {120, 120, 120}, {0, 0, 0}, 0.3f, 4};
     uint8_t cell[CELL * CELL * 4];

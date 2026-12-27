@@ -5,7 +5,7 @@ this file says how to work by them without wasting runs.
 
 ## What this is
 
-A static recompilation of Mario Kart World 1.0.0 and 1.8.0 (Switch 2) to x86-64: the game's AArch64 code becomes C
+A static recompilation of Mario Kart World 1.0.0, 1.8.0 and 1.9.0 (Switch 2) to x86-64: the game's AArch64 code becomes C
 ([recomp/](recomp/README.md)), the runtime ([runtime/](runtime/README.md)) replaces the console (kernel, SDK by
 function name, NVN2 over Vulkan), and the game's SM86 shaders become SPIR-V offline ([sm86/](sm86/README.md)). Every
 folder has a README that names each file: read it before opening the code. The open work is in
@@ -23,7 +23,7 @@ folder has a README that names each file: read it before opening the code. The o
 - **No online services here.** Nothing that talks to or stands in for Nintendo's online services (NPLN, Gamesync,
   friends, matchmaking, leaderboards, Pia relays), redirects their hostnames or swaps the game's TLS roots, and no
   internet servers, relays or room systems: those belong in a separate project (e.g. MKWMP). Such pull requests are
-  closed. Local play and the game's LAN mode (`PW_LAN`, also over a VPN) stay, as do generic hooks for outside projects.
+  closed. Local play and the game's LAN mode (`MKW_LAN`, also over a VPN) stay, as do generic hooks for outside projects.
 - **Licenses.** Copy code only from MIT-compatible projects, citing source and commit in the code and in
   [docs/project/research.md](docs/project/research.md#sources). From GPL projects (eden-nx2, oboromi, Eglantine) and unlicensed ones,
   ideas only.
@@ -39,13 +39,13 @@ folder has a README that names each file: read it before opening the code. The o
   strings, vtables). Disassemble a single function only when that is not enough (`tools/analisis/bin/disasm.py`).
 - Check how other projects solved the same thing before inventing: the sources table in
   [docs/project/research.md](docs/project/research.md#sources) says what each one is good for.
-- `uv run tools/run/envs.py [REGEX]` lists every `PW_*` switch the runtime reads, with its comment.
+- `uv run tools/run/envs.py [REGEX]` lists every `MKW_*` switch the runtime reads, with its comment.
 
 ## Test without the game first
 
 A game run takes minutes; most changes can be checked in seconds:
 
-- **Back end** (replay, textures, memory, translator output): record a capture once with `PW_CAPTURE=1`, then
+- **Back end** (replay, textures, memory, translator output): record a capture once with `MKW_CAPTURE=1`, then
   `tools/test/replay.sh build/cap/<name>` replays it and compares each frame with the game's own image.
 - **Shader translator**: `uv run tools/shaders/translate.py` retranslates only what changed; a change to control flow
   (`sm86/translate/frontend/flow.py`, loops, branches) must pass `uv run tools/shaders/flow_check.py` before any GPU run, since a
@@ -57,7 +57,7 @@ A game run takes minutes; most changes can be checked in seconds:
 ## When you do run the game
 
 - Write down first what you expect to see and what each outcome would mean; one run per hypothesis is too many.
-- Performance: an A/B inside one run (`PW_AB=<seconds>` with the switch set to `ab`, then
+- Performance: an A/B inside one run (`MKW_AB=<seconds>` with the switch set to `ab`, then
   `uv run tools/run/ab.py build/run/NAME.log`). Two separate runs of the same build differ by up to 12 ms per frame.
 - Rendering: compare the final screen image with the console's (`tools/imagen/vsref.py`), not an intermediate pass.
 - Read a log with `uv run tools/run/summary.py build/run/NAME.log` before grepping it.
@@ -66,7 +66,20 @@ A game run takes minutes; most changes can be checked in seconds:
 
 - C for the runtime, Python (run with `uv`) for the tools; `ruff` for Python. Comments say why, with the measurement or
   source behind a choice. Every script starts with what it does, why, and how to run it.
+- A new tool reuses the shared helpers instead of writing its own (12 groups of tools had rewritten them, 29/11/2026):
+  `tools/runner/paths.py` (repo root, `build/run` or `MKW_RUN_DIR`), `tools/runner/logread.py` (a run log's end,
+  phases, race start, last frame; `tail` for its whole lines past an offset), `tools/runner/abstat.py` `read_rows`
+  (`NAME.frames.tsv`), `tools/runner/report.py` `pct`, `tools/github/ghapi.py` (`gh api`, REST pages and GraphQL,
+  UTF-8), `tools/build/dist.py` `fetch` (a pinned download checked by sha256) and `hashlib.file_digest` for a file's
+  hash. `tools/git/shared_helpers.py` refuses the commonest rewrites in the pre-commit.
+- Tests: a fix or a feature brings the test that fails without it, in the mirror of its source
+  (`runtime/sdk/fs/nup.c` → `tests/runtime/sdk/fs/test_nup.py`, a C program it builds `test_nup.c`, helpers from
+  `tests/_lib`; rules in [tests/README.md](tests/README.md), checked by `tools/tests/layout.py`). A `fix`/`feat`
+  commit without one says why in a `No-test: <reason>` line, or the commit-msg hook and the CI refuse it.
 - A change that adds, moves or removes a file updates its folder's README in the same commit;
   `uv run tools/docs/check.py` checks it.
 - Settings the player sees need a row in `runtime/core/base/cfg.c` (`tools/git/cfg_rows.py` checks it).
+- Validate input where it enters (env vars, files): a bad value warns and falls back to the default, never changes
+  meaning silently; size buffers from the longest accepted input; an optional step warns instead of aborting the run.
+- Before pushing: `ruff check`, a warning-free build and `uv run tools/docs/check.py`.
 - Conventional Commits in English. Say in the pull request that the change was AI-assisted and what was tested.

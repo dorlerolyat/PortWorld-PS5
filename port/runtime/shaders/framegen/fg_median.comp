@@ -1,6 +1,7 @@
 // Frame generation (runtime/gfx/vk/device/vk_framegen.c): the 3x3 median of the motion vectors, each component on its
-// own, so a lone wrong match takes its neighbours' motion. 
-// Copyright (c) 2026 NotRexed. MIT License.
+// own, so a lone wrong match takes its neighbours' motion. After SkyboundTotk's kMedianWgsl
+// (a64-kit/gpu/render/rx_framegen.cpp, https://github.com/NotRexed/SkyboundTotk @
+// a4495f95b5e5ab6562d603058dcaa3457d0c8027, MIT, Copyright (c) 2026 NotRexed).
 #version 450
 
 layout(local_size_x = 8, local_size_y = 8) in;

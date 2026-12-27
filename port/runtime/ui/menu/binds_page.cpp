@@ -1,6 +1,6 @@
-// The remapping rows of the Controls tab (binds_page.h): edits a copy of the input tables (input_map.h), writes the PW_BIND_* lines that
-// give the copy, and input_sdl.c applies them at its next poll; portworld.ini follows a moment later (opt_save_soon). The
-// gamepad cells show and change the table of the button layout in use (PW_PAD_LAYOUT).
+// The remapping rows of the Controls tab (binds_page.h): edits a copy of the input tables (input_map.h), writes the MKW_BIND_* lines that
+// give the copy, and input_sdl.c applies them at its next poll; mkw.ini follows a moment later (opt_save_soon). The
+// gamepad cells show and change the table of the button layout in use (MKW_PAD_LAYOUT).
 #include <stdio.h>
 #include <string.h>
 
@@ -19,7 +19,7 @@ extern "C" {
 void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 }
 
-static_assert(UI_BIND_RSTICK_DOWN - UI_BIND_A == ACTION_COUNT - 1, "UI_BIND_* follow the actions");
+static_assert(UI_BIND_SHAKE - UI_BIND_A == ACTION_COUNT - 1, "UI_BIND_* follow the actions");
 static_assert(UI_BIND_DESC_MINUS - UI_BIND_DESC_A == B_MINUS, "UI_BIND_DESC_* follow the actions");
 static_assert(UI_KEY_PAGEDOWN - UI_KEY_SPACE == KEY_PAGEDOWN - KEY_SPACE, "UI_KEY_* follow the key ids");
 static_assert(UI_PAD_ZR - UI_PAD_SOUTH == PAD_ZR - PAD_SOUTH, "UI_PAD_* follow the pad ids");
@@ -30,7 +30,7 @@ enum { CAPTURE_SECONDS = 5 };
 static const uint64_t kDoneNs = 350000000ull;
 
 static const int kButtons[] = {B_A, B_B, B_X, B_Y, B_L, B_R, B_ZL, B_ZR, B_STICK_L, B_STICK_R, B_PLUS, B_MINUS,
-                               B_UP, B_DOWN, B_LEFT, B_RIGHT};
+                               B_UP, B_DOWN, B_LEFT, B_RIGHT, B_MUTE, B_FPCAM, B_SHAKE};
 static const int kMove[] = {B_SL_UP, B_SL_DOWN, B_SL_LEFT, B_SL_RIGHT};
 static const int kCamera[] = {B_SR_UP, B_SR_DOWN, B_SR_LEFT, B_SR_RIGHT};
 
@@ -48,6 +48,9 @@ static const char *action_label(int a) { return menu_text((UiTextId)(UI_BIND_A +
 static UiTextId action_desc(int a) {
     if (a <= B_MINUS) return (UiTextId)(UI_BIND_DESC_A + a);
     if (a <= B_DOWN) return UI_BIND_DESC_DPAD;
+    if (a == B_MUTE) return UI_BIND_DESC_MUTE;
+    if (a == B_FPCAM) return UI_BIND_DESC_FPCAM;
+    if (a == B_SHAKE) return UI_BIND_DESC_SHAKE;
     return a <= B_SL_DOWN ? UI_BIND_DESC_MOVE : UI_BIND_DESC_CAMERA;
 }
 
@@ -62,7 +65,7 @@ static void utf8(uint32_t c, char *out, size_t n) {
 }
 
 // A key as the player sees it: its catalog name, the numpad format, the character on a punctuation key in the keyboard
-// layout in use, else its portworld.ini name in capitals (letters, digits, F keys).
+// layout in use, else its mkw.ini name in capitals (letters, digits, F keys).
 static const char *key_label(int k, char *buf, size_t n) {
     if (k == KEY_NONE) return "";
     if (k >= KEY_SPACE && k <= KEY_PAGEDOWN) return menu_text((UiTextId)(UI_KEY_SPACE + (k - KEY_SPACE)));
@@ -103,14 +106,14 @@ static const char *pad_label(int p) {
 // The layout the gamepad cells show: the one in effect, or without a gamepad the one the setting names (Xbox for auto).
 static int shown_layout(void) {
     int l = input_pad_layout();
-    return l >= 0 ? l : input_pad_layout_pick(cfg_value("PW_PAD_LAYOUT"), 0);
+    return l >= 0 ? l : input_pad_layout_pick(cfg_value("MKW_PAD_LAYOUT"), 0);
 }
 
 // Writes the bind_ line of every action whose line for m differs from the one set; a line at the defaults goes away.
 static void write_lines(const InputMap *m) {
     for (int a = 0; a < ACTION_COUNT; a++) {
         char var[40], line[256];
-        snprintf(var, sizeof var, "PW_BIND_%s", input_action_name(a));
+        snprintf(var, sizeof var, "MKW_BIND_%s", input_action_name(a));
         input_map_line(m, a, line, sizeof line);
         const char *now = cfg_get(var);
         if (!strcmp(line, now ? now : "")) continue;
@@ -162,18 +165,20 @@ static void reset_binds(void) {
 static void row_action(int a, const InputMap &m, int layout) {
     uint8_t k[INPUT_BINDING_MAX], p[INPUT_PAD_BINDING_MAX];
     int nk = input_map_keys_of(&m, a, k, INPUT_BINDING_MAX);
-    int np = a < B_SL_LEFT ? input_map_pads_of(&m, a, layout, p, INPUT_PAD_BINDING_MAX) : 0;
+    int np = input_pad_bindable(a) ? input_map_pads_of(&m, a, layout, p, INPUT_PAD_BINDING_MAX) : 0;
     char b0[48], b1[48];
     const char *cells[3] = {nk > 0 ? key_label(k[0], b0, sizeof b0) : "", nk > 1 ? key_label(k[1], b1, sizeof b1) : "",
-                            a >= B_SL_LEFT ? menu_text(a <= B_SL_DOWN ? UI_PAD_LSTICK : UI_PAD_RSTICK)
+                            !input_pad_bindable(a) ? menu_text(a <= B_SL_DOWN ? UI_PAD_LSTICK : UI_PAD_RSTICK)
                             : np           ? pad_label(p[0])
                                            : ""};
-    const bool enabled[3] = {true, true, a < B_SL_LEFT};   // the sticks stay sticks
+    const bool enabled[3] = {true, true, (bool)input_pad_bindable(a)};   // the sticks stay sticks
     char key[32];
     snprintf(key, sizeof key, "BIND_%s", input_action_name(a));
     const char *note = g_note_action == a && plat_now_ns() < g_note_until ? g_note : nullptr;
     if (np) opt_bind_icon(2, p[0], glyphs_kind());   // the controller's own button, as the game's prompts show it
+    opt_bind_capture(g_cap.action == a ? g_cap.cell : -1);   // a plugin's page (API 6): the row says it is capturing
     int r = opt_bind_row(key, action_label(a), action_desc(a), cells, enabled, note);
+    if (r >= 0 && g_cap.action >= 0) opt_sink_refuse();   // one capture at a time
     if (g_cap.action >= 0 || r < 0) return;
     if (r < 3) {
         g_cap.action = a;
@@ -188,37 +193,68 @@ static void row_action(int a, const InputMap &m, int layout) {
 
 // The window over the page while a cell waits: the press is polled from the devices (input_capture), so the menu's own
 // keys (Enter, arrows, Q / E) bind like any other. Esc or the timeout cancels; a controller button cancels a key cell.
-static void capture_window(void) {
-    if (g_cap.action < 0) return;
-    if (!ImGui::IsPopupOpen("##bind_capture")) ImGui::OpenPopup("##bind_capture");
+// The press polled, the change made; the capture ends kDoneNs after the press, the timeout or Esc. No ImGui: a
+// plugin's page (API 6) has the capture go on with the menu shut (binds_capture_tick). Returns true when it ended.
+static bool capture_poll(void) {
+    if (g_cap.action < 0) return false;
     uint64_t now = plat_now_ns();
     bool pad_cell = g_cap.cell == 2;
     if (!g_cap.done) {
         int id = 0, got = input_capture(g_cap.reset, &id);
         g_cap.reset = false;
+        // the hacks' F2-F5 stay theirs, and the mouse the toggles' (shaking may take a mouse button, as the game's rows)
+        if (got == INPUT_CAPTURE_KEY && g_cap.action >= B_MUTE &&
+            ((g_cap.action != B_SHAKE && id >= KEY_MOUSE_L && id <= KEY_MOUSE_X2) || (id >= KEY_F2 && id <= KEY_F5)))
+            got = INPUT_CAPTURE_NONE;
         if (got == INPUT_CAPTURE_KEY && !pad_cell) change(g_cap.action, g_cap.cell, id);
         if (got == INPUT_CAPTURE_PAD && pad_cell) change(g_cap.action, g_cap.cell, id);
         if (got != INPUT_CAPTURE_NONE && !(got == INPUT_CAPTURE_KEY && pad_cell)) g_cap.done = now;
         if (now - g_cap.start > CAPTURE_SECONDS * 1000000000ull) g_cap.done = now;
     }
+    if (!g_cap.done || now - g_cap.done <= kDoneNs) return false;
+    g_cap.action = -1;
+    return true;
+}
+
+static bool g_window_seen;   // capture_window ran since the last binds_capture_tick
+
+static void capture_window(void) {
+    g_window_seen = true;
+    if (g_cap.action < 0) {   // ended by binds_capture_tick: the window goes too
+        if (ImGui::IsPopupOpen("##bind_capture") &&
+            ImGui::BeginPopupModal("##bind_capture", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+        return;
+    }
+    if (!ImGui::IsPopupOpen("##bind_capture")) ImGui::OpenPopup("##bind_capture");
+    uint64_t now = plat_now_ns();
+    int action = g_cap.action, cell = g_cap.cell;
+    bool pad_cell = cell == 2;
+    bool ended = capture_poll();
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     if (ImGui::BeginPopupModal("##bind_capture", nullptr,
                                ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize)) {
         char t[256];
-        snprintf(t, sizeof t, menu_text(pad_cell ? UI_BINDS_PRESS_PAD : UI_BINDS_PRESS_KEY), action_label(g_cap.action));
+        snprintf(t, sizeof t, menu_text(pad_cell ? UI_BINDS_PRESS_PAD : UI_BINDS_PRESS_KEY), action_label(action));
         ImGui::TextUnformatted(t);
         int left = CAPTURE_SECONDS - (int)((now - g_cap.start) / 1000000000ull);
         snprintf(t, sizeof t, menu_text(UI_BINDS_CANCEL_HINT), left < 1 ? 1 : left);
         ImGui::TextDisabled("%s", t);
-        if (g_cap.done && now - g_cap.done > kDoneNs) {
+        if (ended) {
             ImGui::CloseCurrentPopup();
             char id[48];
-            snprintf(id, sizeof id, "BIND_%s#%d", input_action_name(g_cap.action), g_cap.cell);
+            snprintf(id, sizeof id, "BIND_%s#%d", input_action_name(action), cell);
             opt_focus_key(id);   // back on the cell it came from
-            g_cap.action = -1;
         }
         ImGui::EndPopup();
     }
+}
+
+void binds_capture_tick(void) {
+    if (!g_window_seen) capture_poll();   // the menu's window did not poll it last frame
+    g_window_seen = false;
 }
 
 bool binds_modal(void) { return g_cap.action >= 0; }
@@ -230,23 +266,20 @@ void binds_rows(float scale) {
     input_map_snapshot(&m);
     int layout = shown_layout();
     opt_group(UI_BINDS_GROUP_BUTTONS);
-#ifdef __PROSPERO__   // (2026-11-19) no keyboard or mouse on the console: the controller's column only
-    opt_text(UI_BINDS_HELP_PAD);
-#else
     opt_text(UI_BINDS_HELP);
-#endif
     opt_bind_header(UI_BINDS_COL_KEY1, UI_BINDS_COL_KEY2, UI_BINDS_COL_PAD);
     for (int a : kButtons) row_action(a, m, layout);
     opt_group(UI_BINDS_GROUP_MOVE);
     for (int a : kMove) row_action(a, m, layout);
     opt_group(UI_BINDS_GROUP_CAMERA);
     for (int a : kCamera) row_action(a, m, layout);
-    ImGui::Dummy(ImVec2(0, 6 * scale));
+    if (!opt_sinking()) ImGui::Dummy(ImVec2(0, 6 * scale));
     g_reset_asked = opt_button("##binds_reset", UI_BINDS_RESET, UI_BINDS_RESET_DESC);
 }
 
 void binds_after_page(void) {
     if (g_reset_asked && g_cap.action < 0) reset_binds();
+    else if (g_reset_asked) opt_sink_refuse();   // a plugin's press while a cell captures
     g_reset_asked = false;
-    capture_window();
+    if (!opt_sinking()) capture_window();
 }

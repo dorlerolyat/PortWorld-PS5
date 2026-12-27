@@ -27,10 +27,11 @@ static void c0_table(uint8_t *at, const p_bind_buf b[16], int n_slots) {
 }
 
 // The driver constant bank c0 as GLSLC-compiled shaders read it. Storage-buffer tables {u64 address, u32 size} every
-// 16 bytes at 0x110 (vertex), 0x510 (fragment), 0x310 (compute): the translator's GlobalToStorage fallback loads each
+// 16 bytes at 0x110 (vertex), 0x510 (fragment), 0x310 (compute): Ryujinx's GlobalToStorage fallback loads each
 // candidate base from here and compares the global pointer against it. Compute: dispatch size at 0x4 (NVN2), the uniform
 // buffer table at 0x210 + 16 r. Graphics: the largest point size (Maxwell's limit, GLSLC clamps gl_PointSize to it) at
 // 0x610, the base instance at 0x644. Other stages: zeros. Unbound slots read zero, since the replay keeps them zero.
+// Layout: nxnative dm/gfx/nvn/nvn_mtl.m (MIT).
 void vk_c0_fill(uint8_t bank[VK_C0_BYTES], int stage, const p_bind_buf ssbo[16], const p_bind_buf ubo[16],
                 const uint32_t dispatch[3], uint32_t base_instance, const uint8_t *cs_table, const uint64_t *tex,
                 const uint64_t *img) {
@@ -88,7 +89,7 @@ static int upd_read(const VkExec *ex, uint64_t a, void *out, size_t n) {
     return 0;
 }
 
-// PW_UBO_PTR_SNAP (default 1; "ab"): the address comes from the block's snapshot (vk_usnap.c), as the shader's other
+// MKW_UBO_PTR_SNAP (default 1; "ab"): the address comes from the block's snapshot (vk_usnap.c), as the shader's other
 // reads of that block do, not from guest memory at record time. The game rewrites per-object blocks once it has
 // submitted (vk_usnap.c), so a pointer read live could be another object's: the draw read that object's storage
 // buffer. A "uptr:" line for each frame with such pointers whose live value differed from the

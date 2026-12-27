@@ -2,45 +2,105 @@
 // one submission into its command buffer, keeps render targets and fixed-function state, opens and closes dynamic
 // rendering passes and records clears and barriers. Draws, binds and dispatches go to vk_exec_op_draw
 // (vk_exec_ops.c); copies, counters, events and conditional rendering to vk_exec_op_xfer (vk_exec_xfer.c). Images
-// stay in VK_IMAGE_LAYOUT_GENERAL (vk_texture.c); full memory barriers order passes, clears and whatever those two
+// stay in VK_IMAGE_LAYOUT_GENERAL (vk_texture.c) outside their passes (inside: the feedback layout, or the depth target
+// in DEPTH_STENCIL_ATTACHMENT_OPTIMAL, barrier_to); full memory barriers order passes, clears and whatever those two
 // record between them.
 //
 // The op loop (END / BEGIN / JUMP / CALL, which ops are pure state, the state defaults, render targets kept until they
-// change, clears skipped while rendering is disabled): Copyright (c) 2026 jhaizhou. MIT License. Pass begin and end
-// (GENERAL-layout attachments, LOAD/STORE, render area from the smallest attachment, a full barrier before each pass),
-// the scissor clip and attachment clears: Copyright (c) 2026 Peiikai. MIT License.
+// change, clears skipped while rendering is disabled) follows MacNativeGames
+// games/totk/third_party/d2r_gfx/gfx/nvn/nvn_mtl.m:10588-10700, 7409-7460, 5449-5457
+// (https://github.com/ly05010419/MacNativeGames @ b75be8cfa704df3701e86130c8ced268e79d6b11, MIT, Copyright (c) 2026
+// jhaizhou). Pass begin and end (GENERAL-layout attachments, LOAD/STORE, render area from the smallest attachment, a
+// full barrier before each pass), the scissor clip and attachment clears follow LAS Recomp
+// runtime/nvn/vulkan/exec.c:855-1149, 3553-3778 (https://github.com/peiikai/LASRecomp @
+// da35b83a9611d046a9a681aae668d7085954d37f, MIT, Copyright (c) 2026 Peiikai).
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
 #include <string.h>
 
 #include "cfg.h"
+#include "prof.h"
 #include "host.h"
 #include "nvn_api.h"
 #include "nvn_tex.h"
 #include "tex.h"
+#include "vk_temporal.h"
 #include "vk.h"
 #include "vk_exec.h"
+#include "vk_gpu_sim.h"
 #include "platform/platform.h"
 
 #include "vk_exec_internal.h"
+#include "vk_passhz.h"
 #include "vk_rec_diff.h"
 #include "vk_reuse.h"
+#include "vk_seg.h"
+#include "vk_stereo.h"
+#include "vk_vrs.h"
 // Task/mesh draws (VK_EXT_mesh_shader): drawn by default since mesh1 (01/11/2026: 40 s of race without a hang; with
-// them the grid's racers show and the cars stop flickering, live23/24). PW_MESH=0 counts them without drawing.
+// them the grid's racers show and the cars stop flickering, live23/24). MKW_MESH=0 counts them without drawing.
 static int mesh_on(void) {
     static int on = -1;
-    if (on < 0) on = (vk_ctx()->has_mesh || vk_mesh_cs_on()) && !(cfg_get("PW_MESH") && !atoi(cfg_get("PW_MESH")));
+    if (on < 0) on = (vk_ctx()->has_mesh || vk_mesh_cs_on()) && !(cfg_get("MKW_MESH") && !atoi(cfg_get("MKW_MESH")));
     return on;
+}
+
+// MKW_DRAW_SKIP_CEIL=1|ab (measurement, image wrong on purpose): MKW_DRAW_SKIP_PCT (72) % of the OP_DRAW/OP_DRAW_IDX,
+// spread evenly, are not recorded at all. The ceiling of translating the game's fixed recordings once and reusing
+// them (sim2-rcen2: 71-72 % of a 2-player race submit's draws come from recordings over 1 s old): if skipping their
+// translation outright does not shorten the frame, reusing it cannot.
+static int draw_skip_ceil(void) {
+    static int mode = -1, pct;
+    if (mode < 0) {
+        const char *p = cfg_get("MKW_DRAW_SKIP_PCT");
+        pct = p ? atoi(p) : 72;
+        mode = rt_knob("DRAW_SKIP_CEIL", "0");
+    }
+    if (!RT_KNOB_ON(mode)) return 0;
+    static _Thread_local uint32_t n;
+    return (int)(n++ * 37u % 100u) < pct;
+}
+
+// MKW_SPEC_CEIL=1|ab (measurement, only with MKW_GPU_SIM: the picture is wrong on purpose): the ceiling of translating
+// the big submission ahead of its submit (from an earlier frame's stream, while the game computes it). A submission
+// whose last one with as many command handles had over SPEC_BIG draws is not walked, translated nor chunked: only the
+// work bound to the submit's data runs (the mirror and the uniform snapshot, begin and end), and the simulated GPU is
+// handed that last one's draws. One in SPEC_EVERY is walked as always to keep the count. Not included, so the real
+// design costs more: recording the segments that changed again (~17 % of the draws, sim2-dump2) and comparing them,
+// the texture checks (~0.9 ms, sim2-sdata). If the frame does not come near 16.7 ms with this, the design cannot.
+#define SPEC_BIG 1000
+#define SPEC_EVERY 16
+#define SPEC_SLOTS 64
+static uint32_t spec_draws[SPEC_SLOTS], spec_seen[SPEC_SLOTS];
+static uint64_t spec_skipped, spec_all;
+static int spec_ceil(int n) {
+    static int mode = -1;
+    if (mode < 0) {
+        mode = rt_knob("SPEC_CEIL", "0");
+        if (mode && !vk_sim_on()) rt_fatal("vk: MKW_SPEC_CEIL needs MKW_GPU_SIM (it would submit empty command buffers)");
+    }
+    if (!RT_KNOB_ON(mode) || n <= 0 || n >= SPEC_SLOTS) return 0;
+    return spec_draws[n] > SPEC_BIG && ++spec_seen[n] % SPEC_EVERY;
 }
 
 #define WEAK __attribute__((weak))
 #define CALL_DEPTH VK_EXEC_CALL_DEPTH
 
 static VkExec X;
+
+// Between submissions, on the replaying thread: the queue states, the chunks' and the 3D eyes' copies are per
+// submission, so X alone carries pins over.
+void vk_exec_pin_refs(void (*mark)(const void *)) {
+    for (int i = 0; i < 8; i++) mark(X.color[i].tex), mark(X.rt.color[i]);
+    mark(X.depth.tex), mark(X.rt.depth);
+}
 static int x_ready;
-// The replay state this thread records with: X inside vk_exec_record, a chunk's copy on PW_REPLAY_PAR's threads
+// The replay state this thread records with: X inside vk_exec_record, a chunk's copy on MKW_REPLAY_PAR's threads
 // (vk_exec_inline_begin, vk_exec_recording_fence); NULL elsewhere.
 static _Thread_local VkExec *x_cur;
 static _Thread_local VkExec *x_here_ex;   // X while this thread is in vk_exec_record
@@ -49,7 +109,7 @@ static _Thread_local uint64_t x_pos;      // ops handed to vk_exec_op in this su
 uint64_t vk_exec_op_pos(void) { return x_pos; }
 void vk_exec_op_pos_set(uint64_t pos) { x_pos = pos; }
 
-// ---- PW_TRACE=gfx frame counters
+// ---- MKW_TRACE=gfx frame counters
 
 VkExecFrame vk_exec_frame_all;
 _Thread_local VkExecFrame *vk_exec_frame_cur = &vk_exec_frame_all;
@@ -78,6 +138,7 @@ uint64_t vk_exec_presented;
 void vk_exec_frame_log(const tex_t *p, uint64_t frame) {
     vk_exec_presented = frame;
     vk_mem_lost_log(frame);
+    if (frame % 600 == 0) ph_log(), vk_texture_storage_census_log();
     if (!(rt_trace & RT_TRACE_GFX)) return;
     VkExecFrame *f = &vk_exec_frame_all;
     int hit = 0;
@@ -90,16 +151,23 @@ void vk_exec_frame_log(const tex_t *p, uint64_t frame) {
                                   fw[i].h, fw[i].fmt, fw[i].n);
     }
     rt_log("frame %llu: submits %llu passes %llu draws %llu/%llu clears %llu copies %llu dispatches %llu; present %p "
-           "%ux%u/%#x written %d; feedback draws %llu barriers %llu restarts %llu layouts %llu; skips off %llu scissor %llu "
-           "program %llu no-vs %llu shader-missing %llu pipe-wait %llu pipe-failed %llu mesh %llu; targets%s",
+           "%ux%u/%#x written %d; feedback draws %llu barriers %llu restarts %llu layouts %llu; depth optimal passes %llu "
+           "restarts %llu (not: feedback %llu sampled %llu); skips off %llu scissor %llu "
+           "program %llu no-vs %llu shader-missing %llu pipe-wait %llu pipe-failed %llu mesh %llu; CPU-built indices: "
+           "byte %llu quads %llu line loops %llu, %llu bytes; block-linear texel boxes %llu bytes; targets%s",
            (unsigned long long)frame, (unsigned long long)f->submits,
            (unsigned long long)f->passes, (unsigned long long)f->draws, (unsigned long long)f->draws_seen,
            (unsigned long long)f->clears, (unsigned long long)f->copies, (unsigned long long)f->dispatches,
            p ? (const void *)p->mem : NULL, p ? p->d.width : 0, p ? p->d.height : 0, p ? (uint32_t)p->d.format : 0,
            hit, (unsigned long long)f->fb_draws, (unsigned long long)f->fb_barriers, (unsigned long long)f->fb_restarts,
-           (unsigned long long)f->fb_layouts, (unsigned long long)f->skip[0], (unsigned long long)f->skip[1],
+           (unsigned long long)f->fb_layouts, (unsigned long long)f->dopt_passes, (unsigned long long)f->dopt_restarts,
+           (unsigned long long)f->dopt_fbl, (unsigned long long)f->dopt_sampled,
+           (unsigned long long)f->skip[0], (unsigned long long)f->skip[1],
            (unsigned long long)f->skip[2], (unsigned long long)f->skip[3], (unsigned long long)f->skip[4],
-           (unsigned long long)f->skip[5], (unsigned long long)f->skip[6], (unsigned long long)f->skip[7], list);
+           (unsigned long long)f->skip[5], (unsigned long long)f->skip[6], (unsigned long long)f->skip[7],
+           (unsigned long long)f->cpu_idx[0], (unsigned long long)f->cpu_idx[1], (unsigned long long)f->cpu_idx[2],
+           (unsigned long long)f->cpu_idx_bytes,
+           (unsigned long long)__atomic_exchange_n(&nvn_texels_box_bl, 0, __ATOMIC_RELAXED), list);
     memset(f, 0, sizeof *f);
     nfw = 0;
 }
@@ -132,6 +200,7 @@ static void state_reset(VkExec *ex) {
     ex->depth_range[1] = 1.0f;
     vk_pipe_state_defaults(&ex->pipe);
     ex->barrier_at = ex->last_dispatch = ex->clear_run_at = -1;
+    ex->pend_clr_mask = 0;
 }
 
 // ---- passes and barriers
@@ -154,30 +223,45 @@ static VkImageMemoryBarrier2 layout_barrier(VkImage img, VkImageAspectFlags aspe
 
 // Full barrier. The images in the feedback layout become want[] (pass begin) or none (every other barrier): the others
 // go back to GENERAL and the new ones leave it, in the same command.
-// PW_PASS_NOBARRIER (default 0; "ab": in the B blocks): no memory barrier before a pass. A measurement only, of what
+// MKW_PASS_NOBARRIER (default 0; "ab": in the B blocks): no memory barrier before a pass. A measurement only, of what
 // that barrier costs the GPU (~137 passes a race frame, rt-y2); without it passes may read stale results.
 static int pass_nobarrier = -1;
-int pt_on = -1;   // PW_PASS_TIMING (vk_passtime.c)
-_Thread_local ExecDC DC;   // PW_DEPTH_CLEAR_ALL (vk_exec_clear.c dc_layered); per recording thread
+int pt_on = -1;   // MKW_PASS_TIMING (vk_passtime.c)
+_Thread_local ExecDC DC;   // MKW_DEPTH_CLEAR_ALL (vk_exec_clear.c dc_layered); per recording thread
 uint64_t dc_cnt[4];
 
-static void barrier_to(VkExec *ex, const VkImage *want, const VkImageAspectFlags *wasp, int nwant, int pass) {
+// The layouts of the next pass (or GENERAL, for a barrier outside passes): the feedback-layout targets want and the
+// depth target in the optimal layout dwant (VK_NULL_HANDLE: none); every other image is in GENERAL outside its pass.
+static void barrier_to(VkExec *ex, const VkImage *want, const VkImageAspectFlags *wasp, int nwant, int pass, VkImage dwant,
+                       VkImageAspectFlags dasp) {
     vk_exec_pass_end(ex);
-    VkImageMemoryBarrier2 ib[18];
+    VkImageMemoryBarrier2 ib[20];
     uint32_t n = 0;
+    const VkImageLayout DOPT = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     for (int i = 0; i < ex->nfbl; i++)
         if (!has_image(want, nwant, ex->fbl_img[i]))
             ib[n++] = layout_barrier(ex->fbl_img[i], ex->fbl_aspect[i], VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
                                      VK_IMAGE_LAYOUT_GENERAL);
+    // A depth target learned for the feedback layout while it was in the optimal one goes there straight: one
+    // transition per image in a barrier
     for (int i = 0; i < nwant; i++)
         if (!has_image(ex->fbl_img, ex->nfbl, want[i]))
-            ib[n++] = layout_barrier(want[i], wasp[i], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT);
+            ib[n++] = layout_barrier(want[i], wasp[i], want[i] == ex->dopt_img ? DOPT : VK_IMAGE_LAYOUT_GENERAL,
+                                     VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT);
+    if (ex->dopt_img && ex->dopt_img != dwant && !has_image(want, nwant, ex->dopt_img))
+        ib[n++] = layout_barrier(ex->dopt_img, ex->dopt_aspect, DOPT, VK_IMAGE_LAYOUT_GENERAL);
+    if (dwant && dwant != ex->dopt_img) ib[n++] = layout_barrier(dwant, dasp, VK_IMAGE_LAYOUT_GENERAL, DOPT);
+    ex->dopt_img = dwant, ex->dopt_aspect = dasp;
     for (int i = 0; i < nwant; i++) ex->fbl_img[i] = want[i], ex->fbl_aspect[i] = wasp[i];
     ex->nfbl = nwant;
-    if (ex->barrier_at == ex->recorded && !n) return;
+    if (ex->barrier_at == ex->recorded && !n) {
+        if (pass) ph_pass_begin(ex, 1);
+        return;
+    }
+    if (pass && ph_pass_begin(ex, 0) && !n) return;
     if (pass && pass_nobarrier < 0) {
         pass_nobarrier = rt_knob("PASS_NOBARRIER", "0");
-        if (pass_nobarrier) rt_log("vk: no memory barrier before passes%s (PW_PASS_NOBARRIER, a measurement)",
+        if (pass_nobarrier) rt_log("vk: no memory barrier before passes%s (MKW_PASS_NOBARRIER, a measurement)",
                                    pass_nobarrier == 2 ? " in the B blocks" : "");
     }
     if (pass && !n && pass_nobarrier && RT_KNOB_ON(pass_nobarrier)) return;
@@ -191,9 +275,13 @@ static void barrier_to(VkExec *ex, const VkImage *want, const VkImageAspectFlags
                            .imageMemoryBarrierCount = n, .pImageMemoryBarriers = ib};
     vkCmdPipelineBarrier2(ex->cb, &di);
     ex->barrier_at = ++ex->recorded;
+    if (!pass) ph_barrier(ex);   // before a pass: ph_pass_begin
 }
 
-void vk_exec_barrier(VkExec *ex) { barrier_to(ex, NULL, NULL, 0, 0); }
+void vk_exec_barrier(VkExec *ex) {
+    if (ex->pend_clr_mask) vk_exec_flush_clears(ex);
+    barrier_to(ex, NULL, NULL, 0, 0, VK_NULL_HANDLE, 0);
+}
 
 void vk_exec_pass_begin(VkExec *ex) {
     if (ex->in_pass) return;
@@ -210,10 +298,23 @@ void vk_exec_pass_begin(VkExec *ex) {
         if (has_image(want, nwant, t->image)) continue;
         want[nwant] = t->image, wasp[nwant++] = i < 8 ? VK_IMAGE_ASPECT_COLOR_BIT : t->img->aspect;
     }
-    barrier_to(ex, want, wasp, nwant, 1);   // passes, clears, copies and dispatches see each other's results
+    // VkCtx.depth_layout: the depth target in DEPTH_STENCIL_ATTACHMENT_OPTIMAL, unless the feedback layout has it or a
+    // draw of its passes sampled it (VkTexImage.depth_sampled, feedback_prepare): the driver keeps it compressed there
+    const VkExecTarget *dt = &ex->depth;
+    VkImage dwant = VK_NULL_HANDLE;
+    if (vk_ctx()->depth_layout && RT_KNOB_ON(vk_ctx()->depth_layout) && (ex->pass_depth || ex->pass_stencil) &&
+        dt->image && dt->img) {
+        if (fbl >> 8 & 1) vk_exec_frame.dopt_fbl++;
+        else if (dt->img->depth_sampled) vk_exec_frame.dopt_sampled++;
+        else if (!has_image(want, nwant, dt->image)) dwant = dt->image;
+    }
+    barrier_to(ex, want, wasp, nwant, 1, dwant, dwant ? dt->img->aspect : 0);   // passes, clears, copies and dispatches see each other's results
+    if (dwant) vk_exec_frame.dopt_passes++;
     ex->fbl_mask = fbl;
     ex->fb_dirty = 0;
     ex->pass_serial++;
+    uint16_t pm = ex->pend_clr_mask;
+    ex->pend_clr_mask = 0;
     VkRenderingAttachmentInfo ca[8], da = {0}, sa = {0};
     for (uint32_t i = 0; i < ex->pass_ncolor; i++) {
         const VkExecTarget *t = &ex->color[i];
@@ -221,57 +322,91 @@ void vk_exec_pass_begin(VkExec *ex) {
         if (!t->image) continue;
         ca[i].imageView = view_of(ex, t);
         ca[i].imageLayout = fbl >> i & 1 ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT : VK_IMAGE_LAYOUT_GENERAL;
-        ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-        ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;    }
+        if (pm & (1u << i)) {
+            ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            ca[i].clearValue.color = ex->pend_clr_color[i];
+            ex->fb_dirty |= 1u << i;
+            vk_texture_gpu_written(t->tex);
+        } else {
+            ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        }
+        ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    }
     const VkExecTarget *d = &ex->depth;
     if (d->image) {
         VkRenderingAttachmentInfo a = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = view_of(ex, d),
                                        .imageLayout = fbl >> 8 & 1 ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
+                                                      : dwant      ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
                                                                    : VK_IMAGE_LAYOUT_GENERAL,
                                        .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
-        if (d->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) da = a;
-        if (d->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) sa = a;
+        if (d->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) {
+            da = a;
+            if (pm & (1u << 8)) {
+                da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                da.clearValue.depthStencil.depth = ex->pend_clr_ds.depth;
+                ex->fb_dirty |= 0x100u;
+                vk_texture_gpu_written(d->tex);
+            }
+        }
+        if (d->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) {
+            sa = a;
+            if (pm & (1u << 9)) {
+                sa.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                sa.clearValue.depthStencil.stencil = ex->pend_clr_ds.stencil;
+                ex->fb_dirty |= 0x100u;
+                vk_texture_gpu_written(d->tex);
+            }
+        }
     }
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {ex->pass_w, ex->pass_h}},
                           .layerCount = ex->pass_layers, .colorAttachmentCount = ex->pass_ncolor,
                           .pColorAttachments = ca,
                           .pDepthAttachment = ex->pass_depth ? &da : NULL,
                           .pStencilAttachment = ex->pass_stencil ? &sa : NULL};
+    VkRenderingFragmentShadingRateAttachmentInfoKHR rate;
+    ri.pNext = vk_vrs_attach(ex, &rate, ri.pNext);
+    int sec = vk_exec_sec_wanted();   // MKW_SEC_DRAWS (vk_exec_sec.c)
+    if (sec) ri.flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
     if (pt_on > 0) vk_pt_mark(ex->cb, (uint32_t)ex->pass_w << 16 | (ex->pass_h & 0xffff));
     ex->pass_crumb = vk_crumb_begin(ex->cb, VK_CRUMB_PASS, ex->pass_w, ex->pass_h, ex->pass_layers, ex->pass_ncolor,
                                     ex->pass_color, ex->pass_depth ? ex->pass_depth : ex->pass_stencil);
     vkCmdBeginRendering(ex->cb, &ri);
+    if (sec) vk_exec_sec_open(ex);
     if (vk_dump_armed) vk_dump_pass_begin(ex);
     vk_exec_frame.passes++;
     ex->recorded++;
     ex->in_pass = 1;
 }
 
-// Set while a pass ends only to resume (maybe_split's new command buffer, an inline command such as PW_DUMP_DRAWS's
-// snapshots or PW_TEX_ALIAS's copies): the targets are half drawn, PW_RTSTATS leaves them for the real end of the pass.
+// Set while a pass ends only to resume (maybe_split's new command buffer, an inline command such as MKW_DUMP_DRAWS's
+// snapshots or MKW_TEX_ALIAS's copies): the targets are half drawn, MKW_RTSTATS leaves them for the real end of the pass.
 static _Thread_local int split_ending;
 
 void vk_exec_pass_end(VkExec *ex) {
     if (!ex->in_pass) return;
+    if (seg_cap) seg_bad(SEGB_PASS);   // MKW_SEG: a segment's secondary lies inside one pass
     vk_exec_oq_pass_end(ex);
     if (vk_dump_armed) vk_dump_pass_close(ex);
+    vk_exec_sec_close(ex);
     vkCmdEndRendering(ex->cb);
     vk_crumb_end(ex->cb, VK_CRUMB_PASS, ex->pass_crumb);
     ex->pass_crumb = 0;
     if (pt_on > 0) vk_pt_mark(ex->cb, 0);
     ex->recorded++;
     ex->in_pass = 0;
+    ph_pass_end(ex);
     vk_ind_read_pass_end(ex);
     if (vk_dump_armed) vk_dump_pass_end(ex);
     if (vk_rtstats_on && !split_ending) vk_rtstats_pass_end(ex);
+    if (!split_ending) vk_kart_shadow_pass(ex);
     uint64_t stamp = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
     for (int i = 0; i < 8; i++)
         if (ex->color[i].image) {
             const VkExecTarget *t = &ex->color[i];
-            vk_texture_gpu_written(&t->tex), tfr_note(t, stamp);
+            vk_texture_gpu_written(t->tex), tfr_note(t, stamp);
             vk_sparse_written(t->image, t->level, t->base_layer, t->layers, 0, 0, 0, 0);
         }
-    if (ex->depth.image) vk_texture_gpu_written(&ex->depth.tex), tfr_note(&ex->depth, stamp);
+    if (ex->depth.image) vk_texture_gpu_written(ex->depth.tex), tfr_note(&ex->depth, stamp);
     if (DC.pending && ex->depth.image == DC.img)   // the pass wrote those layers: not cleared ahead any more
         DC.pending &= ~(((ex->depth.layers >= 32 ? 0u : 1u << ex->depth.layers) - 1u) << ex->depth.base_layer);
 }
@@ -315,6 +450,11 @@ VkRect2D vk_exec_scissor(const VkExec *ex) {
     if (!ex->has_scissor) return (VkRect2D){{0, 0}, {(uint32_t)w, (uint32_t)h}};
     int64_t x0 = ex->scissor.x, y0 = ex->scissor.y;
     int64_t x1 = x0 + ex->scissor.w, y1 = y0 + ex->scissor.h;
+    {   // a pass moved to the output's size (vk_temporal.c): the game's scissor scaled with it
+        float fx = (float)x0, fy = (float)y0, fw = (float)(x1 - x0), fh = (float)(y1 - y0);
+        vk_tmp_scale_rect(ex, &fx, &fy, &fw, &fh);
+        x0 = (int64_t)floorf(fx), y0 = (int64_t)floorf(fy), x1 = (int64_t)ceilf(fx + fw), y1 = (int64_t)ceilf(fy + fh);
+    }
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
     if (x1 > w) x1 = w;
@@ -325,61 +465,89 @@ VkRect2D vk_exec_scissor(const VkExec *ex) {
 
 // ---- the op loop
 
+static VkExecQueues QS;   // the serial replay's queue states (queue_switch)
+
 static void set_rt(VkExec *ex, const p_set_rt *r) {
-    if (vk_exec_rt_same(ex, r)) return;   // the same targets again: the pass goes on
+    if (vk_st_planned()) {
+        if (ex->pend_clr_mask) vk_exec_flush_clears(ex);   // clears waiting for a pass are of the eye before
+        if (vk_st_begins(ex, vk_exec_in_chunk() ? NULL : &QS, r)) {   // 3D: the left eye from here on
+            vk_exec_pass_end(ex);
+            vk_exec_draw_new_cb();
+            vk_st_eye = ex->eye;
+        }
+        if (vk_st_hud_begins(ex, r)) return;   // VR: from here on it goes apart
+    }
+    if (!memcmp(&ex->rt, r, sizeof *r)) return;   // the same targets again: the pass goes on
+    if (ex->pend_clr_mask) vk_exec_flush_clears(ex);
     vk_exec_pass_end(ex);
-    vk_exec_rt_store(ex, r);
+    ex->rt = *r;
     ex->rt_resolved = 0;
 }
 
 // ---- command buffer parts
 // NVN starts the GPU as soon as commands are submitted; one Vulkan command buffer per submission starts it only after
-// the whole replay. Between passes, once PW_SPLIT_DRAWS (64; 0 off) draws and dispatches were recorded since the
+// the whole replay. Between passes, once MKW_SPLIT_DRAWS (64; 0 off) draws and dispatches were recorded since the
 // last part, the part goes to the queue (vk_sync_split) and the replay continues in a new command buffer. Only
 // command-buffer state is lost there (bindings and dynamic state: vk_exec_draw_new_cb, ex->dirty); barriers, layouts and
 // queries are not: a barrier's first scope is everything earlier in submission order, image layouts belong to the image,
 // and occlusion queries end with their pass. Fences, completion callbacks and reports stay per submission: only the last
-// part signals the value. Other replays commit every 64 draws between passes, or after 30 and then every 40.
-// A part also spans at least PW_SPLIT_US (2000) of replay time: a split costs about 40 us of the render thread
+// part signals the value. nxnative commits every 64 draws between passes; MacNativeGames after 30, then every 40.
+// A part also spans at least MKW_SPLIT_US (2000) of replay time: a split costs about 40 us of the render thread
 // (vkQueueSubmit2, a command buffer, the mirror prologue), and a fight frame of 2,000 draws made 15 parts on the 7900X;
 // a millisecond of recording is a fraction of a millisecond of GPU work, so the GPU still starts early. On the Radeon
 // 660M each split also syncs the shadow pools (~0.2 ms), ~17 splits a race frame on the replay thread, the frame's
 // critical path: 2000 against 1000, -2.8 ms a frame with the scene balanced (sp2/sp2i, 07/11/2026; on 01/11, with
 // the per-submit wait, 1000 was best: rt-w1, rt-w2).
-// Inside a pass too with PW_SPLIT_IN_PASS=1: MKW draws a race frame in long passes, and splitting only
+// A submission's first part has its own draws and minimum, MKW_SPLIT_DRAWS_FIRST (16) and MKW_SPLIT_US_FIRST (0): until
+// it goes the GPU has nothing of the frame. On build/cap/race2pl (2 players, simulated GPU, GPU idle) the GPU began
+// 3.33 ms after the replay started a big submission with 64 draws and 2000 us, 2.49 with 16 and 0 (the first 1.83 ms
+// are the uniform snapshot); with a GPU as slow as the replay each ms earlier is a ms off the frame (framesim, lagcut).
+// Inside a pass too with MKW_SPLIT_IN_PASS=1: MKW draws a race frame in long passes, and splitting only
 // between them leaves ~1-2 parts per submission. Passes load and store every attachment (clears are separate
 // commands), so the pass ends before the split and begins again after it, as the feedback restart does; an occlusion
 // query open there closes into a segment of its own. Default on with the asynchronous replay, whose thread pays for
 // the splits while the game builds its next frame: race 40.0 -> 32.1 and 45.4 -> 35.3 ms with both (rt-t*). Off on the
 // submitting thread, where it did not help (rt-l2, rt-r2).
-static int split_in_pass, split_on;   // split_on: PW_SPLIT (default 1; "ab" splits in the B blocks only)
-static int split_n = -1, split_draws, part_start;
-static uint64_t split_ns, split_ns_b, part_t0;   // split_ns_b: PW_SPLIT_US_B, the B blocks' (PW_AB)
+static int split_in_pass, split_on;   // split_on: MKW_SPLIT (default 1; "ab" splits in the B blocks only)
+static int split_n = -1, split_n_first, split_draws, part_start, part_first;   // part_first: none of it sent yet
+static uint64_t split_ns, split_ns_b, split_ns_first, part_t0;   // split_ns_b: MKW_SPLIT_US_B, the B blocks' (MKW_AB)
 static uint64_t n_parts, n_subs, n_in_pass;
+
+// Draws before the next split may go: a submission's first part has its own count (split_n -1: not read yet).
+static int split_need(void) { return part_first && split_n > 0 ? split_n_first : split_n; }
 
 static void maybe_split(VkExec *ex) {
     if (split_n < 0) {
-        split_n = cfg_int("PW_SPLIT_DRAWS");
+        split_n = cfg_int("MKW_SPLIT_DRAWS");
         if (split_n < 0) split_n = 0;
-        int us = cfg_int("PW_SPLIT_US");
+        split_n_first = cfg_int("MKW_SPLIT_DRAWS_FIRST");
+        if (split_n_first <= 0 || split_n_first > split_n) split_n_first = split_n;
+        int us = cfg_int("MKW_SPLIT_US");
         split_ns = us > 0 ? (uint64_t)us * 1000 : 0;
-        int ub = cfg_get("PW_SPLIT_US_B") ? atoi(cfg_get("PW_SPLIT_US_B")) : us;
+        int ub = cfg_get("MKW_SPLIT_US_B") ? atoi(cfg_get("MKW_SPLIT_US_B")) : us;
         split_ns_b = ub > 0 ? (uint64_t)ub * 1000 : 0;
+        int uf = cfg_int("MKW_SPLIT_US_FIRST");
+        split_ns_first = uf > 0 ? (uint64_t)uf * 1000 : 0;
         split_in_pass = rt_knob("SPLIT_IN_PASS", gfx_replay_async() ? "1" : "0");
         split_on = rt_knob("SPLIT", "1");
-        rt_log("vk: replay command buffer split every %d draws %s, parts of at least %d us%s", split_n,
+        rt_log("vk: replay command buffer split every %d draws %s, parts of at least %d us (a submission's first: %d "
+               "draws, %d us)%s", split_n,
                split_in_pass == 2 ? "(inside passes too in the B blocks)" : split_in_pass ? "(inside passes too)" : "between passes",
-               us > 0 ? us : 0, split_n ? "" : " (off)");
+               us > 0 ? us : 0, split_n_first, uf > 0 ? uf : 0, split_n ? "" : " (off)");
     }
-    if (!split_n || !RT_KNOB_ON(split_on) || (ex->in_pass && !RT_KNOB_ON(split_in_pass)) || split_draws < split_n) return;
-    uint64_t min_ns = rt_ab() ? split_ns_b : split_ns;
+    if (!split_n || !RT_KNOB_ON(split_on) || (ex->in_pass && !RT_KNOB_ON(split_in_pass)) || split_draws < split_need())
+        return;
+    uint64_t min_ns = part_first ? split_ns_first : rt_ab() ? split_ns_b : split_ns;
     if (min_ns && kern_now_ns() - part_t0 < min_ns) return;   // split_draws stays: the next draw asks again
     split_draws = 0;
     if (ex->recorded == part_start) return;
     int reopen = ex->in_pass;
     if (reopen) split_ending = 1, vk_exec_pass_end(ex), split_ending = 0, n_in_pass++;
+    vk_sync_split_cover(x_pos);   // MKW_EARLY_PART: the ops up to this one are in the part
+    if (pt_on > 0) vk_pt_part_end(ex->cb);
     ex->cb = vk_sync_split();
-    part_start = ex->recorded;
+    if (pt_on > 0) vk_pt_part_begin(ex->cb);
+    part_start = ex->recorded, part_first = 0;
     part_t0 = kern_now_ns();
     ex->dirty = VK_EXEC_DIRTY_ALL;
     vk_exec_draw_new_cb();
@@ -387,20 +555,34 @@ static void maybe_split(VkExec *ex) {
     if (reopen) vk_exec_pass_begin(ex);
 }
 
-// A draw or dispatch recorded on the replay thread outside walk (PW_REPLAY_PAR's serial head, vk_exec_par.c): the
+// A draw or dispatch recorded on the replay thread outside walk (MKW_REPLAY_PAR's serial head, vk_exec_par.c): the
 // same split check, so the head's first part goes to the GPU as early as the serial replay's.
 void vk_exec_drew(VkExec *ex) {
-    if (++split_draws >= split_n) maybe_split(ex);
+    if (++split_draws >= split_need()) maybe_split(ex);
 }
 
-// PW_TRACE=draw: the replay's time per op (TSC ticks, the call's own handler only), logged with the parts line of
-// PW_TRACE=perf: where the recording's CPU goes (rt-h2: ~730 ms per s of wall clock in a race). Not part of perf: its
+// MKW_TRACE=draw: the replay's time per op (TSC ticks, the call's own handler only), logged with the parts line of
+// MKW_TRACE=perf: where the recording's CPU goes (rt-h2: ~730 ms per s of wall clock in a race). Not part of perf: its
 // clock reads were a third of bind_resources' own samples (rt-x2, perf record).
+// It keeps every submission serial (the op times are the walk's), so it says nothing of what a draw costs on the
+// chunk threads. MKW_REPLAY_PAR_DRAW_TIMES=1 (with MKW_TRACE=draw): the submissions go in chunks as without the
+// trace, and prepare_draw's stage times of the chunk threads get a line of their own (vk_exec_dstat.c); the op times
+// and the first line then cover only what the replay thread records itself (the serial head, the small submissions).
+// With it a four-player race gave 3.3 us a draw serial (MKW_REPLAY_PAR=0), 3.9 on one chunk thread, 4.5 on two, 5.7 on
+// three and 7.0-7.7 on five, every stage growing (#600, Ryzen 7 3700X, 26/11/2026).
 static int op_timing = -1;
+static int par_draw_times(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = cfg_get("MKW_REPLAY_PAR_DRAW_TIMES");
+        on = e && atoi(e) > 0;
+    }
+    return on;
+}
 enum { OPX_BEGIN = OP_COUNT_, OPX_SPLIT, OPX_END, OPX_HIT, OPX_CAP, OPX_N };   // the submission's start and end, the
-                                                                              // splits, draws PW_REUSE served, captured
+                                                                              // splits, draws MKW_REUSE served, captured
 static uint64_t op_tsc[OPX_N], op_cnt[OPX_N], op_t0, op_ns0;
-static _Thread_local int op_hit;   // the op being walked was a draw PW_REUSE served (OPX_HIT) or captured (OPX_CAP)
+static _Thread_local int op_hit;   // the op being walked was a draw MKW_REUSE served (OPX_HIT) or captured (OPX_CAP)
 static const char *opx_name(int i) {
     return i == OPX_BEGIN ? "(start: mirrors, usnap)" : i == OPX_SPLIT ? "(splits)" : i == OPX_END ? "(end of the walk)"
            : i == OPX_HIT ? "(draws reused)" : i == OPX_CAP ? "(draws captured)" : nvn_op_name((uint32_t)i);
@@ -424,6 +606,8 @@ void vk_exec_op_timing_log(void) {
                       (unsigned long long)op_cnt[ord[i]]);
     if (span) rt_log("perf: replay ops, share of the wall clock (%.1f%% in all):%s", 100.0 * (double)all / (double)span, buf);
     if (span && vk_exec_draw_timing(buf, sizeof buf, us_per_tick)) rt_log("perf: prepare_draw per draw, us:%s", buf);
+    if (span && vk_exec_draw_timing_chunks(buf, sizeof buf, us_per_tick))
+        rt_log("perf: prepare_draw per draw on the chunk threads, us:%s", buf);
     memset(op_tsc, 0, sizeof op_tsc), memset(op_cnt, 0, sizeof op_cnt);
 }
 
@@ -474,7 +658,7 @@ int vk_exec_state_op(VkExec *ex, uint32_t op, const void *a) {
     case OP_RASTER_DISCARD: ex->pipe.raster_discard = ((const p_flag *)a)->value != 0; break;
     case OP_PRIM_RESTART: ex->prim_restart = *(const p_prim_restart *)a; break;
     case OP_COPY_STRIDE: ex->copy_stride = ((const p_copy_stride *)a)->stride; break;
-    case OP_SET_TEX_POOL: ex->tex_pool = ((const p_set_pool *)a)->pool, ex->tex_serial++; break;
+    case OP_SET_TEX_POOL: ex->tex_pool = ((const p_set_pool *)a)->pool, ex->tex_serial++, ex->fs_tex_serial++; break;
     case OP_SET_SAMP_POOL: ex->samp_pool = ((const p_set_pool *)a)->pool; break;
     default: return 0;
     }
@@ -482,18 +666,16 @@ int vk_exec_state_op(VkExec *ex, uint32_t op, const void *a) {
 }
 
 // OP_QUEUE (nvn_qorder.c): the game's queues take turns inside one submission at their event waits, and each goes on
-// with the replay state it had (found in another MKW recompilation: one queue's draws otherwise went on with what
+// with the replay state it had (Hookshot found in another MKW recomp that one queue's draws otherwise went on with what
 // the other had set). A queue first seen in the submission starts from the state the replay is at, as every
 // submission does. The switch ends the pass and puts a full barrier between the two queues' work: the wait it stands
 // for orders the other queue's writes before what follows.
-static VkExecQueues QS;
-
-// PW_QORDER_LOG=N (diagnosis): the first N queue switches, each with what the queue before it ran since its turn
+// MKW_QORDER_LOG=N (diagnosis): the first N queue switches, each with what the queue before it ran since its turn
 // began (draws, dispatches, ops), to tell which stages the queues pass each other.
 static void queue_switch_log(uint64_t id) {
     static int left = -1;
     static uint64_t d0, c0, o0;
-    if (left < 0) left = cfg_get("PW_QORDER_LOG") ? atoi(cfg_get("PW_QORDER_LOG")) : 0;
+    if (left < 0) left = cfg_get("MKW_QORDER_LOG") ? atoi(cfg_get("MKW_QORDER_LOG")) : 0;
     if (!left) return;
     left--;
     if (!QS.cur) o0 = 0;   // (op positions count from the submission's start)
@@ -507,6 +689,13 @@ static void queue_switch_log(uint64_t id) {
 int vk_exec_queue_swap(VkExecQueues *t, VkExec *ex, uint64_t id) {
     if (id == t->cur) return 0;
     int from = -1, to = -1;
+    VkExec keep = *ex;
+    if (id == VK_ST_QUEUE) {   // 3D: back to where the camera's part of the frame began, for the right eye
+        vk_st_right_eye(ex, t);
+        if (t == &QS) vk_tmp_right_eye();   // the replay itself, not the walk that plans its chunks
+        keep.eye = ex->eye, keep.eye_ahead = ex->eye_ahead, keep.hud = ex->hud, keep.st_node = ex->st_node, keep.st_open = ex->st_open;
+        goto loaded;
+    }
     for (int i = 0; i < t->n; i++) {
         if (t->q[i].id == t->cur) from = i;
         if (t->q[i].id == id) to = i;
@@ -515,16 +704,18 @@ int vk_exec_queue_swap(VkExecQueues *t, VkExec *ex, uint64_t id) {
     if (from >= 0) t->q[from].st = *ex;
     t->cur = id;
     if (to < 0) return 1;   // a queue first seen goes on from ex
-    VkExec keep = *ex;
     *ex = t->q[to].st;
+loaded:
     // What belongs to the command buffer being recorded, not to the queue: kept.
+    ex->eye = keep.eye, ex->eye_ahead = keep.eye_ahead, ex->hud = keep.hud, ex->st_node = keep.st_node, ex->st_open = keep.st_open;
     ex->cb = keep.cb, ex->fence = keep.fence, ex->recorded = keep.recorded, ex->in_pass = 0;
     ex->views = keep.views, ex->nviews = keep.nviews, ex->cap_views = keep.cap_views;
     ex->barrier_at = keep.barrier_at, ex->last_dispatch = keep.last_dispatch, ex->clear_run_at = keep.clear_run_at;
     ex->nclr = keep.nclr, memcpy(ex->clr, keep.clr, sizeof ex->clr);
     memcpy(ex->fbl_img, keep.fbl_img, sizeof ex->fbl_img), memcpy(ex->fbl_aspect, keep.fbl_aspect, sizeof ex->fbl_aspect);
     ex->nfbl = keep.nfbl, ex->fbl_mask = keep.fbl_mask, ex->fb_dirty = keep.fb_dirty, ex->fb_fs = NULL;
-    ex->tex_serial = keep.tex_serial + 1, ex->pass_serial = keep.pass_serial + 1;
+    ex->dopt_img = keep.dopt_img, ex->dopt_aspect = keep.dopt_aspect;
+    ex->tex_serial = keep.tex_serial + 1, ex->fs_tex_serial = keep.fs_tex_serial + 1, ex->pass_serial = keep.pass_serial + 1;
     ex->dirty = VK_EXEC_DIRTY_ALL, ex->rt_resolved = 0;
     return 2;
 }
@@ -535,6 +726,7 @@ static void queue_switch(VkExec *ex, uint64_t id) {
     vk_exec_pass_end(ex);
     vk_exec_barrier(ex);
     if (vk_exec_queue_swap(&QS, ex, id) < 2) return;
+    vk_st_eye = ex->eye;
     dc_drop("a queue switch");
     vk_exec_draw_new_cb();
 }
@@ -543,9 +735,13 @@ static void queue_switch(VkExec *ex, uint64_t id) {
 int vk_exec_op(VkExec *ex, const op_hdr *h) {
     const void *a = nvn_op_payload(h);
     x_pos++;
-    int ptm = pt_on > 0 && !ex->in_pass;   // PW_PASS_TIMING: the op's GPU time, outside passes
+    int ptm = pt_on > 0 && vk_pt_op(h->op) && !ex->in_pass;   // MKW_PASS_TIMING: the op's GPU time, outside passes
     if (ptm) vk_pt_mark(ex->cb, 1u << 30 | h->op);
     int drew = 0;
+    if (vk_st_planned()) {   // 3D: what the left eye's walk did may serve both
+        vk_st_note(ex, h->op, a);
+        if (ex->eye == 2 && vk_st_skips(ex, h->op)) return 0;
+    }
     switch (h->op) {
     case OP_SET_RT: set_rt(ex, a); break;
     case OP_CLEAR_COLOR: clear_color(ex, a); break;
@@ -556,13 +752,14 @@ int vk_exec_op(VkExec *ex, const op_hdr *h) {
         vk_crumb_end(ex->cb, VK_CRUMB_OP, crumb);
         break;
     }
-    case OP_DRAW_MESH:   // task/mesh pipelines (VK_EXT_mesh_shader) with PW_MESH=1; else counted, not drawn
+    case OP_DRAW_MESH:   // task/mesh pipelines (VK_EXT_mesh_shader) with MKW_MESH=1; else counted, not drawn
         vk_exec_frame.draws_seen++;
         if (mesh_on()) vk_exec_op_draw(ex, h->op, a);
         else vk_exec_frame.skip[VK_SKIP_MESH]++;
         break;
-    case OP_DRAW: case OP_DRAW_IDX:   // PW_REUSE: from the cache when an earlier submission recorded the same draw
+    case OP_DRAW: case OP_DRAW_IDX:   // MKW_REUSE: from the cache when an earlier submission recorded the same draw
         vk_exec_frame.draws_seen++, drew = 1;
+        if (draw_skip_ceil()) break;
         if (ru_on > 0 && ru_draw(ex, h->op, a)) { op_hit = OPX_HIT; break; }
         if (ru_cap) op_hit = OPX_CAP;
         vk_exec_op_draw(ex, h->op, a);
@@ -576,6 +773,7 @@ int vk_exec_op(VkExec *ex, const op_hdr *h) {
         vk_exec_op_draw(ex, h->op, a);
         break;
     case OP_QUEUE: queue_switch(ex, ((const p_queue *)a)->id); break;
+    case OP_STEREO: vk_st_left_done(ex); break;
     case OP_COPY_B2B: case OP_COPY_B2T: case OP_COPY_T2B: case OP_COPY_T2T: case OP_CLEAR_TEX:
         if (h->op != OP_CLEAR_TEX) vk_exec_frame.copies++;
         if (vk_dump_armed) vk_dump_copy(ex, h->op, a);
@@ -592,20 +790,41 @@ int vk_exec_op(VkExec *ex, const op_hdr *h) {
     return drew;
 }
 
-// PW_OP_DUMP=FILE (diagnosis, with PW_TRACE=draw): per draw or dispatch, a line "submission op-position kind ticks"
-// (kind: the op, or OPX_HIT / OPX_CAP for PW_REUSE), to match draws between two serial replays of one capture.
+// MKW_OP_DUMP=FILE (diagnosis, with MKW_TRACE=draw): per draw or dispatch, a line "submission op-position kind ticks"
+// (kind: the op, or OPX_HIT / OPX_CAP for MKW_REUSE), to match draws between two serial replays of one capture.
 static FILE *op_dump;
 static uint64_t op_sub;   // submissions recorded
+
+// The ops walk hands to vk_exec_op (x_pos at the end of a serial walk), for MKW_PROBE: where in its submission an op is.
+static uint64_t count_ops(const op_hdr *h, int depth) {
+    uint64_t n = 0;
+    for (;;) {
+        if (h->size < sizeof *h || h->op >= OP_COUNT_) return n;
+        const void *a = nvn_op_payload(h);
+        switch (h->op) {
+        case OP_END: return n;
+        case OP_BEGIN: break;
+        case OP_JUMP: h = (const op_hdr *)(uintptr_t)((const p_jump *)a)->target; continue;
+        case OP_CALL:
+            if (depth < CALL_DEPTH) n += count_ops(nvn_op_first(((const p_jump *)a)->target), depth + 1);
+            break;
+        default: n++;
+        }
+        h = (const op_hdr *)((const uint8_t *)h + h->size);
+    }
+}
 
 static void walk(VkExec *ex, const op_hdr *h, int depth) {
     if (op_timing < 0) {
         op_timing = (rt_trace & RT_TRACE_DRAW) != 0;
-        const char *f = cfg_get("PW_OP_DUMP");
-        if (op_timing && f && *f && !(op_dump = fopen(f, "w"))) rt_log("vk_exec: PW_OP_DUMP: cannot write %s", f);
+        const char *f = cfg_get("MKW_OP_DUMP");
+        if (op_timing && f && *f && !(op_dump = fopen(f, "w"))) rt_log("vk_exec: MKW_OP_DUMP: cannot write %s", f);
     }
     for (;;) {
-        if (h->size < sizeof *h || (h->size & 7) || h->op >= OP_COUNT_)
+        if (h->size < sizeof *h || (h->size & 7) || h->op >= OP_COUNT_) {
+            nvn_copy_explain(h);
             rt_fatal("vk: corrupt command record at %p: op %u size %u", (const void *)h, h->op, h->size);
+        }
         const void *a = nvn_op_payload(h);
         uint64_t c0 = op_timing ? plat_cycles() : 0;
         int drew = 0;
@@ -628,7 +847,7 @@ static void walk(VkExec *ex, const op_hdr *h, int depth) {
         }
         // After a draw or dispatch only: asked after every op once past split_n, the part's clock check (maybe_split)
         // took 22 % of the race's wall clock (rt-h5: 1.4 million calls of 0.36 us).
-        if (drew && ++split_draws >= split_n) {
+        if (drew && ++split_draws >= split_need()) {
             uint64_t s0 = op_timing ? plat_cycles() : 0;
             maybe_split(ex);
             if (op_timing) op_tsc[OPX_SPLIT] += plat_cycles() - s0, op_cnt[OPX_SPLIT]++;
@@ -637,7 +856,7 @@ static void walk(VkExec *ex, const op_hdr *h, int depth) {
     }
 }
 
-// ---- PW_REPLAY_PAR chunks (vk_exec_par.c)
+// ---- MKW_REPLAY_PAR chunks (vk_exec_par.c)
 // A chunk records on its thread into ex->cb from the state the light walk handed it (ex is the chunk's own copy). Its
 // command buffer starts with nothing bound, as after a split; its views are its own; feedback layouts and layers cleared
 // ahead do not carry over from the chunk before (each chunk ends with a full barrier, every image back in GENERAL).
@@ -645,24 +864,30 @@ void vk_exec_chunk_begin(VkExec *ex, const VkImage *seen_depth, int nseen) {
     ex->recorded = 0, ex->in_pass = 0, ex->dirty = VK_EXEC_DIRTY_ALL, ex->rt_resolved = 0;
     ex->views = NULL, ex->nviews = ex->cap_views = 0;
     ex->barrier_at = ex->last_dispatch = ex->clear_run_at = -1;
-    ex->nfbl = 0, ex->fbl_mask = 0, ex->fb_dirty = 0, ex->fb_fs = NULL;
+    ex->pend_clr_mask = 0;
+    ex->nfbl = 0, ex->fbl_mask = 0, ex->fb_dirty = 0, ex->fb_fs = NULL, ex->dopt_img = VK_NULL_HANDLE;
     dc_drop("a chunk"), DC.seen = seen_depth, DC.nseen = nseen;
     x_cur = ex;
+    vk_st_eye = ex->eye;
     vk_exec_draw_thread();
     vk_exec_draw_new_cb();
+    vk_exec_sec_chunk(1);
 }
 
 void vk_exec_chunk_end(VkExec *ex) {
+    if (ex->pend_clr_mask) vk_exec_flush_clears(ex);
     vk_exec_pass_end(ex);
+    vk_exec_sec_chunk(0);
     if (ex->recorded) vk_exec_barrier(ex);
     views_release(ex);
     free(ex->views);
     ex->views = NULL, ex->cap_views = 0;
     x_cur = x_here_ex;   // the replay thread goes back to X (vk_exec_record), a chunk thread to none
+    vk_st_eye = x_here_ex ? x_here_ex->eye : 0;
     DC.seen = NULL, DC.nseen = 0, dc_drop("a chunk");
 }
 
-// PW_TRACE=perf: the submissions of one frame in 120, logged at its present: when each began recording after the
+// MKW_TRACE=perf: the submissions of one frame in 120, logged at its present: when each began recording after the
 // previous present, how long it took and how many draws it held. Whether the GPU gets its work late because the game
 // submits the scene at the end of the frame, or because the replay holds it back (rt-s0: the game waits ~20 ms for
 // the previous frame's GPU work).
@@ -687,12 +912,44 @@ void vk_exec_present_note(uint64_t frame) {
     sublog_t0 = kern_now_ns();
 }
 
+// MKW_SUBMIT_DATA=1 (diagnosis, default off): for the submissions over SD_BIG draws, the replay thread's time split
+// into what depends on the data at the submit (the mirror and uniform snapshot at its start and end, the kernel time
+// of the thread: write-watch scans and page protection) and the rest (walking, translating, planning, waiting for the
+// chunks): how much a translation made ahead of the submit would still leave at it. Texture checks are in the
+// chunks line (precheck) and in make_fresh_snap's total (vk_tex_upload.c, vk_exec_sd_fresh_ns).
+#define SD_BIG 1000
+uint64_t vk_exec_sd_fresh_ns;   // make_fresh_snap's time on every thread, while MKW_SUBMIT_DATA is on
+int vk_exec_sd_on = -1;
+static uint64_t sd_n, sd_wall, sd_begin, sd_end, sd_sys, sd_fresh0;
+
+static uint64_t thread_sys_ns(void) {
+#ifdef __linux__
+    struct rusage u;
+    if (!getrusage(RUSAGE_THREAD, &u)) return (uint64_t)u.ru_stime.tv_sec * 1000000000ull + (uint64_t)u.ru_stime.tv_usec * 1000ull;
+#endif
+    return 0;
+}
+
+static void sd_log(void) {
+    double k = 1e6 * (double)sd_n;
+    uint64_t fr = __atomic_load_n(&vk_exec_sd_fresh_ns, __ATOMIC_RELAXED);
+    rt_log("perf: big submissions' replay (MKW_SUBMIT_DATA) over %llu: %.2f ms each on the replay thread; of it at the "
+           "data of the submit: start (mirror, uniform snapshot) %.2f, end (mirror back, snapshot end) %.2f, kernel time "
+           "%.2f; the rest (walk, translation, plan, chunk waits) %.2f; texture checks on all threads %.2f",
+           (unsigned long long)sd_n, (double)sd_wall / k, (double)sd_begin / k, (double)sd_end / k, (double)sd_sys / k,
+           (double)(sd_wall - sd_begin - sd_end - (sd_sys < sd_wall ? sd_sys : 0)) / k, (double)(fr - sd_fresh0) / k);
+    sd_n = sd_wall = sd_begin = sd_end = sd_sys = 0, sd_fresh0 = fr;
+}
+
 int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t fence) {
+    if (vk_exec_sd_on < 0) vk_exec_sd_on = cfg_get("MKW_SUBMIT_DATA") && atoi(cfg_get("MKW_SUBMIT_DATA")) > 0;
+    uint64_t sd_t0 = vk_exec_sd_on ? kern_now_ns() : 0, sd_s0 = vk_exec_sd_on ? thread_sys_ns() : 0, sd_b = 0, sd_e = 0;
     uint64_t sl0 = sublog_on ? kern_now_ns() : 0;
     uint64_t sld = vk_exec_frame.draws_seen;
     VkExec *ex = &X;
     if (!x_ready) state_reset(ex), vk_dump_init(), vk_rtstats_init(), x_ready = 1;
     vk_exec_draw_thread();
+    ph_new_cb();
     ex->cb = cb;
     ex->fence = fence;
     ex->recorded = 0;
@@ -701,10 +958,11 @@ int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t 
     ex->rt_resolved = 0;   // images may have changed since the last command buffer
     ex->nviews = 0;
     ex->barrier_at = ex->last_dispatch = ex->clear_run_at = -1;
+    ex->pend_clr_mask = 0;
     dc_drop("a new submission");   // layers cleared ahead belong to the submission that cleared them
-    ex->nfbl = 0;   // the previous command buffer ended with a full barrier: every image is in GENERAL
+    ex->nfbl = 0, ex->dopt_img = VK_NULL_HANDLE;   // the previous command buffer ended with a full barrier: all in GENERAL
     vk_exec_frame.submits++, op_sub++;
-    split_draws = part_start = 0;
+    split_draws = part_start = 0, part_first = 1;
     part_t0 = kern_now_ns();
     x_cur = x_here_ex = ex;
     x_pos = 0;
@@ -712,34 +970,66 @@ int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t 
     uint64_t b0 = op_timing > 0 ? plat_cycles() : 0;
     if (n && rec_diff_on > 0) rec_diff_begin();
     if (n) ru_submission(ex);
-    if (n) vk_mem_mirror_begin(), vk_usnap_begin(handles, n, fence);
+    if (sd_t0) sd_b = kern_now_ns();
+    const uint64_t *game = handles;   // the game's recordings; with 3D the replay follows more (vk_stereo.c)
+    int ngame = n;
+    handles = vk_st_plan(ex, handles, &n);
+    if (n) vk_mem_mirror_begin(), simtrace("m0", fence, 0, 0), vk_usnap_begin(game, ngame, fence);
+    if (n) simtrace("ub", fence, 0, 0);   // MKW_SIMTRACE: the mirror and uniform snapshot of the submit are made
+    if (sd_t0) sd_b = kern_now_ns() - sd_b;
     if (pt_on < 0) pt_on = vk_pt_on();
     if (pt_on > 0 && n) vk_pt_submit_begin(ex->cb);
     if (op_timing > 0) op_tsc[OPX_BEGIN] += plat_cycles() - b0, op_cnt[OPX_BEGIN]++;
     for (int i = 0; i < n; i++)
         if (!handles[i]) rt_fatal("vk: command handle %d of a submission is null", i);
-    int par = n ? vk_exec_par(ex, handles, n, op_timing > 0 || pt_on > 0) : 0;
+    int spec = n && spec_ceil(n);
+    if (n) spec_all++;
+    if (spec) spec_skipped++, vk_exec_frame.draws_seen += spec_draws[n];
+    int diag = (op_timing > 0 && !par_draw_times()) || pt_on > 0;   // (kept serial)
+    int par = n && !spec ? vk_exec_par(ex, handles, n, diag) : spec ? 2 : 0;   // 2: MKW_SPEC_CEIL, not walked
     if (par == 1) part_start = ex->recorded;   // chunks submitted
     else if (!par)
         for (int i = 0; i < n; i++) walk(ex, nvn_op_first(handles[i]), 0);
     b0 = op_timing > 0 ? plat_cycles() : 0;
+    if (ex->pend_clr_mask) vk_exec_flush_clears(ex);
     vk_exec_pass_end(ex);
+    vk_st_end(ex);   // 3D: the right eye's picture
     x_cur = x_here_ex = NULL;
     if (ex->recorded) vk_exec_barrier(ex);   // later submissions see this one's writes
     if (pt_on > 0 && n) vk_pt_submit_end(ex->cb, fence), ex->recorded++;
+    if (sd_t0) sd_e = kern_now_ns();
     if (n) ex->recorded += vk_mem_mirror_end(ex->cb, fence), vk_usnap_end(fence);   // VRAM mirror bytes the GPU wrote go back to guest memory
+    if (sd_t0) sd_e = kern_now_ns() - sd_e;
     if (n && rec_diff_on > 0) rec_diff_end();
+    vk_mem_count_flush();   // MKW_COUNT_LOCAL: what this thread counted of the submission
     views_release(ex);
     ex->cb = VK_NULL_HANDLE;
     if (op_timing > 0) op_tsc[OPX_END] += plat_cycles() - b0, op_cnt[OPX_END]++;
     if (sl0 && nsublog < SUBLOG_N)
         sublog[nsublog++] = (typeof(sublog[0])){(uint32_t)((sl0 - sublog_t0) / 1000), (uint32_t)((kern_now_ns() - sl0) / 1000),
                                                 (uint32_t)(vk_exec_frame.draws_seen - sld), plat_thread_id()};
+    if (vk_sim_on()) vk_sim_draws((uint32_t)(vk_exec_frame.draws_seen - sld));
+    if (n > 0 && n < SPEC_SLOTS && !spec) spec_draws[n] = (uint32_t)(vk_exec_frame.draws_seen - sld);
+    if (spec_all >= 2400) {
+        rt_log("perf: MKW_SPEC_CEIL: %llu of %llu submissions not walked (only the submit's data work)",
+               (unsigned long long)spec_skipped, (unsigned long long)spec_all);
+        spec_skipped = spec_all = 0;
+    }
+    if (sd_t0 && vk_exec_frame.draws_seen - sld > SD_BIG) {
+        sd_n++, sd_wall += kern_now_ns() - sd_t0, sd_begin += sd_b, sd_end += sd_e, sd_sys += thread_sys_ns() - sd_s0;
+        if (sd_n == 240) sd_log();
+    }
+    if (n && seqwatch_probe()) {
+        uint64_t ops = 0;
+        for (int i = 0; i < n; i++) ops += count_ops(nvn_op_first(handles[i]), 0);
+        rt_log("vk: probe replayed fence %llu: %llu ops, %llu parts so far", (unsigned long long)fence,
+               (unsigned long long)ops, (unsigned long long)n_parts);
+    }
     if (n) n_subs++;
     if ((rt_trace & RT_TRACE_PERF) && n_subs >= 240 && dc_mode > 0) {
         uint64_t rd, sk, ah, bl;
         vk_exec_dc_stats(&rd, &sk, &ah, &bl);
-        rt_log("perf: layered depth clears (PW_DEPTH_CLEAR_ALL): %llu clears of every layer, %llu skipped, %llu "
+        rt_log("perf: layered depth clears (MKW_DEPTH_CLEAR_ALL): %llu clears of every layer, %llu skipped, %llu "
                "samplings of a layer cleared ahead, %llu layer by layer in a chunk", (unsigned long long)ah,
                (unsigned long long)sk, (unsigned long long)rd, (unsigned long long)bl);
     }

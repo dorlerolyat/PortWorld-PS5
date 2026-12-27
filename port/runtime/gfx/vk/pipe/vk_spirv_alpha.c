@@ -8,10 +8,10 @@
 
 // NVN's alpha test (nvnColorStateSetAlphaTest, nvnCommandBufferSetAlphaRef): a fragment whose colour output 0 alpha
 // fails `alpha FUNC ref` is discarded. The countdown's numbers enter with blending off and the alpha test on; without
-// it their transparent texels (white, alpha 0) drew a white square (sq5, 06/11/2026). As other translators do (idea
-// only), the test goes before every OpReturn of the
+// it their transparent texels (white, alpha 0) drew a white square (sq5, 06/11/2026). As eden-nx2 does (idea only,
+// GPL: shader_recompiler/backend/spirv/emit_spirv_special.cpp AlphaTest), the test goes before every OpReturn of the
 // entry point. func is baked in (GKey.alpha_func); ref is read from the first float of the support buffer (set 0
-// binding 0, the SupportBuffer.FragmentAlphaTest slot, filled per draw by support_fill). With ref baked in too,
+// binding 0, Ryujinx's SupportBuffer.FragmentAlphaTest slot, filled per draw by support_fill). With ref baked in too,
 // every fade step (0.1 ... 0.9) was a pipeline of its own that no prewarm could know (17/11/2026: the 5 draws a
 // qrace replay still found libraries missing for). func: VkCompareOp. NULL when the module has no float vec4 Output at
 // Location 0 or another layout.

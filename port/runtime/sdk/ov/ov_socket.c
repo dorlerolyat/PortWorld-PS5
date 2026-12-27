@@ -5,24 +5,25 @@
 // What differs between the console and the host, and what each side uses:
 // - sockaddr: the console's is FreeBSD's (sin_len, then a one-byte family); the host's has a two-byte family.
 // - Option levels and names, message flags and the type's creation flags are FreeBSD's (SOL_SOCKET 0xffff, SO_BROADCAST
-//   0x20, MSG_DONTWAIT 0x80, SOCK_NONBLOCK as 2 << 28). Values from the
-//   console's BSD socket types (MIT).
-// - errno is Linux's: the game compares GetLastErrno with 11 for EAGAIN (main+0x14c562c), a Linux
-//   errno; on Linux the host's errno goes through as is, on Windows WSA errors are mapped to it.
+//   0x20, MSG_DONTWAIT 0x80, SOCK_NONBLOCK as 2 << 28). Values from Ryujinx (MIT) @ 4d5a19d,
+//   src/Ryujinx.HLE/HOS/Services/Sockets/Bsd/Types: BsdSocketOption.cs, BsdSocketFlags.cs, BsdSocketCreationFlags.cs,
+//   EventFdFlags.cs, BsdSockAddr.cs, PollEventTypeMask.cs.
+// - errno is Linux's: the game compares GetLastErrno with 11 for EAGAIN (main+0x14c562c) and Ryujinx answers with its
+//   LinuxError; on Linux the host's errno goes through as is, on Windows WSA errors are mapped to it.
 // - poll events are the same bits on both (POLLIN 1, POLLOUT 4, POLLERR 8, POLLHUP 0x10, POLLNVAL 0x20).
 //
 // Guest descriptors are indexes into a table of host sockets: Windows' SOCKET does not fit an int, and the game gets the
 // small numbers a console gives. A call that can wait (Poll with a timeout, RecvFrom on a blocking socket) gives its
 // virtual core up meanwhile (kern_core_away), as audio and NVN waits do, so a waiting network thread holds no core.
 //
-// PW_LAN on, LAN only: Bind and SendTo refuse any address outside a local network (lan_only), and GetAddrInfo resolves
+// MKW_LAN on, LAN only: Bind and SendTo refuse any address outside a local network (lan_only), and GetAddrInfo resolves
 // nothing, so no datagram can go to a server on the internet.
-// PW_LAN_PEERS: the PCs of a virtual LAN that carries no broadcast (Tailscale, ZeroTier, a VPN), as IPv4 addresses or
+// MKW_LAN_PEERS: the PCs of a virtual LAN that carries no broadcast (Tailscale, ZeroTier, a VPN), as IPv4 addresses or
 // names, separated by commas or spaces. A broadcast of the lobby also goes to each of them (ov_lan_peers), and the LAN
 // address is the one of the route to the first (its 100.x Tailscale address, ov_lanaddr.c), so the others can answer.
-// PW_LAN_IP in 127.0.0.0/8: sockets bound to any address bind to it instead, so two instances on one PC (127.0.0.1
-// and 127.0.0.2, each the other's PW_LAN_PEERS) each get their own port 49152 (tests).
-// PW_LAN off (the default) keeps main's stub, a console whose network is down: every socket call -1, errno ENETDOWN,
+// MKW_LAN_IP in 127.0.0.0/8: sockets bound to any address bind to it instead, so two instances on one PC (127.0.0.1
+// and 127.0.0.2, each the other's MKW_LAN_PEERS) each get their own port 49152 (tests).
+// MKW_LAN off (the default) keeps main's stub, a console whose network is down: every socket call -1, errno ENETDOWN,
 // IsInitialized 1, no WSAStartup, so the online menu takes its no-connection path as before (issue #63).
 //
 // eventfd exists only on Linux; Windows answers ENOSYS. In main only gRPC's wakeup_fd_eventfd.cc (main+0x10208c0, the
@@ -106,7 +107,7 @@ static short ev_host(int g) { return (short)(g & 0x3f); }
 static int ev_guest(int h) { return h & 0x3f; }
 #endif
 
-#define NSOCK 64   // ponytail: fixed table; Pia opens a handful, raise it if PW_LOG shows "no free socket"
+#define NSOCK 64   // ponytail: fixed table; Pia opens a handful, raise it if MKW_LOG shows "no free socket"
 
 typedef struct {
     int used, nonblock, eventfd;
@@ -122,8 +123,8 @@ static _Thread_local int last_errno;   // per host thread: each guest thread is 
 static void fail(int e) { last_errno = e; }
 
 #define B_ENETDOWN 50   // what main's stub answered: the console's BSD errno for a network that is down
-int ov_lan(void) { return cfg_bool("PW_LAN"); }
-// PW_LAN off: the call fails as main's stub did
+int ov_lan(void) { return cfg_bool("MKW_LAN"); }
+// MKW_LAN off: the call fails as main's stub did
 #define LAN_OR_DOWN(c)                                                                                                \
     do {                                                                                                               \
         if (!ov_lan()) {                                                                                               \
@@ -209,9 +210,13 @@ static void addr_out(const struct sockaddr_in *h, uint8_t *b, uint32_t *len) {
 // on the internet (Nintendo's or another), whatever the game asks: any (bind), loopback, the private ranges of RFC 1918,
 // shared address space (RFC 6598, the virtual LANs of Tailscale and the like), link-local, multicast and broadcast. The
 // game's online services stay off in any case (GetAddrInfo resolves nothing, nifm reports no internet).
+// Also 25.0.0.0/8 and 26.0.0.0/8, the virtual LANs of Hamachi and Radmin VPN (#807): both hand their PCs addresses
+// from those blocks with a /8 mask and carry its broadcast. They are not private, but no game server lives in them
+// (allocated to the UK and US defence ministries), so LAN play still reaches no server on the internet.
 int ov_lan_only(uint32_t h) {   // h: the IPv4 address in host order
     return h == 0 || (h >> 24) == 127 || (h >> 24) == 10 || (h >> 20) == 0xac1 || (h >> 16) == 0xc0a8 ||
-           (h >> 22) == (100u << 2 | 1) || (h >> 16) == 0xa9fe || (h >> 28) == 0xe || h == 0xffffffffu;
+           (h >> 22) == (100u << 2 | 1) || (h >> 16) == 0xa9fe || (h >> 28) == 0xe || h == 0xffffffffu ||
+           (h >> 24) == 25 || (h >> 24) == 26;
 }
 static int lan_only(struct in_addr a) { return ov_lan_only(ntohl(a.s_addr)); }
 int ov_lan_local(uint32_t addr) { return ov_lan_only(ntohl(addr)); }
@@ -238,14 +243,14 @@ static int net_startup(void) {
     return 0;
 }
 
-// ---- PW_LAN_PEERS, parsed again when the setting changes (names resolved then, IPv4 only)
+// ---- MKW_LAN_PEERS, parsed again when the setting changes (names resolved then, IPv4 only)
 static PlatMutex peers_lock = PLAT_MUTEX_INIT;
 static char peers_text[512];
 static uint32_t peers[OV_LAN_PEERS_MAX];
 static int npeers = -1;   // -1: not parsed yet
 
 static int peers_get(uint32_t *out, int max) {
-    const char *e = cfg_get("PW_LAN_PEERS");
+    const char *e = cfg_get("MKW_LAN_PEERS");
     if (!e) e = "";
     plat_mutex_lock(&peers_lock);
     if (npeers < 0 || strncmp(e, peers_text, sizeof peers_text)) {
@@ -263,7 +268,7 @@ static int peers_get(uint32_t *out, int max) {
             char ip[INET_ADDRSTRLEN] = "?";
             inet_ntop(AF_INET, &a, ip, sizeof ip);
             if (!a.s_addr || !ov_lan_local(a.s_addr)) {
-                rt_log("lan: PW_LAN_PEERS: %s skipped (%s)", t, a.s_addr ? "not a local network address" : "unknown");
+                rt_log("lan: MKW_LAN_PEERS: %s skipped (%s)", t, a.s_addr ? "not a local network address" : "unknown");
                 continue;
             }
             peers[npeers++] = a.s_addr;
@@ -288,7 +293,7 @@ int ov_lan_peers(uint32_t addr, uint32_t *out, int max) {
 }
 
 uint32_t ov_lan_bind_address(void) {
-    const char *e = cfg_get("PW_LAN_IP");
+    const char *e = cfg_get("MKW_LAN_IP");
     struct in_addr a = {0};
     if (e && *e && inet_pton(AF_INET, e, &a) == 1 && (ntohl(a.s_addr) >> 24) == 127) return a.s_addr;
     return 0;
@@ -446,7 +451,7 @@ static void ov_setsockopt(Cpu *c) {
         ret_x(c, 0);
         return;
     }
-    mem_commit_range((uint64_t)(uintptr_t)v, len);   // the kernel reads these buffers (Windows' lazy commit, memory.c)
+    mem_io_read((uint64_t)(uintptr_t)v, len);   // the kernel reads these buffers: committed, no trapped page (memory.c)
     int r = setsockopt(sl.s, hl, ho, v, (socklen_t)len);
     if (r < 0) fail(host_errno());
     ret_x(c, (uint64_t)(int64_t)r);
@@ -477,17 +482,20 @@ static void ov_recvfrom(Cpu *c) {
     }
     struct sockaddr_in a;
     socklen_t alen = sizeof a;
-    mem_commit_range(arg_x(c, 1), arg_x(c, 2));
+    // the kernel writes the datagram: on a frozen page it fails (EFAULT, WSAEFAULT) instead of faulting into the thaw
+    mem_io_begin(arg_x(c, 1), arg_x(c, 2));
 #ifdef _WIN32
     int n = recvfrom(sl.s, arg_p(c, 1), (int)arg_x(c, 2), hf, (struct sockaddr *)&a, &alen);
 #else
     ssize_t n = recvfrom(sl.s, arg_p(c, 1), (size_t)arg_x(c, 2), hf | MSG_DONTWAIT, (struct sockaddr *)&a, &alen);
 #endif
+    mem_io_end(arg_x(c, 1), arg_x(c, 2));
+    if (n > 0) mem_mark(arg_x(c, 1), (uint64_t)n);   // the game's memory written on the host (MKW_PAGE_MARKS)
+#ifdef __PROSPERO__
+    if (n > 0) ps5_ww_note(arg_x(c, 1), (uint64_t)n);
+#endif
     if (n < 0) fail(host_errno());
     else addr_out(&a, arg_p(c, 4), arg_p(c, 5));
-#ifdef __PROSPERO__
-    if (n > 0) ps5_ww_note(arg_x(c, 1), (uint64_t)n);   // the kernel's write, marked after it (soft write watch)
-#endif
     ret_x(c, (uint64_t)(int64_t)n);
 }
 
@@ -509,8 +517,8 @@ static void ov_sendto(Cpu *c) {
         to = &a;
     }
     // ponytail: a datagram send does not wait on a LAN, so MSG_DONTWAIT changes nothing here
-    mem_commit_range(arg_x(c, 1), arg_x(c, 2));
-    // A broadcast of the LAN lobby: also, one datagram each, to the PCs of PW_LAN_PEERS (a virtual LAN such as
+    mem_io_read(arg_x(c, 1), arg_x(c, 2));   // the kernel reads the datagram (memory.c)
+    // A broadcast of the LAN lobby: also, one datagram each, to the PCs of MKW_LAN_PEERS (a virtual LAN such as
     // Tailscale carries no broadcast). Sent: the broadcast's own result may then be a failure, the lobby is reached.
     uint32_t fan[OV_LAN_PEERS_MAX];
     int nfan = to ? ov_lan_peers(to->sin_addr.s_addr, fan, OV_LAN_PEERS_MAX) : 0, fanned = 0;
@@ -588,7 +596,7 @@ static void ov_poll(Cpu *c) {
 static void ov_eventfd(Cpu *c) {
     LAN_OR_DOWN(c);
 #if defined(_WIN32) || defined(__PROSPERO__)
-    // ponytail: no eventfd on Windows (nor on the PS5); only gRPC (online) calls it, see the top. A loopback socket pair if Pia ever does
+    // ponytail: no eventfd on Windows or PS5; only gRPC (online) calls it, see the top.
     fail(G_ENOSYS);
     ret_x(c, (uint64_t)-1);
 #else
@@ -610,9 +618,10 @@ static void ov_eventfd_read(Cpu *c) {
     int ok = !slot_get((int)arg_x(c, 0), &sl), r = -1;
 #ifndef _WIN32
     if (ok && (sl.nonblock || wait_readable(sl.s, -1))) {
-        mem_commit_range(arg_x(c, 1), 8);   // the kernel writes it
+        mem_io_begin(arg_x(c, 1), 8);   // the kernel writes the counter: a frozen page would fail it (EFAULT)
         r = read(sl.s, arg_p(c, 1), 8) == 8 ? 0 : -1;
         if (r < 0) fail(errno);
+        mem_io_end(arg_x(c, 1), 8);
     }
 #else
     if (ok) fail(G_ENOSYS);

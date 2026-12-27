@@ -1,8 +1,8 @@
 // mkw --replay DIR [--out DIR] [--tag NAME]: a capture (cap.h) through the Vulkan back end, without the game. The guest
 // memory goes back to its addresses, the back end gets its pools, mappings and slots again, then every recorded call in
 // order; each present is read back and written as <out>/<tag>-f<present>.png. Synchronous replay and pipelines built
-// at the draw (PW_REPLAY_ASYNC=0, PW_PIPE_SYNC=1 unless set) so two replays of one capture differ only in what they
-// were asked to change: PW_REPLAY_PAR=1 against 0 compares the chunked recording with the serial one.
+// at the draw (MKW_REPLAY_ASYNC=0, MKW_PIPE_SYNC=1 unless set) so two replays of one capture differ only in what they
+// were asked to change: MKW_REPLAY_PAR=1 against 0 compares the chunked recording with the serial one.
 // The summary line: submits, their replay time (recording and submit on this thread), validation errors.
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,6 +17,7 @@
 #include "vk_rec.h"
 #include "vk_exec.h"
 #include "vk_reuse.h"
+#include "vk_stereo.h"
 
 // One tex_t copy per serial, as the front end's pins (nvn_api_cmd.c cmd_tex_pin): the payloads of a run keep pointing
 // at the same copy.
@@ -80,6 +81,33 @@ static void save_png(const GfxBackend *b, const tex_t *t, const char *path) {
     free(px);
 }
 
+// The pools the replay made (CAP_POOL_INIT, less CAP_POOL_FINI): a MapVirtual request naming another one unmaps its
+// pages. Captures recorded before the recorder dropped such requests (cap_record.c w_pool_fini) kept MapVirtual
+// requests naming physical pools the game had freed, and the replay stopped at "cap: MapVirtual refused" (bridge58,
+// 1.8.0, the third race of a Grand Prix).
+static uintptr_t *live_pools;
+static int nlive, cap_live;
+static int64_t n_dead_maps;
+
+static void live_add(uintptr_t p) {
+    if (nlive == cap_live) {
+        cap_live = cap_live ? cap_live * 2 : 256;
+        if (!(live_pools = realloc(live_pools, sizeof *live_pools * (size_t)cap_live))) rt_fatal("cap: out of memory");
+    }
+    live_pools[nlive++] = p;
+}
+
+static void live_del(uintptr_t p) {
+    for (int i = 0; i < nlive; i++)
+        if (live_pools[i] == p) { live_pools[i] = live_pools[--nlive]; return; }
+}
+
+static int live_has(uintptr_t p) {
+    for (int i = 0; i < nlive; i++)
+        if (live_pools[i] == p) return 1;
+    return 0;
+}
+
 static int usage(void) {
     fprintf(stderr, "usage: mkw --replay DIR [--out DIR] [--tag NAME]\n");
     return 2;
@@ -91,27 +119,28 @@ static void env_default(const char *name, const char *value) {
 
 int cap_replay_main(int argc, char **argv) {
     if (argc < 1) return usage();
+    vk_tex_prefetch_replay();
     const char *dir = argv[0], *outdir = NULL, *tag = NULL;
     for (int i = 1; i < argc; i++) {
         if (i + 1 < argc && !strcmp(argv[i], "--out")) outdir = argv[++i];
         else if (i + 1 < argc && !strcmp(argv[i], "--tag")) tag = argv[++i];
         else return usage();
     }
-    // PW_REPLAY_PREWARM=1 (diagnosis): the boot's prewarm first (pipeline-pairs.bin, pipeline-keys.bin), to count
+    // MKW_REPLAY_PREWARM=1 (diagnosis): the boot's prewarm first (pipeline-pairs.bin, pipeline-keys.bin), to count
     // the draws that still find shader libraries missing (the "gpl:" line at the end). The prewarm only runs with the
-    // background builds, so it makes PW_PIPE_SYNC default to 0: with 1 it was skipped without a word (pw1, 18/11/2026).
-    const char *pw = getenv("PW_REPLAY_PREWARM");
+    // background builds, so it makes MKW_PIPE_SYNC default to 0: with 1 it was skipped without a word (pw1, 18/11/2026).
+    const char *pw = getenv("MKW_REPLAY_PREWARM");
     int prewarm = pw && strcmp(pw, "0");
-    env_default("PW_REPLAY_ASYNC", "0");
-    env_default("PW_PIPE_SYNC", prewarm ? "0" : "1");
-    env_default("PW_REPLAY_PAR_WARM", "0");   // chunks from the first submission (vk_exec_par.c)
-    env_default("PW_BACKGROUND_WINDOW", "hidden");   // a replay shows no window: its images are read back
-    vk_pipeline_async_enable();   // PW_PIPE_SYNC=0: background builds and the draws' waits, as in the game
+    env_default("MKW_REPLAY_ASYNC", "0");
+    env_default("MKW_PIPE_SYNC", prewarm ? "0" : "1");
+    env_default("MKW_REPLAY_PAR_WARM", "0");   // chunks from the first submission (vk_exec_par.c)
+    env_default("MKW_BACKGROUND_WINDOW", "hidden");   // a replay shows no window: its images are read back
+    vk_pipeline_async_enable();   // MKW_PIPE_SYNC=0: background builds and the draws' waits, as in the game
     if (prewarm) {
-        if (strcmp(getenv("PW_PIPE_SYNC"), "0")) rt_log("cap: PW_REPLAY_PREWARM needs PW_PIPE_SYNC=0: no prewarm");
+        if (strcmp(getenv("MKW_PIPE_SYNC"), "0")) rt_log("cap: MKW_REPLAY_PREWARM needs MKW_PIPE_SYNC=0: no prewarm");
         else vk_pipeline_prewarm();
     }
-    const char *par = getenv("PW_REPLAY_PAR");
+    const char *par = getenv("MKW_REPLAY_PAR");
     if (!tag) tag = par && strcmp(par, "0") ? "par" : "serial";
     char path[1024], out_default[1024];
     snprintf(path, sizeof path, "%s/capture.zst", dir);
@@ -127,9 +156,18 @@ int cap_replay_main(int argc, char **argv) {
     cap_in_read(in, &m, sizeof m);
     const RtGuestLayout *L = mem_layout();
     if (m.magic != CAP_MAGIC || m.version != CAP_VERSION) rt_fatal("cap: %s is not a version %u capture", path, CAP_VERSION);
-    if (m.heap_base != L->heap.base || m.alias_base != L->alias.base || m.stack_base != L->stack.base)
-        rt_fatal("cap: guest layout differs from the capture's (heap %#llx here, %#llx there)",
-                 (unsigned long long)L->heap.base, (unsigned long long)m.heap_base);
+    if (m.heap_base != L->heap.base || m.alias_base != L->alias.base || m.stack_base != L->stack.base) {
+        // The low block and alias region are searched at the boot, so another process can land them elsewhere
+        // (storm2, 30/11/2026, Windows: a game run's capture against a fresh replay run, every retry): start over
+        // asking for the capture's bases (MKW_MEM_AT) before giving up.
+        rt_log("cap: guest layout differs from the capture's (heap %#llx here, %#llx there; alias %#llx/%#llx): "
+               "starting over with the capture's bases",
+               (unsigned long long)L->heap.base, (unsigned long long)m.heap_base,
+               (unsigned long long)L->alias.base, (unsigned long long)m.alias_base);
+        if (!mem_relayout_reexec(m.heap_base, m.alias_base))
+            rt_fatal("cap: guest layout differs from the capture's (heap %#llx here, %#llx there)",
+                     (unsigned long long)L->heap.base, (unsigned long long)m.heap_base);
+    }
     // DeviceSetDepthMode runs once at the boot: without it a z = -w full-screen quad (the final upscale) is clipped
     // and the frame is black (the title and race captures, 07/11/2026).
     nvn_depth_minus_w_set((int)m.depth_minus_w);
@@ -159,6 +197,12 @@ int cap_replay_main(int argc, char **argv) {
         switch (h.type) {
         case CAP_MEM: {
             uint64_t a[2];
+            // MKW_CAP_SYNC=1 (to compare pictures bit for bit): the GPU has done the submissions before their memory
+            // changes. The game waits for its fences there; a slower frame, as with 3D, read some of the next one's.
+            static int sync = -1;
+            static uint64_t synced;
+            if (sync < 0) sync = cfg_get("MKW_CAP_SYNC") && atoi(cfg_get("MKW_CAP_SYNC"));
+            if (sync && synced != submits) synced = submits, b->finish();
             cap_in_read(in, a, sizeof a);
             cap_in_read(in, buf, a[1]);
             cap_mem_restore(buf, a[0], a[1]);
@@ -183,8 +227,9 @@ int cap_replay_main(int argc, char **argv) {
                 uint64_t lo = (uintptr_t)p->mem & ~0xfffull, hi = ((uintptr_t)p->mem + p->size + 0xfff) & ~0xfffull;
                 if (!nvn_gpu_only((uintptr_t)p->mem) && p->size) cap_mem_commit(lo, hi - lo);
                 if (!b->pool_init((pool_t *)(uintptr_t)a)) rt_fatal("cap: pool_init of %#llx refused", (unsigned long long)a);
+                live_add((uintptr_t)a);
             }
-            if (h.type == CAP_POOL_FINI) b->pool_fini((pool_t *)(uintptr_t)a);
+            if (h.type == CAP_POOL_FINI) b->pool_fini((pool_t *)(uintptr_t)a), live_del((uintptr_t)a);
             if (h.type == CAP_PROGREL) b->program_release((const prog_t *)(uintptr_t)a);
             break;
         }
@@ -192,6 +237,15 @@ int cap_replay_main(int argc, char **argv) {
             uint64_t a[2];
             cap_in_read(in, a, sizeof a);
             cap_in_read(in, buf, a[1] * 0x28);
+            for (uint64_t k = 0; k < a[1]; k++) {
+                nvn_mapping_t *r = (nvn_mapping_t *)(void *)(buf + k * sizeof *r);
+                if (r->physical_pool && !live_has((uintptr_t)r->physical_pool)) {
+                    if (!n_dead_maps++)
+                        rt_log("cap: MapVirtual requests naming a pool the capture never made unmap their pages (first: "
+                               "%p; a capture recorded before cap_record.c dropped them)", (const void *)r->physical_pool);
+                    r->physical_pool = NULL;
+                }
+            }
             if (!b->pool_map_virtual((pool_t *)(uintptr_t)a[0], (int)a[1], buf)) rt_fatal("cap: MapVirtual refused");
             break;
         }
@@ -221,10 +275,10 @@ int cap_replay_main(int argc, char **argv) {
             cap_in_read(in, &n, sizeof n);
             uint64_t *hs = calloc((size_t)n + 1, sizeof *hs);
             if (!hs) rt_fatal("cap: out of memory");
-            // PW_CAP_SUBLIST=1 (a measurement): each submission's recordings with their size and a hash of their bytes
+            // MKW_CAP_SUBLIST=1 (a measurement): each submission's recordings with their size and a hash of their bytes
             // before the texture pointers are patched in, so the same recording handed again in a later frame shows.
             static int sublist = -1;
-            if (sublist < 0) sublist = cfg_get("PW_CAP_SUBLIST") && atoi(cfg_get("PW_CAP_SUBLIST"));
+            if (sublist < 0) sublist = cfg_get("MKW_CAP_SUBLIST") && atoi(cfg_get("MKW_CAP_SUBLIST"));
             char line[2048];
             int lo = sublist ? snprintf(line, sizeof line, "cap: submit %llu frame %llu: %lld recordings:",
                                         (unsigned long long)submits, (unsigned long long)frame, (long long)n) : 0;
@@ -236,9 +290,9 @@ int cap_replay_main(int argc, char **argv) {
                 if (!rec || !offs) rt_fatal("cap: out of memory for a recording");
                 cap_in_read(in, rec, hd[0]);
                 cap_in_read(in, offs, 4 * hd[1]);
-                // PW_CAP_RECS=<dir> (a measurement): recordings over 64 KiB saved there as they are in the capture, to
+                // MKW_CAP_RECS=<dir> (a measurement): recordings over 64 KiB saved there as they are in the capture, to
                 // compare one frame's ops with the next (tools/analisis/nvn/recdiff.py).
-                const char *rd = cfg_get("PW_CAP_RECS");
+                const char *rd = cfg_get("MKW_CAP_RECS");
                 if (rd && hd[0] > (64u << 10)) {
                     char rp[1024];
                     snprintf(rp, sizeof rp, "%s/rec-%llu-%lld.bin", rd, (unsigned long long)submits, (long long)i);
@@ -272,8 +326,8 @@ int cap_replay_main(int argc, char **argv) {
             CapPresent p;
             cap_in_read(in, &p, sizeof p);
             // The frame's submissions replayed, which a recording change shows in frames past the first two (those build
-            // the pipelines the draws need, PW_PIPE_SYNC).
-            // PW_TRACE=perf: the GPU's busy time for the frame too (its timestamps), after waiting for it: what a
+            // the pipelines the draws need, MKW_PIPE_SYNC).
+            // MKW_TRACE=perf: the GPU's busy time for the frame too (its timestamps), after waiting for it: what a
             // recording change costs the GPU, measured without the game (tlab2, 07/11/2026: chunk cuts +5 ms a frame).
             char gs[96] = "";
             if ((rt_trace & RT_TRACE_PERF) && perf_gpu_stats) {
@@ -287,6 +341,7 @@ int cap_replay_main(int argc, char **argv) {
             rt_log("cap: frame %llu: submits %.1f ms (CPU %.1f ms)%s", (unsigned long long)(m.first_frame + presents),
                    (double)(sub_ns - frame_sub0) / 1e6, (double)(sub_cpu - frame_cpu0) / 1e6, gs);
             frame_cpu0 = sub_cpu;
+            vk_tex_timing_frame(m.first_frame + presents);
             // And what holds the GPU memory, with the objects waiting for their submission: the chunked replay peaked at
             // ~12 GB against the serial one (ht1: destroyed objects tied to the value being recorded).
             if (rt_trace & RT_TRACE_PERF) {
@@ -298,7 +353,7 @@ int cap_replay_main(int argc, char **argv) {
                        (unsigned long long)sk, (unsigned long long)bl);
             }
             frame_sub0 = sub_ns;
-            // PW_TRACE=draw: prepare_draw's stages per draw for the frame (as PW_TRACE=perf,draw prints them in a run),
+            // MKW_TRACE=draw: prepare_draw's stages per draw for the frame (as MKW_TRACE=perf,draw prints them in a run),
             // the TSC's rate taken from this frame's span: a recording change measured without the game.
             if (rt_trace & RT_TRACE_DRAW) {
                 static uint64_t tsc0, ns0;
@@ -308,11 +363,11 @@ int cap_replay_main(int argc, char **argv) {
                     rt_log("cap: frame %llu: prepare_draw per draw, us:%s", (unsigned long long)(m.first_frame + presents), tb);
                 tsc0 = tsc, ns0 = ns;
             }
-            vk_exec_op_timing_log();    // PW_TRACE=draw: per frame
-            vk_exec_draw_probe_log();   // PW_DRAW_CACHE_PROBE: per frame
-            vk_exec_draw_cache_log();   // PW_DRAW_CACHE: per frame
-            ru_log();                   // PW_REUSE: per frame
-            rec_stats_log();            // PW_TRACE=perf: the recorder ring's waits, per frame
+            vk_exec_op_timing_log();    // MKW_TRACE=draw: per frame
+            vk_exec_draw_probe_log();   // MKW_DRAW_CACHE_PROBE: per frame
+            vk_exec_draw_cache_log();   // MKW_DRAW_CACHE: per frame
+            ru_log();                   // MKW_REUSE: per frame
+            rec_stats_log();            // MKW_TRACE=perf: the recorder ring's waits, per frame
             const tex_t *t = pin(&p.t);
             b->present(t, p.has_crop ? p.crop : NULL, 0);
             presents++;
@@ -323,6 +378,8 @@ int cap_replay_main(int argc, char **argv) {
                      (unsigned long long)(m.first_frame + presents - 1));
             save_png(b, t, png);
             rt_log("cap: present %llu -> %s", (unsigned long long)(m.first_frame + presents - 1), png);
+            snprintf(png + strlen(png) - 4, 8, "-3d.png");   // both eyes' pictures (MKW_STEREO), left and right
+            if (vk_st_save_png(t, png)) rt_log("cap: present %llu, both eyes -> %s", (unsigned long long)(m.first_frame + presents - 1), png);
             break;
         }
         case CAP_WTEX: {
@@ -341,7 +398,7 @@ int cap_replay_main(int argc, char **argv) {
             if (!vk_texture_decoded_copy(&w.t, (VkFormat)w.format, w.level, w.layer, w.nlayers, buf, w.bytes, 1) &&
                 !wimg_skipped++)
                 rt_log("cap: a decoded ASTC image of the capture (%ux%u, VkFormat %u) has another format or size "
-                       "here (another PW_ASTC_* setting or GPU): left as its storage decodes", w.t.d.width,
+                       "here (another MKW_ASTC_* setting or GPU): left as its storage decodes", w.t.d.width,
                        w.t.d.height, w.format);
             break;
         }
@@ -377,11 +434,11 @@ int cap_replay_main(int argc, char **argv) {
     }
     cap_in_close(in);
     b->finish();
-    vk_pt_flush(frame, presents);   // PW_PASS_TIMING: the GPU time of the replayed frames
-    vk_mem_replay_log(presents);    // mirror and shadow traffic per presented frame (PW_MEMORY=mirror)
+    vk_pt_flush(frame, presents);   // MKW_PASS_TIMING: the GPU time of the replayed frames
+    vk_mem_replay_log(presents);    // mirror and shadow traffic per presented frame (MKW_MEMORY=mirror)
     long errors = vk_validation_errors_total();
     vk_exec_par_log();   // how many submissions went in chunks: a replay that never chunks compares serial with serial
-    if (getenv("PW_REPLAY_PREWARM") && strcmp(getenv("PW_REPLAY_PREWARM"), "0")) vk_pipeline_save();   // its "gpl:" line
+    if (getenv("MKW_REPLAY_PREWARM") && strcmp(getenv("MKW_REPLAY_PREWARM"), "0")) vk_pipeline_save();   // its "gpl:" line
     static const char *const names[] = {"", "meta", "mem", "zero", "pool init", "pool fini", "mapv", "texreg", "sampreg",
                                         "texrel", "progrel", "submit", "present", "wtex", "gwritten", "finish", "frame",
                                         "end", "gpumem", "sparse", "wimg"};
@@ -392,9 +449,11 @@ int cap_replay_main(int argc, char **argv) {
                           (unsigned long long)type_n[t]);
     printf("replay: %s: time by record:%s\n", tag, times);
     vk_usnap_summary();   // the uniform snapshot's per-submission costs, which a run logs every 3600 submissions
-    {   // PW_LOCK_PROF=1: the lock waits of the whole replay (a run logs them every 1200 submissions, vk_sync.c)
+    vk_tex_dup_log();     // MKW_TEX_DUP: the replay ends without shutting the device down
+    vk_tex_mip_log();     // MKW_TEX_MIP_CENSUS: the same
+    {   // MKW_LOCK_PROF=1: the lock waits of the whole replay (a run logs them every 1200 submissions, vk_sync.c)
         char lb[1024];
-        if (plat_lock_report(0, lb, sizeof lb)) printf("replay: %s: lock waits (PW_LOCK_PROF):%s\n", tag, lb);
+        if (plat_lock_report(0, lb, sizeof lb)) printf("replay: %s: lock waits (MKW_LOCK_PROF):%s\n", tag, lb);
     }
     printf("replay: %s: state %.1f s (%.0f MiB of memory), %llu submits replayed in %.1f ms, %llu presents, "
            "%ld validation errors, total %.1f s\n",

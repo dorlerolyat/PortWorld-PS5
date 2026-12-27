@@ -2,7 +2,7 @@
 
 Graphics stages start with a 0x80-byte SPH (Maxwell layout, kept by Ampere); compute programs are bare code. The code
 ends at the first all-zero word or at data placed after it (tools/shaders/extract.py cuts it). SPH fields follow
-The shader header layout (MIT): word 0 type/version/stage, PS input map words 6..13 (2 bits per attribute
+Ryujinx's ShaderHeader.cs (MIT): word 0 type/version/stage, PS input map words 6..13 (2 bits per attribute
 component), PS output targets word 18 (4 enable bits per render target), sample mask and depth word 19.
 """
 

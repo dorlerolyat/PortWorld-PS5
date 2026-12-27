@@ -1,10 +1,12 @@
-// Copyright (c) 2026 MacNativeGames contributors; Copyright (c) 2026 Peiikai. MIT License.
+// Adapted from MacNativeGames games/totk/runtime/loader.c (lines 456-477) and services.c (lines 219-235) @ b75be8cf
+// (MIT, Copyright (c) 2026 MacNativeGames contributors) and LAS Recomp runtime/main.c (lines 16-35, 141-159) @
+// da35b83 (MIT, Copyright (c) 2026 Peiikai).
 // The boot driver: the guest main thread runs the game's own nn::init::Start
 // with three host callbacks, the second of which runs DT_INIT of main, subsdk0 and sdk; Start then calls nnMain.
 // --boot ends at the first nvnBootstrapLoader call (from main+0xcf3a5c in MKW 1.0.0), after every module's
 // constructor flag read 2; it logs the run statistics and exits 0.
 // With --seconds S the run continues past that call; rt_frame_presented ends it once the world clock passed S.
-#ifdef __PROSPERO__   // (ps5) no message boxes on the console: the log line next to each one carries the message
+#ifdef __PROSPERO__   // (ps5) no message boxes on the console
 #define SDL_ShowSimpleMessageBox(flags, title, msg, window) ((void)(msg), 0)
 #else
 #include <SDL3/SDL_messagebox.h>
@@ -16,12 +18,14 @@
 #include "cfg.h"
 #include "fs.h"
 #include "gfx.h"
+#include "hacks.h"
 #include "nvn_api.h"
 #include "vk.h"
 #include "platform/platform.h"
 #include "plugin.h"
 #include "presence.h"
 #include "version.h"
+#include "vr/vr.h"
 
 #define SYM_INIT_START "_ZN2nn4init5StartEmmPFvvES2_S2_"
 // The first nvnBootstrapLoader call (version.c nvn_ret: 1.0.0 main+0xcf3a5c in the graphics bring-up main+0xcf39b4,
@@ -68,7 +72,7 @@ static void cb_loader_ready(Cpu *c) {
 }
 
 // DT_INIT registers the module with musl (__nnmusl_init_dso) and runs its init_array; the constructor flag reads 2
-// afterwards.
+// afterwards (MacNativeGames loader.c:458-462).
 static void cb_module_inits(Cpu *c) {
     if (plat_cas32(&inits_done, 0, 0)) rt_fatal("boot: module constructors requested twice");
     const RtInitCount *expected_inits = rt_version()->inits;
@@ -134,7 +138,7 @@ void rt_boot_event(const char *what, Cpu *c, const char *detail) {
 
 // ---- --seconds S
 // A PNG with stored (uncompressed) deflate blocks: no compression library, and the shot is only read by tools.
-// rt_write_png (declared in vk.h) is shared with the PW_DUMP frame dump (vk_dump.c).
+// rt_write_png (declared in vk.h) is shared with the MKW_DUMP frame dump (vk_dump.c).
 static uint32_t crc32_update(uint32_t crc, const uint8_t *p, size_t n) {
     static uint32_t table[256];
     if (!table[1])
@@ -184,6 +188,13 @@ void rt_write_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h)
     // A diagnostic picture (ctl shot, dump, replay) to a missing folder only loses that picture, not the run
     // (wi425c, 17/11/2026: a shot into a deleted folder ended a 2-minute run)
     FILE *f = fopen(path, "wb");
+    if (!f) {   // a shot into a folder that does not exist yet (MKW_SEQ_CTL shot build/run/NAME/...): it makes it
+        char dir[1024];
+        snprintf(dir, sizeof dir, "%s", path);
+        char *s = strrchr(dir, '/'), *bs = strrchr(dir, '\\');
+        if (bs > s) s = bs;
+        if (s && s != dir) *s = 0, plat_file_mkdir_p(dir), f = fopen(path, "wb");
+    }
     if (!f) {
         rt_log("png: cannot write %s", path);
         free(z), free(raw);
@@ -248,9 +259,9 @@ static void save_shot(const tex_t *t, const char *path) {
     rt_logf("boot: shot %s (%ux%u)\n", path, w, h);
 }
 
-// PW_SHOTS=lo-hi:step [PW_SHOTS_DIR=dir]: every step-th present in [lo, hi] saved as <dir>/f<n>.png (n the
-// present), box-filtered to 480x270; PW_SHOTS=w<lo>-<hi>:<step> takes them by world-clock seconds instead, the first
-// present at or after each step (full size with PW_SHOTS_FULL=1), for finding short glitches. Pipeline builds stay asynchronous, so the
+// MKW_SHOTS=lo-hi:step [MKW_SHOTS_DIR=dir]: every step-th present in [lo, hi] saved as <dir>/f<n>.png (n the
+// present), box-filtered to 480x270; MKW_SHOTS=w<lo>-<hi>:<step> takes them by world-clock seconds instead, the first
+// present at or after each step (full size with MKW_SHOTS_FULL=1), for finding short glitches. Pipeline builds stay asynchronous, so the
 // pictures show what a player sees.
 static void series_shot(const tex_t *t, uint64_t n) {
     static int parsed;
@@ -258,14 +269,14 @@ static void series_shot(const tex_t *t, uint64_t n) {
     static const char *dir;
     static int full, world;
     if (!parsed) {
-        full = cfg_get("PW_SHOTS_FULL") != NULL;
-        const char *e = cfg_get("PW_SHOTS");
+        full = cfg_get("MKW_SHOTS_FULL") != NULL;
+        const char *e = cfg_get("MKW_SHOTS");
         double wl, wh, ws;
         if (e && e[0] == 'w' && sscanf(e + 1, "%lf-%lf:%lf", &wl, &wh, &ws) == 3 && ws > 0)   // world-clock seconds
             world = 1, lo = (unsigned long long)(wl * 1e6), hi = (unsigned long long)(wh * 1e6),
             step = (unsigned long long)(ws * 1e6), next = lo;
         else if (!e || sscanf(e, "%llu-%llu:%llu", &lo, &hi, &step) != 3 || !step) hi = 0;
-        dir = cfg_get("PW_SHOTS_DIR") ? cfg_get("PW_SHOTS_DIR") : ".";
+        dir = cfg_get("MKW_SHOTS_DIR") ? cfg_get("MKW_SHOTS_DIR") : ".";
         if (hi) plat_file_mkdir_p(dir);
         parsed = 1;
     }
@@ -278,20 +289,10 @@ static void series_shot(const tex_t *t, uint64_t n) {
     }
     int fmt = t->d.format;
     int bgra = fmt == NVN_FORMAT_BGRA8 || fmt == NVN_FORMAT_BGRA8_SRGB;
-    if (!bgra && fmt != NVN_FORMAT_RGBA8 && fmt != NVN_FORMAT_RGBA8_SRGB) {
-        static int said;   // say why there are no pictures (twelfth console run, 2026-11-18: none, and no word of why)
-        if (!said++) rt_logf("boot: PW_SHOTS: presented format %#x is not RGBA8/BGRA8, no pictures\n", fmt);
-        return;
-    }
+    if (!bgra && fmt != NVN_FORMAT_RGBA8 && fmt != NVN_FORMAT_RGBA8_SRGB) return;
     uint32_t w = t->d.width, h = t->d.height, ow = full ? w : 480, oh = full ? h : 270;
-    size_t px_sz = 4ull * w * h, out_sz = 4ull * ow * oh;
-    uint8_t *px = plat_flex_alloc(px_sz), *out = plat_flex_alloc(out_sz);
-    if (!px || !out) {
-        if (out) plat_flex_free(out);
-        if (px) plat_flex_free(px);
-        rt_logf("boot: PW_SHOTS: out of memory for %ux%u frame, skipping shot %llu\n", w, h, (unsigned long long)n);
-        return;
-    }
+    uint8_t *px = malloc(4ull * w * h), *out = malloc(4ull * ow * oh);
+    if (!px || !out) rt_fatal("boot: out of memory for a MKW_SHOTS frame");
     view_t view;
     memset(&view, 0, sizeof view);
     NVNcopyRegion r = {.width = (int)w, .height = (int)h, .depth = 1};
@@ -313,11 +314,11 @@ static void series_shot(const tex_t *t, uint64_t n) {
     char path[PLAT_PATH_MAX];
     snprintf(path, sizeof path, "%s/f%05llu.png", dir, (unsigned long long)n);
     rt_write_png(path, out, ow, oh);
-    plat_flex_free(out);
-    plat_flex_free(px);
+    free(out);
+    free(px);
 }
 
-// PW_CTL "shot PATH" (ctl.c): the next presented frame, full size.
+// MKW_CTL "shot PATH" (ctl.c): the next presented frame, full size.
 static char *shot_req;
 
 void rt_shot_request(const char *path) {
@@ -367,7 +368,7 @@ static void guest_main(Cpu *c) {
 }
 
 static void prewarm_main(void *arg) {
-    plat_thread_background();   // off the frame's fast cores (PW_FAST_CORES)
+    plat_thread_background();   // off the frame's fast cores (MKW_FAST_CORES)
     (void)arg;
     vk_pipeline_prewarm();
     return;
@@ -380,15 +381,37 @@ static void lock_profile(void) {
     snprintf(p, sizeof p, "%s/instance.lock", rt_config()->profile_base);
     if (plat_file_lock(p)) return;   // -1 (cannot open it): played as before, without the guard
     const char *msg = "Mario Kart World is already running from this folder. Close it before starting it again.";
-    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Port World", msg, NULL);
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "mkw-recomp", msg, NULL);
     rt_fatal("boot: %s (%s is held)", msg, p);
+}
+
+// Waits for the boot prewarm thread. If it is still running after a 250 ms grace period (cold cache, driver update,
+// or a warm cache that still takes seconds — measured 1.9-11.8 s warm and 14-22 s cold on RTX 4050 Laptop), opens
+// the window and draws its live progress until it finishes (#1166); starts that finish within 250 ms skip the card.
+#define PREWARM_UI_GRACE_NS 250000000ull   // 250 ms
+#define PREWARM_UI_STEP_NS   50000000ull   // 50 ms (~20 Hz)
+static void wait_prewarm(PlatThread *warm) {
+    const char *gpu = rt_config()->gpu;
+    if (!warm || (gpu && !strcmp(gpu, "null"))) {
+        if (warm) plat_thread_join(warm);
+        else vk_pipeline_prewarm();
+        return;
+    }
+    if (plat_thread_join_ns(warm, PREWARM_UI_GRACE_NS)) return;
+    do {
+        VkPrewarmProgress p;
+        vk_pipeline_prewarm_progress(&p);
+        gfx_window_prewarm((int)p.phase, p.done, p.total);
+    } while (!plat_thread_join_ns(warm, PREWARM_UI_STEP_NS));
 }
 
 void rt_boot(void) {
     lock_profile();
     check_npdm();
     presence_start();   // core/presence: Discord Rich Presence, on a thread of its own
+    power_hold_start();   // power_hold.c: the "performance" power profile on Linux, on a thread of its own
     if (!rt_config()->shot) vk_pipeline_async_enable();   // a --shot image must not depend on build timing
+    vr_open();   // before the prewarm's Vulkan and the resolution's overlay, which both ask it
     // Shaders and pipelines recorded in earlier runs are made ready while the modules load; the guest waits for them.
     PlatThread *warm = plat_thread_new(prewarm_main, NULL, "prewarm");
     plugins_load();   // the enabled mods' native plugins: their overrides by name go in before the loader binds
@@ -396,7 +419,11 @@ void rt_boot(void) {
     rt_patches_init();
     seqwatch_init();
     if (rt_game()->npatch_sets) race_scene_init(rt_game()->patch_page);   // after seqwatch: it reads those slots
+    if (rt_game()->npatch_sets) scene_order_init(rt_game()->patch_page);
+    if (rt_game()->npatch_sets) lod_distance_init(rt_game()->patch_page);
+    keep_players_init();   // core/hacks/keep_players.c: after race_scene_init, before hostfn_seal
     impcensus_init();
+    fncensus_init();
     cb_addr[0] = hostfn_register("<rtld loader_ready>", cb_loader_ready);
     cb_addr[1] = hostfn_register("<rtld module_inits>", cb_module_inits);
     cb_addr[2] = hostfn_register("<rtld module_finis>", cb_module_finis);
@@ -404,11 +431,14 @@ void rt_boot(void) {
     hostfn_seal();
     plugins_started();
     uint64_t held = plat_now_ms();
-    if (warm) plat_thread_join(warm);
-    else vk_pipeline_prewarm();
+    wait_prewarm(warm);
     held = plat_now_ms() - held;
     rt_log("boot: guest starts %llu ms after process start (%llu ms of it waiting for the prewarm)",
            (unsigned long long)(plat_process_uptime_ns() / 1000000), (unsigned long long)held);
+    // The autosave from here, not from the first present (vk_backend.c): what the prewarm built is saved while the game
+    // loads. A start that ended before its first frame compiled it all again at the next (#1071, RX 6600 on Windows:
+    // 4262 pipelines in 120 s, then a mod's RomFS fatal, with no "cache saved" line).
+    vk_pipeline_autosave();
     gfx_window_early();
     rt_guest_start_ns = kern_now_ns();
     kern_run_on_guest_main(guest_main);

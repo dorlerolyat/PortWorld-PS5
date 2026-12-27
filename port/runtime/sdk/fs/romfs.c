@@ -1,15 +1,17 @@
-// Copyright (c) 2026 MacNativeGames contributors. MIT License.
+// Adapted from MacNativeGames games/totk/runtime/romfs.c @ b75be8cf (MIT, Copyright (c) 2026 MacNativeGames
+// contributors).
 // Read-only game RomFS: the dump's loose romfs/ directory (rt_config()->romfs), walked at fs_init into an in-memory
 // index of paths and sizes; each file is opened by its host path when the game opens it. Or, when rt_config()->romfs
 // is a packed dump (pack.h: .nup or .nx), the index comes from its table of contents: a .nup raw file is read in place at
 // its offset in the package (one shared handle), a .nup zstd file is decompressed whole into memory when the game opens
 // it (one frame per file: no way to start in the middle), a .nx file is read at any offset through its blocks. Reads are
-// positional (platform.h plat_file_pread), so threads read in parallel without a file-pointer lock.
+// positional (platform.h plat_file_pread), so threads read in parallel without a file-pointer lock. totk-pc-recomp's packed
+// romfs.bin (its index, SHA-256 proof and mapping) has no MKW counterpart.
 //
 // Overlays: files listed in a directory's manifest.tsv are served in place of the originals. Each line names a RomFS
 // path, the overlay's size and SHA-256 and the original's SHA-256 ("-" adds a file the RomFS lacks; it is numbered
-// after the RomFS's own files, file_count + k in path order). The directories, in this order: PW_ROMFS_PATCHES and
-// PW_ROMFS_MODS; unset or "0" = none; then <game dir>/lang/<code>/ for a language the game does not ship
+// after the RomFS's own files, file_count + k in path order). The directories, in this order: MKW_ROMFS_PATCHES and
+// MKW_ROMFS_MODS; unset or "0" = none; then <game dir>/lang/<code>/ for a language the game does not ship
 // (ov_text_language: its texts rebuilt by the setup, tools/i18n/game_texts.py). A missing path, a size or hash mismatch
 // or a changed original stops the start.
 // An overlay file is opened when the game opens it; its identity (volume, file id, size, last write) is kept from the
@@ -25,6 +27,7 @@
 #include "pack.h"
 #include "ov.h"
 #include "romfs_path.h"
+#include "audio_tags.h"
 #include "platform/platform.h"
 #include "sha256.h"
 
@@ -50,6 +53,7 @@ static uint32_t handle_ovl[NH];      // overlay slot + 1 of an open handle, 0 = 
 static PlatFile *handle_file[NH];    // the handle's open file: an overlay's, a loose file's or the shared package
 static uint64_t handle_base[NH];     // where the file starts in handle_file (a package's raw file), else 0
 static uint8_t *handle_mem[NH];      // a .nup zstd file, decompressed at open (handle_file NULL)
+static uint8_t handle_cat[NH];       // audio_tags.h category of the file (music, effects, voices): its reads tag memory
 static Pack *package;                // the RomFS is a packed dump; its rows are package_rows, in index order
 static const PackEntry *package_rows;
 static Overlay *overlays;            // sorted by RomFS index after overlay_init
@@ -71,38 +75,12 @@ static const char *entry_name(Entry e) { return (const char *)index_bytes + stri
 
 static double now_s(void) { return (double)plat_now_ns() / 1e9; }
 
-// (Port World) PW_ROMFS_RACE=1, a diagnostic (off by default; auditar.md 4.3): after a RomFS copy into guest memory,
-// the pages whose soft write-watch mark (set before the copy by mem_thaw -> ps5_ww_prepare) a texture check consumed
-// before the copy ended. A page checked while the copy was writing it may have gone up with old bytes, and nothing marks
-// it again. It only peeks at the marks (reset 0): nothing changes. One log line for each of the first 64 events, then
-// one every 256.
-static void race_check(const char *how, uint64_t a, uint64_t n) {
-    static int on = -1;
-    if (on < 0) on = cfg_get("PW_ROMFS_RACE") && atoi(cfg_get("PW_ROMFS_RACE")) != 0;
-    if (!on || !n) return;
-    uint64_t pg[512], p0 = a / 4096, p1 = (a + n + 4095) / 4096, total = p1 - p0, marked = 0;
-    for (uint64_t at = p0 * 4096; at < p1 * 4096; at += sizeof pg / sizeof *pg * 4096) {
-        uint64_t len = p1 * 4096 - at < sizeof pg / sizeof *pg * 4096 ? p1 * 4096 - at : sizeof pg / sizeof *pg * 4096;
-        uint64_t k = plat_mem_written(at, len, pg, sizeof pg / sizeof *pg, 0);
-        if (k == UINT64_MAX) return;   // no write watch here
-        marked += k;
-    }
-    if (marked >= total) return;
-    static volatile int64_t events, pages;
-    int64_t e = __atomic_add_fetch(&events, 1, __ATOMIC_RELAXED);
-    int64_t p = __atomic_add_fetch(&pages, (int64_t)(total - marked), __ATOMIC_RELAXED);
-    if (e <= 64 || !(e % 256))
-        rt_log("romfs: race: %s %#llx +%#llx: %llu of %llu pages' marks consumed during the copy (%lld events, %lld "
-               "pages so far)", how, (unsigned long long)a, (unsigned long long)n, (unsigned long long)(total - marked),
-               (unsigned long long)total, (long long)e, (long long)p);
-}
-
 // ---- positional reads
 // Bytes read at off (0 at or past the end of the file), -1 on an I/O error.
 static int64_t read_at(PlatFile *f, void *buf, uint32_t n, uint64_t off) {
-    mem_thaw((uintptr_t)buf, n);   // the kernel's write would fail on a frozen page instead of faulting
+    mem_io_begin((uintptr_t)buf, n);   // the kernel's write would fail on a frozen page instead of faulting
     int64_t got = plat_file_pread(f, buf, n, off);
-    if (got > 0) race_check("file", (uintptr_t)buf, (uint64_t)got);
+    mem_io_end((uintptr_t)buf, n);
     if (got == -2)   // a read-only page in the buffer: a frozen region missed its thaw
         rt_log("RomFS: read of %u bytes into %p refused: the buffer is not writable", n, buf);
     return got < 0 ? -1 : got;
@@ -156,7 +134,7 @@ static void sha_row(uint64_t i, char hex[65]) {
         uint8_t d[32];
         sha256(mem, entry(i).size, d);
         hex32(d, hex);
-        plat_flex_free(mem);
+        free(mem);
         return;
     }
     sha_range(f, base, entry(i).size, hex, 0);
@@ -213,7 +191,11 @@ static uint32_t overlay_slot(uint64_t i) {
 }
 
 // ---- overlays
-static void overlay_load(const char *dir) {
+// A mod from the Mods page that does not fit this copy of the game is left out with a log line, and the game starts
+// without it: a mod made for another version names files this RomFS lacks or whose originals differ (#1221, #1141,
+// #1210: a 1.8.0 mod's general_format.Product_180 on a 1.9.0 copy closed the game at start). Our own overlays
+// (resolution, language, MKW_ROMFS_PATCHES) stay fatal: a mismatch there is our bug.
+static void overlay_load_as(const char *dir, int user_mod) {
     char path[2100];
     need(snprintf(path, sizeof path, "%s/manifest.tsv", dir) < (int)sizeof path, "overlay path");
     FILE *m = fopen(path, "rb");
@@ -221,7 +203,7 @@ static void overlay_load(const char *dir) {
         rt_log("RomFS overlay: none (%s)", path);
         return;
     }
-    char line[8192];
+    char line[8192], why[8600];
     size_t first = noverlay;
     uint64_t hashed = 0;
     double t0 = now_s();
@@ -234,31 +216,48 @@ static void overlay_load(const char *dir) {
         need(romfs_path_valid_relative(name), "overlay path");
         uint64_t i = lower(name);
         int known = i < file_count && !strcmp(entry_name(entry(i)), name), add = !strcmp(orig, "-");
-        if (!known && !add)
-            rt_fatal("RomFS overlay: %s/manifest.tsv names %s, which the RomFS lacks; a new file has \"-\" as its "
+        if (!known && !add) {
+            snprintf(why, sizeof why, "RomFS overlay: %s/manifest.tsv names %s, which the RomFS lacks; a new file has "
+                     "\"-\" as its original's SHA-256", dir, name);
+            goto reject;
+        }
+        if (known && add) {
+            snprintf(why, sizeof why, "RomFS overlay: %s/manifest.tsv adds %s, which the RomFS already has; give its "
                      "original's SHA-256", dir, name);
-        if (known && add)
-            rt_fatal("RomFS overlay: %s/manifest.tsv adds %s, which the RomFS already has; give its original's SHA-256",
-                     dir, name);
+            goto reject;
+        }
         Entry e = {0};
         if (known) {
             e = entry(i);
             sha_row(i, hex);
-            if (strcmp(hex, orig)) rt_fatal("RomFS overlay: the original of %s has SHA-256 %s, %s/manifest.tsv says %s",
-                                            name, hex, dir, orig);
+            if (strcmp(hex, orig)) {
+                snprintf(why, sizeof why, "RomFS overlay: the original of %s has SHA-256 %s, %s/manifest.tsv says %s",
+                         name, hex, dir, orig);
+                goto reject;
+            }
         } else {
             i = ADDED;
         }
         char file[8200];
         need(snprintf(file, sizeof file, "%s/%s", dir, name) < (int)sizeof file, "overlay file path");
         PlatFile *f = open_read(file);
-        if (!f) rt_fatal("RomFS overlay: %s missing", file);
+        if (!f) {
+            snprintf(why, sizeof why, "RomFS overlay: %s missing", file);
+            goto reject;
+        }
         Identity id = identity_of(f);
-        if (id.size != size) rt_fatal("RomFS overlay: %s has %llu bytes, its manifest says %llu", file,
-                                      (unsigned long long)id.size, size);
+        if (id.size != size) {
+            plat_file_close(f);
+            snprintf(why, sizeof why, "RomFS overlay: %s has %llu bytes, its manifest says %llu", file,
+                     (unsigned long long)id.size, size);
+            goto reject;
+        }
         sha_range(f, 0, size, hex, 0);
         plat_file_close(f);
-        if (strcmp(hex, sha)) rt_fatal("RomFS overlay: %s has SHA-256 %s, its manifest says %s", file, hex, sha);
+        if (strcmp(hex, sha)) {
+            snprintf(why, sizeof why, "RomFS overlay: %s has SHA-256 %s, its manifest says %s", file, hex, sha);
+            goto reject;
+        }
         hashed += e.size + size;
         if (noverlay == overlay_cap) {
             overlay_cap = overlay_cap ? overlay_cap * 2 : 16;
@@ -276,7 +275,20 @@ static void overlay_load(const char *dir) {
                                       noverlay - first - 16);
     if (noverlay > first) rt_log("RomFS overlay: %s checked, %zu files, %.1f MiB hashed in %.2f s", dir,
                                  noverlay - first, hashed / 1048576.0, now_s() - t0);
+    return;
+reject:
+    fclose(m);
+    if (!user_mod) rt_fatal("%s", why);
+    while (noverlay > first) {
+        noverlay--;
+        free(overlays[noverlay].path);
+        free(overlays[noverlay].name);
+    }
+    rt_log("mods: %s left out, it does not fit this copy of the game (a mod made for another game version?): %s", dir,
+           why);
 }
+
+static void overlay_load(const char *dir) { overlay_load_as(dir, 0); }
 
 static int overlay_order(const void *a, const void *b) {
     uint64_t x = ((const Overlay *)a)->index, y = ((const Overlay *)b)->index;
@@ -355,16 +367,16 @@ int romfs_original_sha(const char *rel, char hex[65]) {
 }
 
 static void overlay_init(void) {
-    // PW_ROMFS_PATCHES (the scripts' build/romfs-res) goes first, as before the mods; else the resolution setting
+    // MKW_ROMFS_PATCHES (the scripts' build/romfs-res) goes first, as before the mods; else the resolution setting
     // writes its own last, over whatever the mods left of its archive (a mod that ships general_format, as Classic
     // GP does, replaced the resolution's copy and the setting did nothing)
-    const char *patches = cfg_get("PW_ROMFS_PATCHES");
+    const char *patches = cfg_get("MKW_ROMFS_PATCHES");
     if (patches && *patches && strcmp(patches, "0")) {
         romfs_resolution_external();
         load_seq++;
         overlay_load(patches);
     }
-    const char *legacy = cfg_get("PW_ROMFS_MODS");
+    const char *legacy = cfg_get("MKW_ROMFS_MODS");
     if (legacy && *legacy && strcmp(legacy, "0")) {
         load_seq++;
         overlay_load(legacy);
@@ -373,7 +385,7 @@ static void overlay_init(void) {
     const char *game = cfg_game_dir();
     char mods[4096], seen[64][64];
     size_t nseen = 0;
-    const char *list = cfg_get("PW_MODS");
+    const char *list = cfg_get("MKW_MODS");
     // a bug report's log says which mods were on (tools/github/classify.py mods_enabled asks for a run without them)
     if (list && *list) rt_log("mods: enabled %s", list);
     if (list && *list) {
@@ -390,13 +402,13 @@ static void overlay_init(void) {
             char dir[PLAT_PATH_MAX * 2 + 16];
             snprintf(dir, sizeof dir, "%s/mods/%s/romfs", game, t);
             load_seq++;
-            overlay_load(dir);
+            overlay_load_as(dir, 1);
         }
     }
     // the Mods page's merge of the enabled mods' shared archives (tools/mod/merge.py); missing when
     // nothing is shared, and then this is a no-op log line like a missing legacy dir. Gated on MODS so a
     // stale .merged from an earlier enablement never applies after the last mod is toggled off.
-    const char *mods_on = cfg_get("PW_MODS");
+    const char *mods_on = cfg_get("MKW_MODS");
     if (mods_on && *mods_on) {
         char merged[PLAT_PATH_MAX * 2 + 16];
         snprintf(merged, sizeof merged, "%s/mods/.merged/romfs", game);
@@ -409,7 +421,9 @@ static void overlay_init(void) {
         load_seq++;
         overlay_load(lang);
     }
-    const char *res = patches && *patches ? NULL : romfs_resolution_overlay();
+    // "0" is no patches directory, as above: the setting writes its own (the runner's MKW_ROMFS_PATCHES=0 for a setup
+    // folder of another version left it without one, 03/12/2026)
+    const char *res = patches && *patches && strcmp(patches, "0") ? NULL : romfs_resolution_overlay();
     if (res) {
         load_seq++;
         overlay_load(res);
@@ -432,7 +446,7 @@ static void overlay_init(void) {
 }
 
 // ---- start
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__PROSPERO__)
 #include <ftw.h>
 #include <sys/stat.h>
 #endif
@@ -454,7 +468,7 @@ static void loose_add(const char *rel, uint64_t size) {
     loose_n++;
 }
 
-#if defined(_WIN32) || defined(__PROSPERO__)   // (ps5) a title's libc has no nftw: the listing walk
+#if defined(_WIN32) || defined(__PROSPERO__)   // (ps5) a title's libc has no nftw: use plat_fs_list walk
 // mingw-w64's nftw stats every file (19-41 s for the 205 780 files); a directory listing already holds each size
 // (plat_fs_list: FindFirstFileExW with large fetches). Links are not entered, as with FTW_PHYS.
 typedef struct { char path[4096]; size_t len, rel; } LooseWalk;   // rel: where the RomFS path starts in path
@@ -462,7 +476,7 @@ typedef struct { char path[4096]; size_t len, rel; } LooseWalk;   // rel: where 
 static int loose_entry(const char *name, int kind, uint64_t size, void *ctx) {
     LooseWalk *w = ctx;
     size_t n = strlen(name), len = w->len;
-    if (len < w->rel && *name == '.') return 1;   // the dump tool's .listing files are not game files
+    if (*name == '.') return 1;   // dot-files are not game files: see loose_visit
     need(len + 1 + n < sizeof w->path, "RomFS path");
     w->path[len] = '/';
     memcpy(w->path + len + 1, name, n + 1);
@@ -491,7 +505,9 @@ static int loose_visit(const char *path, const struct stat *st, int type, struct
     if (type != FTW_F) return 0;
     const char *rel = path + loose_root_len;
     while (*rel == '/') rel++;
-    if (*rel == '.') return 0;   // the dump tool's .listing files are not game files
+    // dot-files at any depth are not game files: the dump tool's .listing files, and the ._ file macOS writes beside
+    // each file it copies to another file system (AppleDouble: the same name and suffix, not the data, #1199)
+    if (*rel == '.' || strstr(rel, "/.")) return 0;
     loose_add(rel, (uint64_t)st->st_size);
     return 0;
 }
@@ -503,7 +519,7 @@ static int loose_order(const void *a, const void *b) {
     return strcmp(((const LooseFile *)a)->name, ((const LooseFile *)b)->name);
 }
 
-// The index (PW_RFS1 layout: header, sorted entries, names), built from a walk of the loose directory.
+// The index (MKW_RFS1 layout: header, sorted entries, names), built from a walk of the loose directory.
 static void load_loose_index(const char *dir) {
     need(snprintf(loose_root, sizeof loose_root, "%s", dir) < (int)sizeof loose_root, "RomFS path");
 #ifndef _WIN32
@@ -522,7 +538,7 @@ static void load_loose_index(const char *dir) {
     index_size = (size_t)strings_offset + strings;
     index_bytes = malloc(index_size);
     need(index_bytes != NULL, "loose index memory");
-    memcpy(index_bytes, "PW_RFS1", 8);
+    memcpy(index_bytes, "MKW_RFS1", 8);
     memcpy(index_bytes + 8, &file_count, 8);
     memcpy(index_bytes + 16, &strings_offset, 8);
     uint32_t at = 0;
@@ -551,7 +567,7 @@ static void load_package_index(const char *path) {
     index_size = (size_t)strings_offset + strings;
     index_bytes = malloc(index_size);
     need(index_bytes != NULL, "package index memory");
-    memcpy(index_bytes, "PW_RFS1", 8);
+    memcpy(index_bytes, "MKW_RFS1", 8);
     memcpy(index_bytes + 8, &file_count, 8);
     memcpy(index_bytes + 16, &strings_offset, 8);
     uint32_t at = 0;
@@ -579,17 +595,10 @@ static PlatFile *row_open(uint64_t i, uint64_t *base, uint8_t **mem) {
         if (e->kind == PACK_READ) return NULL;
         double t0 = now_s();
         *mem = pack_read_whole(package, e);
-        // Out of memory to decompress into (PS5 run 55: 11.7 of 12 GB in use, a 10 MB texture archive): the renderer frees
-        // idle textures and the read is tried again for up to 10 s, as game pages wait for memory, before
-        // the run ends.
-        for (int tries = 0; !*mem && rt_relieve_memory && tries < 50; tries++) {
-            if (!tries) rt_log("RomFS: %s (%.1f MB) did not decompress: freeing memory and trying again", e->name, e->size / 1e6);
-            rt_relieve_memory(2 * e->size + (64ull << 20));
-            plat_sleep_ms(200);
-            *mem = pack_read_whole(package, e);
-            if (*mem) rt_log("RomFS: %s decompressed at try %d", e->name, tries + 2);
-        }
-        if (!*mem) rt_fatal("RomFS: %s in %s does not decompress", e->name, loose_root);
+        if (!*mem && !strcmp(pack_read_error(package), PACK_NO_MEMORY))   // the system's memory, not the copy (#965)
+            rt_fatal("RomFS: %s in %s cannot be read: out of memory (close other programs, or see the log's memory "
+                     "lines)", e->name, loose_root);
+        if (!*mem) rt_fatal("RomFS: %s in %s does not decompress (%s)", e->name, loose_root, pack_read_error(package));
         double ms = (now_s() - t0) * 1e3;
         if (ms >= 20)   // the game's open waits for it (on the thread that opens; #167 review)
             rt_log("RomFS: %s (%.1f MB) decompressed in %.0f ms", e->name, e->size / 1e6, ms);
@@ -608,11 +617,11 @@ uint8_t *romfs_read_whole(const char *rel, uint64_t *size) {
     *size = entry(i).size;
     if (!f && !mem && package) return pack_read_whole(package, &package_rows[i]);   // a .nx row
     if (mem || !f) return mem;
-    mem = plat_flex_alloc(*size ? *size : 1);
+    mem = malloc(*size ? *size : 1);
     for (uint64_t done = 0; mem && done < *size;) {
         uint32_t want = *size - done > READ_CHUNK ? READ_CHUNK : (uint32_t)(*size - done);
         int64_t n = plat_file_pread(f, mem + done, want, base + done);
-        if (n <= 0) plat_flex_free(mem), mem = NULL;
+        if (n <= 0) free(mem), mem = NULL;
         else done += (uint64_t)n;
     }
     if (!package) plat_file_close(f);
@@ -650,7 +659,7 @@ void fs_trace(const char *what, const char *path) {
     static double t0;
     if (!(rt_trace & RT_TRACE_FS)) return;
     if (!t0) t0 = now_s();
-    rt_log("fs %8.3f %s %s", now_s() - t0, what, path ? path : "(null)");
+    rt_log("fs %8.3f t%u %s %s", now_s() - t0, plat_thread_id(), what, path ? path : "(null)");
 }
 
 uint64_t romfs_file_count(void) { return file_count; }
@@ -717,6 +726,9 @@ uint32_t romfs_open(uint64_t *out, const char *path, int mode) {
     if (!p) return FS_R_PATH_NOT_FOUND;
     uint64_t i = file_index(p);
     if (i == UINT64_MAX) return FS_R_PATH_NOT_FOUND;
+    const char *music = romfs_title_music(p);   // MKW_TITLE_MUSIC=random: another theme in the title's place
+    uint64_t mi = music ? file_index(music) : UINT64_MAX;
+    if (mi != UINT64_MAX) i = mi;
     uint32_t ov = overlay_slot(i);
     PlatFile *f = NULL;
     uint64_t base = 0;
@@ -741,6 +753,7 @@ uint32_t romfs_open(uint64_t *out, const char *path, int mode) {
             handle_file[j] = f;
             handle_base[j] = base;
             handle_mem[j] = mem;
+            handle_cat[j] = (uint8_t)audio_cat_of_path(p);
             *out = ROMFS_HANDLE_BASE + j;
             plat_mutex_unlock(&lock);
             return 0;
@@ -766,7 +779,7 @@ static int handle_source(uint64_t h, PlatFile **f, uint64_t *base, uint8_t **mem
     return 1;
 }
 
-uint32_t romfs_read(uint64_t *out, uint64_t h, int64_t offset, void *buffer, uint64_t size) {
+static uint32_t read_bytes(uint64_t *out, uint64_t h, int64_t offset, void *buffer, uint64_t size) {
     PlatFile *f;
     uint64_t fsize, base;
     uint8_t *mem;
@@ -776,16 +789,17 @@ uint32_t romfs_read(uint64_t *out, uint64_t h, int64_t offset, void *buffer, uin
     if (mem) {
         mem_thaw((uintptr_t)buffer, n);
         memcpy(buffer, mem + offset, n);
-        race_check("memory", (uintptr_t)buffer, n);
+        mem_mark((uintptr_t)buffer, n);   // no kernel write here, whose mem_io_end marks (memory_marks.c)
         *out = n;
         return 0;
     }
     if (!f) {   // a .nx row: only the blocks this range touches are read and decoded
         uint64_t i = handles[h - ROMFS_HANDLE_BASE] - 1;
-        mem_thaw((uintptr_t)buffer, n);
-        if (!pack_read_at(package, &package_rows[i], (uint64_t)offset, buffer, n))
+        mem_io_begin((uintptr_t)buffer, n);
+        int ok = pack_read_at(package, &package_rows[i], (uint64_t)offset, buffer, n);
+        mem_io_end((uintptr_t)buffer, n);
+        if (!ok)
             rt_fatal("RomFS: read of %s at %#llx failed (see the log)", package_rows[i].name, (unsigned long long)offset);
-        race_check("package", (uintptr_t)buffer, n);
         *out = n;
         return 0;
     }
@@ -797,6 +811,21 @@ uint32_t romfs_read(uint64_t *out, uint64_t h, int64_t offset, void *buffer, uin
     }
     *out = done;
     return 0;
+}
+
+// The read, and where it landed tagged with the file's sound category (audio_tags.c: music, effects and voices get
+// their own volume); a read of any other file clears the tags it overwrites.
+uint32_t romfs_read(uint64_t *out, uint64_t h, int64_t offset, void *buffer, uint64_t size) {
+    double t = rt_trace & RT_TRACE_FS ? now_s() : 0;
+    uint32_t r = read_bytes(out, h, offset, buffer, size);
+    if (t && !r) {   // which thread read what, and for how long: a load waits its turn or waits for the disk
+        uint64_t i = handles[h - ROMFS_HANDLE_BASE];
+        char what[64];
+        snprintf(what, sizeof what, "read %llu bytes in %.2f ms", (unsigned long long)*out, (now_s() - t) * 1e3);
+        fs_trace(what, i && i <= file_count ? entry_name(entry(i - 1)) : "(added file)");
+    }
+    if (!r && *out) audio_tag_write((uintptr_t)buffer, *out, handle_cat[h - ROMFS_HANDLE_BASE]);
+    return r;
 }
 
 uint32_t romfs_size(int64_t *out, uint64_t h) {
@@ -822,9 +851,10 @@ void romfs_close(uint64_t h) {
     handle_ovl[j] = 0;
     handle_file[j] = NULL;
     handle_mem[j] = NULL;
+    handle_cat[j] = 0;
     plat_mutex_unlock(&lock);
     if (of && !shared) plat_file_close(of);
-    plat_flex_free(mem);
+    free(mem);
 }
 
 uint32_t romfs_entry_type(int *out, const char *path) {

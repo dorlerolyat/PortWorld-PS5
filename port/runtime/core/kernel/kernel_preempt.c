@@ -1,6 +1,5 @@
 // Part of the kernel (kernel.c; split from it 06/11/2026, same sources and licences as its header).
-// Asynchronous preemption of virtual cores (PW_ASYNC_PREEMPT), priority inheritance and preemption disable.
-#include <setjmp.h>
+// Asynchronous preemption of virtual cores (MKW_ASYNC_PREEMPT), priority inheritance and preemption disable.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,38 +8,38 @@
 #include "kernel_int.h"
 #include "platform/platform.h"
 
-// ---- asynchronous preemption (PW_ASYNC_PREEMPT, on unless 0)
-// Copyright (c) 2026 MacNativeGames contributors. MIT License.
-// Horizon gives a core to a strictly better thread the moment that thread is ready.
+// ---- asynchronous preemption (MKW_ASYNC_PREEMPT, on unless 0)
+// Adapted from MacNativeGames games/totk/runtime/threads.c @ 33e8fa8 (8bf0893, PR #488; MIT, Copyright (c) 2026
+// MacNativeGames contributors): Horizon gives a core to a strictly better thread the moment that thread is ready.
 // Here a better waiter only marks the owner, which gives the core up at its next SVC or indirect call; an owner in a
-// stretch of game code with neither keeps it (PW_CORE_DIAG: 0.5-1.1 ms of thread-time per frame, waits to 16 ms and
-// more). With it on, three parts, all of which proved necessary in another game:
+// stretch of game code with neither keeps it (MKW_CORE_DIAG: 0.5-1.1 ms of thread-time per frame, waits to 16 ms and
+// more). With it on, three parts, all of which MacNativeGames found necessary:
 // - The waiter interrupts the owner (plat_intr_stop) when it has waited AP_FIRST_NS, then every
 //   millisecond: if the owner's host rip is in the lifted modules' code (g_gen_lo..g_gen_hi) and its host depth is 0
 //   (not in a host call or SVC, nor in game code a host call made), it holds no host lock, so its rip is moved to
 //   kern_ap_stub, which saves every volatile register, gives the core up like a checkpoint (kern_ap_yield) and jumps
 //   back. Otherwise it is only marked, as before.
 // - Priority inheritance (eff_prio): a thread owning a guest mutex counts at the priority of the best thread blocked on
-//   it, for granting, kicking, preempting and yielding. Without it another game stopped at its first
+//   it, for granting, kicking, preempting and yielding. Without it MacNativeGames' game stopped at its first
 //   "Continue" (a better thread took the core of the low-priority owner of a mutex it then waited for).
 // - Horizon's preemption disable: the SDK's spin locks (1.2.1 sdk f_70051242a8, f_7005124360 and siblings) count
 //   TLR+0x100 (disable_count) while they try or hold the lock, and after clearing it call SVC 0x36 when TLR+0x102
 //   (interrupt_flag) is set. Such an owner is not preempted, at a checkpoint either: interrupt_flag is set and the
-//   switch happens at that SVC. Preempting it anyway hung another game at "Continue" (the lock holder lost its
+//   switch happens at that SVC. Preempting it anyway hung MacNativeGames' game at "Continue" (the lock holder lost its
 //   core to a thread that then spun on that lock).
-// PW_ASYNC_PREEMPT=0 keeps the old scheduling exactly: raw priorities, no interruption, no disable_count; =2 keeps
+// MKW_ASYNC_PREEMPT=0 keeps the old scheduling exactly: raw priorities, no interruption, no disable_count; =2 keeps
 // inheritance and the preemption disable without interrupting owners.
 #define AP_GAP_NS 1000000ull    // and interrupts the same owner at most this often
-int g_ap = -1, g_ap_int;   // g_ap_int: interrupt owners (PW_ASYNC_PREEMPT=2: inheritance and disable only)
+int g_ap = -1, g_ap_int;   // g_ap_int: interrupt owners (MKW_ASYNC_PREEMPT=2: inheritance and disable only)
 static int g_ap_log;              // redirects logged so far (AP_LOG_N)
 #define AP_LOG_N 40
-static uintptr_t g_gen_lo, g_gen_hi;   // host code of the lifted modules: first and last function start
+uintptr_t g_gen_lo, g_gen_hi;   // host code of the lifted modules: first and last function start
 uint64_t g_ap_sent, g_ap_taken, g_ap_host, g_ap_pc, g_ap_deferred, g_ap_fail, g_ap_spin_ok;
 void kern_ap_stub(void);
 
 void ap_init(void) {
     if (g_ap >= 0) return;
-    const char *e = cfg_value("PW_ASYNC_PREEMPT");
+    const char *e = cfg_value("MKW_ASYNC_PREEMPT");
     g_ap = strcmp(e, "0") != 0;
     g_ap_int = g_ap && strcmp(e, "2") != 0;
     if (g_ap) {
@@ -68,7 +67,7 @@ void ap_init(void) {
         }
     }
     rt_log("kernel: asynchronous preemption of virtual cores %s, priority inheritance and preemption disable %s; lifted "
-           "code exe+%#llx-exe+%#llx", g_ap_int ? "on" : "off", g_ap ? "on (PW_ASYNC_PREEMPT=0 turns all off)" : "off",
+           "code exe+%#llx-exe+%#llx", g_ap_int ? "on" : "off", g_ap ? "on (MKW_ASYNC_PREEMPT=0 turns all off)" : "off",
            (unsigned long long)(g_gen_lo ? g_gen_lo - plat_exe_base() : 0),
            (unsigned long long)(g_gen_hi ? g_gen_hi - plat_exe_base() : 0));
 }
@@ -77,6 +76,7 @@ void ap_init(void) {
 // owner is read from the mutex word, so it follows hand-offs). Holding G.
 static int eff_prio(const RtThread *o) {
     int p = o->prio;
+    if (!g_wait_locks) return p;   // fast path: no thread is blocked on a guest mutex
     for (const RtThread *w = g_wait; w; w = w->next)
         if (w->wkind == W_LOCK && w->prio < p && w->waddr &&
             (__atomic_load_n((const uint32_t *)(uintptr_t)w->waddr, __ATOMIC_RELAXED) & ~WAITERS_BIT) == o->handle)
@@ -84,7 +84,7 @@ static int eff_prio(const RtThread *o) {
     return p;
 }
 
-// The priority the virtual cores go by: raw with PW_ASYNC_PREEMPT=0, as before.
+// The priority the virtual cores go by: raw with MKW_ASYNC_PREEMPT=0, as before.
 int prio_of(const RtThread *t) { return g_ap > 0 ? eff_prio(t) : t->prio; }
 
 // TLR+0x100 disable_count, +0x102 interrupt_flag (any thread may read them; the flag is set from outside as the
@@ -100,6 +100,17 @@ int ap_disabled(const RtThread *t) { return g_ap > 0 && ap_tlr(t)[0]; }
 // landing between the two (Wine suspends a thread with a signal on its own stack, Linux interrupts with one) wrote its
 // frame over the slot, and the jump went to garbage (wdist1, 06/11/2026: execute at 0x3A5F9E, one run in two). The
 // ret costs one mispredicted return per preemption. The waiter never writes the owner's stack.
+// The -noavx2 package (x86-64-v2, build.py --cpu noavx2) runs on CPUs with no AVX: there the stub saves XMM0-15 (the
+// same 32-byte slots, half used) and has no vzeroupper, as a ymm or vex instruction would raise #UD.
+#ifdef __AVX__
+#define AP_VMOV "vmovdqa"
+#define AP_REG "%ymm"
+#define AP_VZEROUPPER "    vzeroupper\n"
+#else
+#define AP_VMOV "movdqa"
+#define AP_REG "%xmm"
+#define AP_VZEROUPPER ""
+#endif
 #ifdef _WIN32
 __asm__(".text\n"
         ".globl kern_ap_stub\n"
@@ -132,47 +143,47 @@ __asm__(".text\n"
         ".seh_endprologue\n"
         "    andq $-32, %rsp\n"
         "    subq $576, %rsp\n"   // 0: shadow space, 32: MXCSR saved, 36: MXCSR default, 64: YMM0-15
-        "    vmovdqa %ymm0, 64(%rsp)\n"
-        "    vmovdqa %ymm1, 96(%rsp)\n"
-        "    vmovdqa %ymm2, 128(%rsp)\n"
-        "    vmovdqa %ymm3, 160(%rsp)\n"
-        "    vmovdqa %ymm4, 192(%rsp)\n"
-        "    vmovdqa %ymm5, 224(%rsp)\n"
-        "    vmovdqa %ymm6, 256(%rsp)\n"
-        "    vmovdqa %ymm7, 288(%rsp)\n"
-        "    vmovdqa %ymm8, 320(%rsp)\n"
-        "    vmovdqa %ymm9, 352(%rsp)\n"
-        "    vmovdqa %ymm10, 384(%rsp)\n"
-        "    vmovdqa %ymm11, 416(%rsp)\n"
-        "    vmovdqa %ymm12, 448(%rsp)\n"
-        "    vmovdqa %ymm13, 480(%rsp)\n"
-        "    vmovdqa %ymm14, 512(%rsp)\n"
-        "    vmovdqa %ymm15, 544(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "0, 64(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "1, 96(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "2, 128(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "3, 160(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "4, 192(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "5, 224(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "6, 256(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "7, 288(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "8, 320(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "9, 352(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "10, 384(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "11, 416(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "12, 448(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "13, 480(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "14, 512(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "15, 544(%rsp)\n"
         "    stmxcsr 32(%rsp)\n"
         "    movl $0x1f80, 36(%rsp)\n"
         "    ldmxcsr 36(%rsp)\n"
         "    cld\n"
-        "    vzeroupper\n"
+        AP_VZEROUPPER
         "    call kern_ap_rip\n"
         "    movq %rax, 72(%rbp)\n"   // the return slot: rbp + 8 pushes + pushfq
         "    call kern_ap_yield\n"
         "    ldmxcsr 32(%rsp)\n"
-        "    vmovdqa 64(%rsp), %ymm0\n"
-        "    vmovdqa 96(%rsp), %ymm1\n"
-        "    vmovdqa 128(%rsp), %ymm2\n"
-        "    vmovdqa 160(%rsp), %ymm3\n"
-        "    vmovdqa 192(%rsp), %ymm4\n"
-        "    vmovdqa 224(%rsp), %ymm5\n"
-        "    vmovdqa 256(%rsp), %ymm6\n"
-        "    vmovdqa 288(%rsp), %ymm7\n"
-        "    vmovdqa 320(%rsp), %ymm8\n"
-        "    vmovdqa 352(%rsp), %ymm9\n"
-        "    vmovdqa 384(%rsp), %ymm10\n"
-        "    vmovdqa 416(%rsp), %ymm11\n"
-        "    vmovdqa 448(%rsp), %ymm12\n"
-        "    vmovdqa 480(%rsp), %ymm13\n"
-        "    vmovdqa 512(%rsp), %ymm14\n"
-        "    vmovdqa 544(%rsp), %ymm15\n"
+        "    " AP_VMOV " 64(%rsp), " AP_REG "0\n"
+        "    " AP_VMOV " 96(%rsp), " AP_REG "1\n"
+        "    " AP_VMOV " 128(%rsp), " AP_REG "2\n"
+        "    " AP_VMOV " 160(%rsp), " AP_REG "3\n"
+        "    " AP_VMOV " 192(%rsp), " AP_REG "4\n"
+        "    " AP_VMOV " 224(%rsp), " AP_REG "5\n"
+        "    " AP_VMOV " 256(%rsp), " AP_REG "6\n"
+        "    " AP_VMOV " 288(%rsp), " AP_REG "7\n"
+        "    " AP_VMOV " 320(%rsp), " AP_REG "8\n"
+        "    " AP_VMOV " 352(%rsp), " AP_REG "9\n"
+        "    " AP_VMOV " 384(%rsp), " AP_REG "10\n"
+        "    " AP_VMOV " 416(%rsp), " AP_REG "11\n"
+        "    " AP_VMOV " 448(%rsp), " AP_REG "12\n"
+        "    " AP_VMOV " 480(%rsp), " AP_REG "13\n"
+        "    " AP_VMOV " 512(%rsp), " AP_REG "14\n"
+        "    " AP_VMOV " 544(%rsp), " AP_REG "15\n"
         "    movq %rbp, %rsp\n"
         "    popq %rbp\n"
         "    popq %r11\n"
@@ -298,47 +309,47 @@ __asm__(".text\n"
         "    movq %rsp, %rbp\n"
         "    andq $-32, %rsp\n"
         "    subq $576, %rsp\n"   // 32: MXCSR saved, 36: MXCSR default, 64: YMM0-15
-        "    vmovdqa %ymm0, 64(%rsp)\n"
-        "    vmovdqa %ymm1, 96(%rsp)\n"
-        "    vmovdqa %ymm2, 128(%rsp)\n"
-        "    vmovdqa %ymm3, 160(%rsp)\n"
-        "    vmovdqa %ymm4, 192(%rsp)\n"
-        "    vmovdqa %ymm5, 224(%rsp)\n"
-        "    vmovdqa %ymm6, 256(%rsp)\n"
-        "    vmovdqa %ymm7, 288(%rsp)\n"
-        "    vmovdqa %ymm8, 320(%rsp)\n"
-        "    vmovdqa %ymm9, 352(%rsp)\n"
-        "    vmovdqa %ymm10, 384(%rsp)\n"
-        "    vmovdqa %ymm11, 416(%rsp)\n"
-        "    vmovdqa %ymm12, 448(%rsp)\n"
-        "    vmovdqa %ymm13, 480(%rsp)\n"
-        "    vmovdqa %ymm14, 512(%rsp)\n"
-        "    vmovdqa %ymm15, 544(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "0, 64(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "1, 96(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "2, 128(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "3, 160(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "4, 192(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "5, 224(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "6, 256(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "7, 288(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "8, 320(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "9, 352(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "10, 384(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "11, 416(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "12, 448(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "13, 480(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "14, 512(%rsp)\n"
+        "    " AP_VMOV " " AP_REG "15, 544(%rsp)\n"
         "    stmxcsr 32(%rsp)\n"
         "    movl $0x1f80, 36(%rsp)\n"
         "    ldmxcsr 36(%rsp)\n"
         "    cld\n"
-        "    vzeroupper\n"
+        AP_VZEROUPPER
         "    call kern_ap_rip\n"
         "    movq %rax, 88(%rbp)\n"   // the return slot: rbp + 10 pushes + pushfq
         "    call kern_ap_yield\n"
         "    ldmxcsr 32(%rsp)\n"
-        "    vmovdqa 64(%rsp), %ymm0\n"
-        "    vmovdqa 96(%rsp), %ymm1\n"
-        "    vmovdqa 128(%rsp), %ymm2\n"
-        "    vmovdqa 160(%rsp), %ymm3\n"
-        "    vmovdqa 192(%rsp), %ymm4\n"
-        "    vmovdqa 224(%rsp), %ymm5\n"
-        "    vmovdqa 256(%rsp), %ymm6\n"
-        "    vmovdqa 288(%rsp), %ymm7\n"
-        "    vmovdqa 320(%rsp), %ymm8\n"
-        "    vmovdqa 352(%rsp), %ymm9\n"
-        "    vmovdqa 384(%rsp), %ymm10\n"
-        "    vmovdqa 416(%rsp), %ymm11\n"
-        "    vmovdqa 448(%rsp), %ymm12\n"
-        "    vmovdqa 480(%rsp), %ymm13\n"
-        "    vmovdqa 512(%rsp), %ymm14\n"
-        "    vmovdqa 544(%rsp), %ymm15\n"
+        "    " AP_VMOV " 64(%rsp), " AP_REG "0\n"
+        "    " AP_VMOV " 96(%rsp), " AP_REG "1\n"
+        "    " AP_VMOV " 128(%rsp), " AP_REG "2\n"
+        "    " AP_VMOV " 160(%rsp), " AP_REG "3\n"
+        "    " AP_VMOV " 192(%rsp), " AP_REG "4\n"
+        "    " AP_VMOV " 224(%rsp), " AP_REG "5\n"
+        "    " AP_VMOV " 256(%rsp), " AP_REG "6\n"
+        "    " AP_VMOV " 288(%rsp), " AP_REG "7\n"
+        "    " AP_VMOV " 320(%rsp), " AP_REG "8\n"
+        "    " AP_VMOV " 352(%rsp), " AP_REG "9\n"
+        "    " AP_VMOV " 384(%rsp), " AP_REG "10\n"
+        "    " AP_VMOV " 416(%rsp), " AP_REG "11\n"
+        "    " AP_VMOV " 448(%rsp), " AP_REG "12\n"
+        "    " AP_VMOV " 480(%rsp), " AP_REG "13\n"
+        "    " AP_VMOV " 512(%rsp), " AP_REG "14\n"
+        "    " AP_VMOV " 544(%rsp), " AP_REG "15\n"
         "    movq %rbp, %rsp\n"
         "    popq %rbp\n"
         "    popq %r11\n"
@@ -366,6 +377,7 @@ int ap_try(RtThread *w) {
     volatile uint16_t *tl = ap_tlr(o);
     if (__atomic_load_n(&o->host_depth, __ATOMIC_RELAXED) > 0) {
         g_ap_host++;
+        if (o->cur) hostfn_refused(__atomic_load_n(&o->cur->pc, __ATOMIC_RELAXED));
         return AP_RETRY;
     }
     if (tl[0]) {   // preemption disabled: SVC 0x36 switches

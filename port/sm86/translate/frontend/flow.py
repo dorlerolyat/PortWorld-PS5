@@ -1,9 +1,9 @@
 """Structured control flow for a program's GLSL: if / else and do / while from its BRA instructions, in place of the
 switch on the pc that glsl.translate falls back to.
 
-Why: drivers compile the structured form much faster than a state machine. Another recompilation measured it on
-Maxwell shaders on the same Radeon 660M (RADV compile time of a sample 42.9 -> 14.6 s of CPU), and glslc gains the
-same way. The idea and the cases are theirs (MIT); SM86 needs less of
+Why: drivers compile the structured form much faster than a state machine. SavageWindRecomp measured it on Maxwell
+shaders on the same Radeon 660M (runtime/nvn/maxwell/translate.c structure_flow @ 663cff16, MIT: RADV compile time of
+a sample 42.9 -> 14.6 s of CPU), and glslc gains the same way. The idea and the cases are theirs; SM86 needs less of
 it: BSSY/BSYNC are scheduling hints the translator drops, and EXIT is a GLSL return, valid anywhere in main.
 
 A forward conditional BRA over [n, t) becomes `if (!cond) { [n, t) }`, or if / else when the code before t ends with

@@ -7,8 +7,8 @@
 //                                player's progress, and a wrong click must not lose it)
 //   <folder>/nickname.txt        the player's name, UTF-8; missing: PLAYER_DEFAULT_NAME
 //
-// base is the profile folder of main.c (PW_PROFILE_DIR, profile/ in the selected installation, or --profile).
-// portworld.ini's PW_PLAYER names the player the next start plays: n, or empty for the first one.
+// base is the profile folder of main.c (MKW_PROFILE_DIR, profile/ in the selected installation, or --profile).
+// mkw.ini's MKW_PLAYER names the player the next start plays: n, or empty for the first one.
 #pragma once
 #include <stddef.h>
 
@@ -42,9 +42,17 @@ int player_create(const char *base, const char *name, char *id_out, size_t cap);
 int player_rename(const char *base, const char *id, const char *name);
 // Moves player id's folder into players/deleted/; never the first one. 1 when moved.
 int player_remove(const char *base, const char *id);
-// The folder of the player portworld.ini's PW_PLAYER names; base when it is empty or its folder is missing (a player
-// removed, or a --profile / PW_PROFILE_DIR of a test run without players).
+// The folder of the player mkw.ini's MKW_PLAYER names; base when it is empty or its folder is missing (a player
+// removed, or a --profile / MKW_PROFILE_DIR of a test run without players).
 void player_active_dir(const char *base, char *out, size_t cap);
+
+// The player's own pictures for the start screen, copies of files of theirs in the player's folder: which is "avatar"
+// (the profile picture) or "play" (the Play tile's). 1 and the path in out when that player has one.
+int player_picture(const char *dir, const char *which, char *out, size_t cap);
+// Copies the file src as that picture, or takes it away with src NULL. 0 when src is unreadable, empty, over
+// PLAYER_PICTURE_MAX bytes or the copy cannot be written.
+#define PLAYER_PICTURE_MAX (32u << 20)
+int player_picture_set(const char *dir, const char *which, const char *src);
 
 #ifdef __cplusplus
 }

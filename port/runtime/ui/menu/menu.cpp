@@ -2,11 +2,14 @@
 // end on our device and the menu's pages. Free of any window system (menu.h). ImGui runs on the present path only,
 // under gfx_present.c's present lock; the event functions only queue.
 //
-// The Vulkan set-up (Copyright (c) 2026 Peiikai. MIT License): dynamic rendering into the swapchain image, an internal descriptor pool, vertex buffers rotated over more frames than are in flight.
+// The Vulkan set-up follows LAS Recomp's runtime/nvn/vulkan/imgui_glue.cpp (https://github.com/peiikai/LASRecomp @
+// da35b83a9611d046a9a681aae668d7085954d37f, MIT, Copyright (c) 2026 Peiikai): dynamic rendering into the swapchain
+// image, an internal descriptor pool, vertex buffers rotated over more frames than are in flight.
 //
-// The look (colours, rounding, the tab bar with L / R and Q / E, the window over a dimmed game): Copyright (c) 2026
-// Revivedx and the Savage Wind Recomp contributors. Copyright (c) 2026 Peiikai. MIT License. The pages are rows of
-// option_rows.cpp.
+// The look (colours, rounding, the tab bar with L / R and Q / E, the window over a dimmed game) follows
+// SavageWindRecomp's runtime/ui/menu.mm (https://github.com/Revivedx/SavageWindRecomp @
+// 575ad88e02f9a89a9a885d90039d48af33c982f4, MIT, Copyright (c) 2026 Revivedx and the Savage Wind Recomp contributors,
+// Copyright (c) 2026 Peiikai); the pages are rows of option_rows.cpp.
 #include <atomic>
 #include <math.h>
 #include <stdio.h>
@@ -22,21 +25,22 @@
 #include "ui/menu/menu_notice.h"
 #include "ui/menu/settings_tabs.h"
 #include "ui/menu/option_rows.h"
+#include "ui/menu/perf_lows.h"
 #include "ui/menu/text_entry.h"
+#include "ui/overlay/overlay.h"   // ui/overlay: the native overlay (MKW_UI=native) in the menu's place
 
 extern "C" {
 #include "cfg.h"
 #include "fs.h"
 #include "hacks.h"
 #include "input.h"
+#include "gfx.h"
 #include "input_map.h"
+#include "input_wsys.h"
 #include "perfmon.h"
 #include "platform/platform.h"
 #include "sysinfo.h"
 #include "ui/menu/menu.h"
-
-// Port World's own version, shown in the menu (the release numbering; the git tag goes to the log)
-#define PORTWORLD_VERSION "0.78"   // la de la release (29/11: 0.78, beta); subirla con cada versión publicada
 #include "ui_text.h"
 #include "plugin/plugin.h"
 // host.h and vk.h pull in cpu.h, which is C only: the functions the menu needs from them, as declared there.
@@ -45,12 +49,13 @@ void vk_queue_lock(void);
 void vk_queue_unlock(void);
 extern const char rt_port_version[];
 int rt_game_version(void);
+int vk_tmp_upscale_sizes(uint32_t *w, uint32_t *h, uint32_t *ow, uint32_t *oh, char *preset, int *dflt);   // gfx/vk/exec/vk_temporal.h
 }
 
 // ---- open state, any thread
-extern "C" void gfx_menu_focus(int open);   // gfx/nvn/host/gfx_present.c
-static std::atomic<int> g_open;     // the menu is open
-static std::atomic<int> g_reset;    // opened or closed since the last laid-out frame: drop stale input
+static std::atomic<int> g_open;          // the menu is open
+static std::atomic<int> g_reset;         // opened or closed since the last laid-out frame: drop stale input
+static std::atomic<int> g_prewarm_up;    // boot prewarm progress screen is shown (#1166)
 
 // g_open, the input block and the log line change together under open_lock, so they cannot disagree when the window thread
 // (F1, Esc), the polling thread (combo) and the present path (Continue, B) race.
@@ -64,7 +69,6 @@ static int change_open(int want) {
         g_open.store(open);
         g_reset.store(1);
         input_menu(open);
-        gfx_menu_focus(open);   // the game pauses as when its focus goes (gfx_present.c)
         rt_log("menu: %s", open ? "open" : "closed");
     }
     plat_mutex_unlock(&open_lock);
@@ -75,8 +79,13 @@ static void set_open(int open) { change_open(open); }
 
 static int g_failed_flag();
 extern "C" int menu_is_open(void) { return g_open.load(std::memory_order_relaxed); }
+extern "C" void menu_prewarm_set_active(int active) { g_prewarm_up.store(active != 0, std::memory_order_relaxed); }
 extern "C" void menu_toggle(void) {
-    if (!g_failed_flag() && !text_entry_up()) change_open(-1);   // the number pad is modal, as the applet
+    if (g_prewarm_up.load(std::memory_order_relaxed)) return;
+    if (text_entry_up()) return;   // the number pad is modal, as the applet
+    // opening while a plugin holds the menu (MkwPluginApi.menu_redirect, plugin API 6): its page, never ours
+    if (!g_open.load() && plugins_menu_redirect()) return;
+    if (!g_failed_flag()) change_open(-1);
 }
 
 // ---- events from the window adapter, queued while the menu or the number pad is up; the present path hands them to
@@ -112,7 +121,12 @@ static void drain_events(ImGuiIO &io) {
         const Ev &e = q[i];
         switch (e.type) {
         case EV_KEY: io.AddKeyEvent((ImGuiKey)e.a, e.b != 0); break;
-        case EV_POS: io.AddMousePosEvent(e.x, e.y); break;
+        case EV_POS: {
+            float x = e.x, y = e.y;
+            gfx_window_to_eye(&x, &y);   // 3D: both halves of the window are the menu
+            io.AddMousePosEvent(x, y);
+            break;
+        }
         case EV_BUTTON: io.AddMouseButtonEvent(e.a, e.b != 0); break;
         case EV_WHEEL: io.AddMouseWheelEvent(e.x, e.y); break;
         case EV_FOCUS: io.AddFocusEvent(e.a != 0); break;
@@ -188,9 +202,17 @@ static void make_context(void) {
 
 static void vk_down(void) {
     if (!g_vk_ok) return;
+    plugins_overlay_vk_lost();   // the plugins' texture ids are the back end's descriptor sets
     ImGui_ImplVulkan_Shutdown();
     g_vk_ok = 0;
     g_font_scale = 0;
+}
+
+// ImGui's Vulkan back end ignores a failed call unless it is told: logged (the first 20), so a menu or overlay that
+// stops drawing says why (#950 #1103: a failed buffer allocation used to crash in vkMapMemory).
+static void vk_check(VkResult err) {
+    static int logged;
+    if (err != VK_SUCCESS && logged < 20) rt_log("menu: Vulkan call of the overlay failed: %d (%d logged)", err, ++logged);
 }
 
 static int vk_up(const MenuTarget *t) {
@@ -208,9 +230,15 @@ static int vk_up(const MenuTarget *t) {
     ii.Device = t->device;
     ii.QueueFamily = t->queue_family;
     ii.Queue = t->queue;
-    ii.DescriptorPoolSize = 16;
+    ii.DescriptorPoolSize = 16 + PLUGIN_OVERLAY_SETS;   // the font, and the plugins' overlay textures
     ii.MinImageCount = 2;
-    ii.ImageCount = 4;   // vertex buffers rotate per recorded frame: more than gfx_present.c's 2 frames in flight
+    // vertex buffers rotate per recorded frame: more than gfx_present.c's frames in flight, 2, or 8 with frame
+    // generation (a plugin's overlay is shown in a race, where frame generation is on)
+    ii.ImageCount = 9;
+    // each vertex and index buffer starts at 1 MiB (18 MiB of host memory over the 9): opening the menu then does
+    // not reallocate them, the path that crashed in the AMD driver at the menu's first open (#950 #1103)
+    ii.MinAllocationSize = 1 << 20;
+    ii.CheckVkResultFn = vk_check;
     ii.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
     ii.UseDynamicRendering = true;
     g_vk_fmt = t->format;
@@ -225,48 +253,51 @@ static int vk_up(const MenuTarget *t) {
 // Made again when the window height changes; the old texture goes after the queue is idle (CreateFontsTexture).
 static int fonts_up(float scale) {
     menu_look_fonts(scale);
+    overlay_fonts(scale);   // ui/overlay: the native overlay's fonts into the same atlas
     vk_queue_lock();   // the upload submits on the queue and waits for it
     int ok = ImGui_ImplVulkan_CreateFontsTexture();
     vk_queue_unlock();
     ImFontAtlas *fa = ImGui::GetIO().Fonts;
     fa->ClearInputData();   // the glyphs are in the texture: the font files and the pixels are not needed again
     fa->ClearTexData();
+    overlay_fonts_uploaded();
     g_font_scale = ok ? scale : 0;
     return ok;
 }
 
 extern "C" void menu_vk_release(void) {
+    plugins_overlay_vk_release();
     if (g_ctx_ok) vk_down();
 }
 
 // ---- test hooks
-// PW_MENU_TEST=<frame>[:<frames per page>]: at that presented frame the menu opens on its first tab; each tab stays
-// <frames per page> frames (default 30) and its last frame's swapchain image goes to PW_MENU_TEST_DIR (default: the
+// MKW_MENU_TEST=<frame>[:<frames per page>]: at that presented frame the menu opens on its first tab; each tab stays
+// <frames per page> frames (default 30) and its last frame's swapchain image goes to MKW_MENU_TEST_DIR (default: the
 // working directory) as menu-test-<frame>-<page>.png; after the last tab the menu closes.
-// PW_MENU_TEST_SET=<frame>:<key>=<value>[,<key>=<value>...][;<frame>:...]: cfg_set of each key (PW_ prefix
-// optional) at that presented frame; changes live settings with no input, menu open or not. portworld.ini is written only by
+// MKW_MENU_TEST_SET=<frame>:<key>=<value>[,<key>=<value>...][;<frame>:...]: cfg_set of each key (MKW_ prefix
+// optional) at that presented frame; changes live settings with no input, menu open or not. mkw.ini is written only by
 // the pseudo-key SAVE=1 (cfg_save, as a row change does; a failed write shows the menu's save note).
 enum { TEST_PAGE_FRAMES = 30, TEST_SETS = 16 };
 struct TestSet { uint64_t frame; char key[64], value[64]; };
 static struct {
     int parsed;
-    uint64_t at;          // PW_MENU_TEST frame; 0 none
+    uint64_t at;          // MKW_MENU_TEST frame; 0 none
     uint64_t per_page;
     uint64_t opened;      // the frame the hook opened the menu; 0 not yet
     int page;             // the tab being shot; -1 none
     TestSet sets[TEST_SETS];
-    int n_sets, next_set; // PW_MENU_TEST_SET, in frame order
+    int n_sets, next_set; // MKW_MENU_TEST_SET, in frame order
 } g_test = {0, 0, 0, 0, -1, {}, 0, 0};
 
 static void test_parse(void) {
     g_test.parsed = 1;
-    if (const char *e = cfg_get("PW_MENU_TEST")) {
+    if (const char *e = cfg_get("MKW_MENU_TEST")) {
         long long at = atoll(e), per = 0;
         if (const char *c = strchr(e, ':')) per = atoll(c + 1);
         g_test.at = at > 0 ? (uint64_t)at : 0;
         g_test.per_page = per > 0 ? (uint64_t)per : TEST_PAGE_FRAMES;
     }
-    const char *s = cfg_get("PW_MENU_TEST_SET");
+    const char *s = cfg_get("MKW_MENU_TEST_SET");
     while (s && *s) {   // groups "<frame>:<key>=<value>,..." separated by ';'
         char *end;
         unsigned long long f = strtoull(s, &end, 10);
@@ -279,7 +310,7 @@ static void test_parse(void) {
                 TestSet &t = g_test.sets[g_test.n_sets++];
                 t.frame = f;
                 int kn = (int)(eq - s), vn = (int)(s + n - eq - 1);
-                snprintf(t.key, sizeof t.key, "%s%.*s", strncmp(s, "PW_", 3) ? "PW_" : "", kn, s);
+                snprintf(t.key, sizeof t.key, "%s%.*s", strncmp(s, "MKW_", 4) ? "MKW_" : "", kn, s);
                 snprintf(t.value, sizeof t.value, "%.*s", vn, eq + 1);
             }
             s += n;
@@ -293,127 +324,135 @@ static void test_parse(void) {
                (unsigned long long)g_test.at, (unsigned long long)g_test.per_page, g_test.n_sets);
 }
 
+// ctl "menu" (core/base/ctl.c): the same walk at the next frame, wherever the run is (a race, a menu), so a note
+// that depends on the moment (the VRAM one under DLSS and FSR 3.1, #880) is seen there. Any thread.
+extern "C" void menu_test_now(void) {
+    if (!g_test.parsed) test_parse();
+    if (!g_test.per_page) g_test.per_page = TEST_PAGE_FRAMES;
+    g_test.opened = 0;
+    __atomic_store_n(&g_test.at, (uint64_t)1, __ATOMIC_RELEASE);
+}
+
 static void test_apply_sets(uint64_t frame) {
     for (; g_test.next_set < g_test.n_sets && g_test.sets[g_test.next_set].frame <= frame; g_test.next_set++) {
         const TestSet &t = g_test.sets[g_test.next_set];
         rt_log("menu: test hook: frame %llu: %s=%s", (unsigned long long)frame, t.key, t.value);
-        if (!strcmp(t.key, "PW_SAVE")) rt_log("menu: test hook: cfg_save %s", cfg_save() ? "wrote" : "failed");
+        if (!strcmp(t.key, "MKW_SAVE")) rt_log("menu: test hook: cfg_save %s", cfg_save() ? "wrote" : "failed");
         else cfg_set(t.key, t.value);
     }
 }
 
 
-// ---- the window: title, tabs (L / R or Q / E switch), the page, and the bottom row with "Continue" and "Quit game".
+// ---- the window: title, tabs (L / R or Q / E switch), the page, and the bottom row with "Continue", "Restart game"
+// (the game ends as with "Quit game" and starts again, discussion #1020) and "Quit game".
 // B on the gamepad and Esc close it. Opening focuses "Continue" (g_focus_continue, spent on the first layout), so a
 // stray gamepad deflection cannot retune a setting.
 static int g_focus_continue;   // the just-opened menu focuses "Continue"
+static int g_bottom_active;   // a bottom button had the cursor last frame: the description pane stays empty
 static void layout_menu(uint32_t w, uint32_t h, float scale) {
-    menu_look_backdrop(ImGui::GetBackgroundDrawList(), (float)w, (float)h);
+    ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), ImVec2((float)w, (float)h), IM_COL32(0, 0, 0, 120));
     float ww = fminf(w * 0.88f, 1400 * scale), wh = fminf(h * 0.86f, 820 * scale);
     ImGui::SetNextWindowPos(ImVec2(w * 0.5f, h * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(ww, wh), ImGuiCond_Always);
     ImGui::Begin("##menu", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                                         ImGuiWindowFlags_NoSavedSettings);
-    // the header, as a console's system settings: an orange gear, "Port World · <title>", the version on the right, a
-    // line under it (the maintainer's example, 18/11/2026)
-    {
-        ImDrawList *wd = ImGui::GetWindowDrawList();
-        ImVec2 at = ImGui::GetCursorScreenPos();
-        float fh = ImGui::GetFontSize(), rr = fh * 0.42f;
-        ImVec2 ctr(at.x + rr + 2 * scale, at.y + fh * 0.5f);
-        const ImU32 og = IM_COL32(255, 122, 26, 255);
-        for (int i = 0; i < 8; i++) {   // the gear's teeth, then its ring
-            float a2 = i * 3.14159265f / 4;
-            wd->AddLine(ImVec2(ctr.x + cosf(a2) * rr * 0.75f, ctr.y + sinf(a2) * rr * 0.75f),
-                        ImVec2(ctr.x + cosf(a2) * rr * 1.25f, ctr.y + sinf(a2) * rr * 1.25f), og, 3.2f * scale);
-        }
-        wd->AddCircle(ctr, rr * 0.78f, og, 24, 3.0f * scale);
-        ImGui::Dummy(ImVec2(rr * 2 + 14 * scale, fh));
-        ImGui::SameLine(0, 0);
-        ImGui::Text("Port World  \xc2\xb7  %s", menu_text(UI_MENU_TITLE));
-    }
-    // the program's version alone, right-aligned on the title line (18/11/2026); the build's full tag and the
-    // game update stay in the log, where a bug report reads them
-    const char *version = "v" PORTWORLD_VERSION;
+    ImGui::TextColored(ImVec4(0.93f, 0.76f, 0.33f, 1), "%s", menu_text(UI_MENU_TITLE));
+    // the port version and the game update, right-aligned on the title line: what a bug report needs first
+    char game[16], version[96];
+    int gv = rt_game_version();
+    snprintf(game, sizeof game, "%d.%d.%d", gv / 100, gv / 10 % 10, gv % 10);
+    snprintf(version, sizeof version, menu_text(UI_MENU_VERSION), rt_port_version, game);
     ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - ImGui::CalcTextSize(version).x);
     ImGui::TextDisabled("%s", version);
-    {   // the line under the header, the whole width of the panel
-        ImVec2 p = ImGui::GetCursorScreenPos();
-        float x0 = ImGui::GetWindowPos().x, x1 = x0 + ImGui::GetWindowWidth();
-        ImGui::GetWindowDrawList()->AddLine(ImVec2(x0, p.y), ImVec2(x1, p.y), IM_COL32(255, 255, 255, 40), 1.0f);
-        ImGui::Dummy(ImVec2(0, 8 * scale));
-    }
 
     const ImGuiStyle &st = ImGui::GetStyle();
-    float bottom = ImGui::GetFrameHeight() + st.ItemSpacing.y * 3;
+    float bottom = ImGui::GetFrameHeight() + st.ItemSpacing.y * 2;
+    opt_hide_desc(g_bottom_active);   // a bottom button had the cursor: no row is described
     settings_tabs(scale, bottom);
 
-    // bottom bar: a line over it, the category hint (or the save status) on the left, the two buttons on the right
+    // bottom row: the save status on the left, the three buttons on the right
     ImGui::Spacing();
-    {
-        ImVec2 p = ImGui::GetCursorScreenPos();
-        float x0 = ImGui::GetWindowPos().x, x1 = x0 + ImGui::GetWindowWidth();
-        ImGui::GetWindowDrawList()->AddLine(ImVec2(x0, p.y), ImVec2(x1, p.y), IM_COL32(255, 255, 255, 40), 1.0f);
-        ImGui::Dummy(ImVec2(0, st.ItemSpacing.y * 0.5f));
-    }
     float y = ImGui::GetCursorPosY();
-
     if (!cfg_last_save_ok()) {   // stays until a save succeeds; the settings hold for the session
         ImGui::SetCursorPosY(y + st.FramePadding.y);
         ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.35f, 1), "%s", menu_text(UI_MENU_SAVE_FAILED));
     }
-    const char *cont = menu_text(UI_MENU_CONTINUE), *quit = menu_text(UI_MENU_QUIT);
-    float bw = fmaxf(ImGui::CalcTextSize(cont).x, ImGui::CalcTextSize(quit).x) + st.FramePadding.x * 4;
-    ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - st.WindowPadding.x - bw * 2 - st.ItemSpacing.x, y));
-    // "Continue" the main button, in Port World's orange with dark text; "Quit game" the quiet one
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(PW_ORANGE_R, PW_ORANGE_G, PW_ORANGE_B, 1));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1.0f, 0.60f, 0.28f, 1));
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.08f, 0.06f, 0.05f, 1));
-    // the two buttons take no ImGui cursor: the column's cursor reaches them below the last category (settings_tabs.cpp)
-    ImGui::PushItemFlag(ImGuiItemFlags_NoNav, true);
-    bool go = ImGui::Button(cont, ImVec2(bw, 0));
-    ImGui::PopStyleColor(3);
-    int side = settings_side_button(), fire = settings_side_fire();
-    if (side == 1) ImGui::GetWindowDrawList()->AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), IM_COL32(255, 255, 255, 255),
-                                                       ImGui::GetStyle().FrameRounding, 0, 3 * scale);
-    if (go || fire == 1) set_open(0);
+    const char *cont = menu_text(UI_MENU_CONTINUE), *restart = menu_text(UI_MENU_RESTART), *quit = menu_text(UI_MENU_QUIT);
+    float bw = fmaxf(fmaxf(ImGui::CalcTextSize(cont).x, ImGui::CalcTextSize(quit).x), ImGui::CalcTextSize(restart).x) +
+               st.FramePadding.x * 4;
+    ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - st.WindowPadding.x - bw * 3 - st.ItemSpacing.x * 2, y));
+    if (g_focus_continue) {   // discussion #577: opening focuses "Continue", so left/right move between the bottom
+        ImGui::SetKeyboardFocusHere();   // buttons instead of retuning the first setting row. SetKeyboardFocusHere
+        ImGui::SetNavCursorVisible(true);   // leaves the cursor hidden (NoSetNavCursorVisible): show the gold outline
+        g_focus_continue = 0;
+    }
+    if (ImGui::Button(cont, ImVec2(bw, 0))) set_open(0);
+    bool cont_active = ImGui::IsItemFocused() || ImGui::IsItemHovered();
     ImGui::SameLine();
-    bool q = ImGui::Button(quit, ImVec2(bw, 0));
-    if (side == 2) ImGui::GetWindowDrawList()->AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), IM_COL32(255, 122, 26, 255),
-                                                       ImGui::GetStyle().FrameRounding, 0, 3 * scale);
-    ImGui::PopItemFlag();
-    if (q || fire == 2) gfx_window_request_close();
+    if (ImGui::Button(restart, ImVec2(bw, 0))) gfx_window_request_restart();
+    cont_active = cont_active || ImGui::IsItemFocused() || ImGui::IsItemHovered();
+    ImGui::SameLine();
+    if (ImGui::Button(quit, ImVec2(bw, 0))) gfx_window_request_close();
+    g_bottom_active = (cont_active || ImGui::IsItemFocused() || ImGui::IsItemHovered());
     bool was_modal = settings_modal();
     settings_tabs_done();
-    // B / Esc: from a page back to the categories (settings_tabs.cpp), from the categories it closes the menu
-    if (!was_modal && !settings_back_used() &&
-        (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)))
+    if (!was_modal && (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false)))
         set_open(0);
     ImGui::End();
 }
 
-static int g_save_pending;   // a changed setting still waits for its write to portworld.ini (opt_save_tick)
+static int g_save_pending;   // a changed setting still waits for its write to mkw.ini (opt_save_tick)
 
-// ---- the performance overlay (PW_PERF_OVERLAY), in the top right corner. "fps": the frame rate over the presents of
-// the last half second; with frame generation on (PW_FRAMEGEN), the game's frames and the presents, "60/240 fps" as
-// Lossless Scaling shows them. "full": a panel of perfmon.c's numbers, in the style of other
-// recompilations' overlays: the machine's load and temperatures, the frame rate and frame times with a graph, the render thread's waits.
+// ---- the performance overlay (MKW_PERF_OVERLAY), in the top right corner. "fps": the frame rate over the presents of
+// the last half second; with frame generation on (MKW_FRAMEGEN), the game's frames and the presents, "60/240 fps" as
+// Lossless Scaling shows them. "full": a panel of perfmon.c's numbers, in the style of SavageWindRecomp's perf_overlay_draw
+// (menu.mm): the machine's load and temperatures, the frame rate and frame times with a graph, the render thread's waits.
 // Off, it costs a cfg_version load per present.
 static unsigned g_perf_ver = ~0u;
 static int g_perf_mode;                  // 0 off, 1 fps, 2 full
-static std::atomic<int> g_perf_save;     // F10 changed the mode: portworld.ini is written on the present thread
+static std::atomic<int> g_perf_save;     // F10 changed the mode: mkw.ini is written on the present thread
 static uint64_t g_perf_last_ns, g_perf_win_ns, g_perf_max_ns;
 static int g_perf_frames, g_perf_game;   // presents and game frames in the window
 static uint64_t g_perf_last_frame;
+static uint64_t g_perf_game_ns;          // when the last game frame was presented: the lows count game frames
 static char g_perf_text[96];
 static float g_perf_game_fps, g_perf_shown_fps;   // the last window's rates, for the full panel too
+static float g_perf_panel[4];            // the full panel's window as it was laid out (x0, y0, x1, y1) ...
+static int g_perf_panel_frame = -2;      // ... in this ImGui frame
 
 static int perf_mode_of(const char *s) { return !strcmp(s, "full") ? 2 : !strcmp(s, "fps") ? 1 : 0; }
 
 extern "C" void menu_perf_cycle(void) {
     static const char *const modes[] = {"off", "fps", "full"};
-    cfg_set("PW_PERF_OVERLAY", modes[(perf_mode_of(cfg_value("PW_PERF_OVERLAY")) + 1) % 3]);
+    cfg_set("MKW_PERF_OVERLAY", modes[(perf_mode_of(cfg_value("MKW_PERF_OVERLAY")) + 1) % 3]);
     g_perf_save.store(1);
+}
+
+// A host action's setting flipped (MKW_MUTE, MKW_FPCAM: core/boot/fpcam.c, live), with the same deferred write as F10's
+static void host_flip(const char *var) {
+    cfg_set(var, cfg_int(var) ? "0" : "1");
+    g_perf_save.store(1);
+}
+
+static bool key_bound(int action, int key) {
+    InputMap m;
+    uint8_t k[INPUT_BINDING_MAX];
+    input_map_snapshot(&m);
+    int n = input_map_keys_of(&m, action, k, INPUT_BINDING_MAX);
+    return key && memchr(k, key, (size_t)n);
+}
+
+extern "C" void menu_mute_key(int key) {
+    if (key_bound(B_MUTE, key)) host_flip("MKW_MUTE");
+}
+
+extern "C" void menu_fpcam_key(int key) {
+    if (key_bound(B_FPCAM, key)) host_flip("MKW_FPCAM");
+}
+
+extern "C" void menu_host_press(uint64_t actions) {
+    if (actions & 1ull << B_MUTE) host_flip("MKW_MUTE");
+    if (actions & 1ull << B_FPCAM) host_flip("MKW_FPCAM");
 }
 
 // The device the game renders on, for perfmon's GPU counters (by LUID), NVML (by name) and ADL (by PCI bus, else
@@ -445,9 +484,10 @@ static void perf_gpu_once(const MenuTarget *t) {
 static void perf_tick(uint64_t now, uint64_t frame, const MenuTarget *t) {
     if (cfg_version() != g_perf_ver) {
         g_perf_ver = cfg_version();
-        int m = perf_mode_of(cfg_value("PW_PERF_OVERLAY"));
+        int m = perf_mode_of(cfg_value("MKW_PERF_OVERLAY"));
         if (m != g_perf_mode) {
             g_perf_last_ns = 0, g_perf_text[0] = 0;
+            g_perf_game_ns = 0, perf_lows_reset();
             if (m == 2) perf_gpu_once(t);
             perfmon_mode(m);
         }
@@ -461,7 +501,12 @@ static void perf_tick(uint64_t now, uint64_t frame, const MenuTarget *t) {
     if (!g_perf_last_ns || d > 2000000000ull) {   // first frame, or a stall the window should not average in
         g_perf_win_ns = g_perf_max_ns = 0;
         g_perf_frames = g_perf_game = 0;
+        g_perf_game_ns = 0;
     } else {
+        if (game) {
+            if (g_perf_game_ns) perf_lows_add(now - g_perf_game_ns);
+            g_perf_game_ns = now;
+        }
         g_perf_win_ns += d;
         g_perf_frames++;
         g_perf_game += game;
@@ -469,10 +514,14 @@ static void perf_tick(uint64_t now, uint64_t frame, const MenuTarget *t) {
         if (g_perf_win_ns >= 500000000ull) {
             double s = 1e9 / (double)g_perf_win_ns;
             g_perf_game_fps = (float)(g_perf_game * s), g_perf_shown_fps = (float)(g_perf_frames * s);
-            if (strcmp(cfg_value("PW_FRAMEGEN"), "off"))
+            if (vk_fg_wanted())
                 snprintf(g_perf_text, sizeof g_perf_text, menu_text(UI_PERF_LINE_FPS_FG), g_perf_game * s, g_perf_frames * s);
             else
                 snprintf(g_perf_text, sizeof g_perf_text, menu_text(UI_PERF_LINE_FPS), g_perf_frames * s);
+            float l1, l01;   // the game frames' lows, with frame generation too ("1% 41  0.1% 28")
+            size_t len = strlen(g_perf_text);
+            if (perf_lows_fps(&l1, &l01))
+                snprintf(g_perf_text + len, sizeof g_perf_text - len, "  1%% %.0f  0.1%% %.0f", l1, l01);
             g_perf_win_ns = g_perf_max_ns = 0;
             g_perf_frames = g_perf_game = 0;
         }
@@ -522,32 +571,53 @@ static void perf_label(UiTextId label, const ImVec4 &c) {
 static float perf_gb(float mb) { return mb < 0 ? -1 : mb / 1024; }
 
 // The picture lines: the window, the game image the present shows, the resolution the game renders at inside it (the
-// PW_RESOLUTION applied at start, sdk/fs/romfs_res.c: the scene at those lines, 16:9), how the present scales the image to
+// MKW_RESOLUTION applied at start, sdk/fs/romfs_res.c: the scene at those lines, 16:9), how the present scales the image to
 // the window (gfx_present.c, the last present) and the presentation mode in use.
+// The upscaler that made the frame, as vk_tmp_upscale_sizes gives it (vk_temporal.h's VK_TMP_DLSS 1, VK_TMP_FSR3 2,
+// VK_TMP_FSR4 3, VK_TMP_XESS 4): the engine that ran, so FSR 3.1 where it ran in FSR 4's place.
+static const char *upscale_engine_name(int up) {
+    return up == 1 ? "DLSS" : up == 3 ? "FSR 4" : up == 4 ? "XeSS" : "FSR 3.1";
+}
+
+// With DLSS, FSR 3.1, FSR 4 or XeSS running, one more line: the 3D size the upscaler took this frame (the game's dynamic
+// resolution moves it) and the picture it made.
 static void perf_picture(const MenuTarget *t, const ImVec4 &c) {
-    enum { N = 5 };
+    enum { N = 6 };
     char v[N][64];
+    uint32_t uw, uh, uow, uoh;
+    char preset, engine[32];
+    int dflt = 0;
+    int up = vk_tmp_upscale_sizes(&uw, &uh, &uow, &uoh, &preset, &dflt);
+    int n = up ? N : N - 1;
+    // DLSS with the model the game asks for: "DLSS M (requested)" as set, "DLSS K (default)" for NVIDIA's default (the
+    // model its SDK names for the mode). Either is the request: a driver override (NVIDIA app, Profile Inspector)
+    // swaps the model unseen, and NGX has no query for the one in use; NVIDIA's DLSS indicator shows that one.
+    if (up == 1 && preset)
+        snprintf(engine, sizeof engine, "DLSS %c (%s)", preset, menu_text(dflt ? UI_MENU_OV_DEFAULT : UI_MENU_OV_REQUESTED));
+    else snprintf(engine, sizeof engine, "%s", upscale_engine_name(up));
+    if (up) snprintf(v[5], sizeof v[5], menu_text(UI_MENU_OV_FMT_UPSCALE), engine, uw, uh, uow, uoh);
     snprintf(v[0], sizeof v[0], menu_text(UI_MENU_OV_FMT_SIZE), t->width, t->height);
     snprintf(v[1], sizeof v[1], menu_text(UI_MENU_OV_FMT_SIZE), (unsigned)t->image_w, (unsigned)t->image_h);
     int lines = romfs_resolution_lines();
     if (lines > 0) snprintf(v[2], sizeof v[2], menu_text(UI_MENU_OV_FMT_SIZE), (unsigned)(lines * 16 / 9), (unsigned)lines);
     else snprintf(v[2], sizeof v[2], "%s", menu_text(lines ? UI_MENU_OV_NONE : UI_MENU_RESOLUTION_ORIGINAL));
     if (t->scaler == 2) {
-        int s = cfg_int("PW_SHARPNESS");
+        int s = cfg_int("MKW_SHARPNESS");
         snprintf(v[3], sizeof v[3], menu_text(UI_MENU_OV_FMT_FSR), s < 0 ? 0 : s > 100 ? 100 : s);
     } else {
-        snprintf(v[3], sizeof v[3], "%s", menu_text(t->scaler ? UI_MENU_OV_SCALE_BILINEAR : UI_MENU_OV_SCALE_NONE));
+        snprintf(v[3], sizeof v[3], "%s", menu_text(t->scaler == 3 ? UI_MENU_UPSCALER_NEAREST
+                                                    : t->scaler ? UI_MENU_OV_SCALE_BILINEAR : UI_MENU_OV_SCALE_NONE));
     }
     const char *pm = settings_present_name(gfx_window_present_mode());
     snprintf(v[4], sizeof v[4], "%s", pm ? pm : menu_text(UI_MENU_OV_NONE));
     static const UiTextId labels[N] = {UI_MENU_OV_WINDOW, UI_MENU_OV_OUTPUT, UI_MENU_OV_INTERNAL, UI_MENU_OV_SCALING,
-                                       UI_MENU_OV_PRESENT};
+                                       UI_MENU_OV_PRESENT, UI_MENU_OV_UPSCALER};
     if (!ImGui::BeginTable("##perfp", 2, ImGuiTableFlags_SizingFixedFit)) return;
     float vw = 0;
-    for (auto &s : v) vw = fmaxf(vw, ImGui::CalcTextSize(s).x);
+    for (int i = 0; i < n; i++) vw = fmaxf(vw, ImGui::CalcTextSize(v[i]).x);
     ImGui::TableSetupColumn("##p0", ImGuiTableColumnFlags_WidthStretch);
     ImGui::TableSetupColumn("##p1", ImGuiTableColumnFlags_WidthFixed, vw);
-    for (int i = 0; i < N; i++) {
+    for (int i = 0; i < n; i++) {
         perf_label(labels[i], c);
         ImGui::TableNextColumn();
         perf_right(v[i], false);
@@ -579,7 +649,7 @@ static void perf_full_draw(const MenuTarget *t, float scale) {
         // (the frame-generation line's format is as wide as its widest text: "%.0f/%.0f fps" against "888/888 fps")
         static const UiTextId labels0[] = {UI_MENU_OV_GPU, UI_MENU_OV_VRAM, UI_MENU_OV_CPU, UI_MENU_OV_RAM,
                                            UI_PERF_LINE_FPS_FG};
-        bool fg = strcmp(cfg_value("PW_FRAMEGEN"), "off") && g_perf_shown_fps > 0;
+        bool fg = vk_fg_wanted() && g_perf_shown_fps > 0;
         perf_column("##c0", c0, 1, labels0, fg ? 5 : 4);
         perf_column("##c1", c1, 3);
         perf_column("##c2", c2, 3);
@@ -616,6 +686,25 @@ static void perf_full_draw(const MenuTarget *t, float scale) {
     ImGuiWindow *win = ImGui::GetCurrentWindow();
     float max_x = win->DC.CursorMaxPos.x;
     ImGui::PlotLines("##ft", s.frame_ms, PERF_HISTORY, 0, nullptr, 0, top, ImVec2(-FLT_MIN, 48 * scale));
+    // With an AI upscaler: the 3D height it took as a share of its picture's, one sample a drawn overlay frame (the
+    // game's dynamic resolution steps it down under load), scaled from 0 to 100 %.
+    {
+        static float pct[PERF_HISTORY];
+        static int at, seen;
+        uint32_t uw, uh, uow, uoh;
+        char preset;
+        if (vk_tmp_upscale_sizes(&uw, &uh, &uow, &uoh, &preset, nullptr) && uoh) {
+            pct[at] = 100.f * (float)uh / (float)uoh, at = (at + 1) % PERF_HISTORY;
+            if (seen < PERF_HISTORY) seen++;
+        } else {
+            seen = 0;
+        }
+        if (seen) {
+            char lbl[32];
+            snprintf(lbl, sizeof lbl, menu_text(UI_MENU_OV_FMT_3D_PCT), pct[(at + PERF_HISTORY - 1) % PERF_HISTORY]);
+            ImGui::PlotLines("##up", pct, PERF_HISTORY, at, lbl, 0, 100, ImVec2(-FLT_MIN, 32 * scale));
+        }
+    }
     win->DC.CursorMaxPos.x = max_x;
     // per frame, averaged over the last half second; the labels' column stretches, so the numbers end at the panel's
     // right edge, and the table still asks for no more than its widest label and number
@@ -637,33 +726,45 @@ static void perf_full_draw(const MenuTarget *t, float scale) {
         perf_cell(UI_MENU_OV_FMT_MS, s.render_cpu_ms);
         perf_label(UI_MENU_OV_SLOW, fps_c);
         perf_cell(UI_MENU_OV_PER_MIN, (float)s.slow_frames_min);
-        // (Port World) tests only (2026-11-19: the final overlay stays as it is): frames under 60 fps a minute
-        static int test_row = -1;
-        if (test_row < 0) test_row = cfg_get("PW_PERF_OVERLAY_TEST") && *cfg_get("PW_PERF_OVERLAY_TEST") == '1';
-        if (test_row) {
-            ImGui::TableNextColumn();
-            ImGui::TextColored(fps_c, "%s", "< 60 fps");
-            perf_cell(UI_MENU_OV_PER_MIN, (float)s.under60_frames_min);
-        }
         ImGui::EndTable();
     }
     perf_picture(t, pic_c);
     if (s.gpu_name[0]) ImGui::TextDisabled("%s", s.gpu_name);
     if (s.cpu_name[0]) ImGui::TextDisabled("%s", s.cpu_name);
+    ImVec2 at = ImGui::GetWindowPos(), size = ImGui::GetWindowSize();
+    g_perf_panel[0] = at.x, g_perf_panel[1] = at.y, g_perf_panel[2] = at.x + size.x, g_perf_panel[3] = at.y + size.y;
+    g_perf_panel_frame = ImGui::GetFrameCount();
     ImGui::End();
+}
+
+// The FPS line's box: the top right corner, which the game's HUD leaves empty
+static void perf_line_box(const MenuTarget *t, float scale, float box[4]) {
+    ImVec2 sz = ImGui::CalcTextSize(g_perf_text);
+    float pad = 6 * scale;
+    box[2] = (float)t->width - 12 * scale, box[0] = box[2] - sz.x - pad * 2;
+    box[1] = 12 * scale, box[3] = box[1] + sz.y + pad * 2;
+}
+
+// Where the performance display is this frame, for the plugins' overlays under it (MkwOverlay.perf): the FPS line's
+// box, or the panel as its window was laid out in the last frame (it sizes itself); zeros when nothing is shown.
+static void perf_rect(const MenuTarget *t, float scale, float box[4]) {
+    box[0] = box[1] = box[2] = box[3] = 0;
+    if (g_perf_mode == 2) {
+        if (g_perf_panel_frame + 1 == ImGui::GetFrameCount()) memcpy(box, g_perf_panel, sizeof g_perf_panel);
+    } else if (g_perf_mode && g_perf_text[0]) {
+        perf_line_box(t, scale, box);
+    }
 }
 
 static void perf_draw(const MenuTarget *t, float scale) {
     if (g_perf_mode == 2) return perf_full_draw(t, scale);
-    float w = (float)t->width;
     if (!g_perf_mode || !g_perf_text[0]) return;
     // with the menu open: under its window, over the dimming layout_menu drew before
     ImDrawList *dl = g_open.load(std::memory_order_relaxed) ? ImGui::GetBackgroundDrawList() : ImGui::GetForegroundDrawList();
-    ImVec2 sz = ImGui::CalcTextSize(g_perf_text);
-    float pad = 6 * scale;
-    ImVec2 p(w - 12 * scale - sz.x - pad * 2, 12 * scale);   // the top right corner: the game's HUD leaves it empty
-    dl->AddRectFilled(p, ImVec2(p.x + sz.x + pad * 2, p.y + sz.y + pad * 2), IM_COL32(0, 0, 0, 150), 4 * scale);
-    dl->AddText(ImVec2(p.x + pad, p.y + pad), IM_COL32(255, 255, 255, 235), g_perf_text);
+    float box[4], pad = 6 * scale;
+    perf_line_box(t, scale, box);
+    dl->AddRectFilled(ImVec2(box[0], box[1]), ImVec2(box[2], box[3]), IM_COL32(0, 0, 0, 150), 4 * scale);
+    dl->AddText(ImVec2(box[0] + pad, box[1] + pad), IM_COL32(255, 255, 255, 235), g_perf_text);
 }
 
 extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const char **shot) {
@@ -673,17 +774,23 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
     if (g_perf_save.exchange(0)) cfg_save();
     perf_tick(plat_now_ns(), frame, t);
     text_entry_test(frame);
-    classic_poll();   // PW_CLASSIC_GP or _VS changed: the cups and routes in the game's memory (core/hacks/classic.c)
+    classic_poll();   // MKW_CLASSIC_GP or _VS changed: the cups and routes in the game's memory (core/hacks/classic.c)
+    if (overlay_switch()) g_font_scale = 0, g_reset.store(1);   // the other interface chosen: its fonts, a fresh menu
     bool open = g_open.load(std::memory_order_relaxed);
+    if (!open && !g_failed_flag() && overlay_popup_opens()) {   // a mod's popup while the game has the screen
+        set_open(1);
+        open = true;
+    }
     if (!open) {
-        if (g_save_pending) g_save_pending = opt_save_tick(1);   // closed: the last change goes to portworld.ini now
+        if (g_save_pending) g_save_pending = opt_save_tick(1);   // closed: the last change goes to mkw.ini now
         if (g_test.at && !g_test.opened && frame >= g_test.at) {
             g_test.opened = frame;
             g_test.page = 0;
             settings_select(0);
             set_open(1);
             open = true;
-        } else if (!g_perf_mode && !menu_notice_shown() && !text_entry_up() && !plugins_overlay_wanted()) {
+        } else if (!g_perf_mode && !menu_notice_shown() && !text_entry_up() && !plugins_overlay_wanted() &&
+                   !overlay_wanted()) {   // ui/overlay: the native overlay's toasts and its closing
             return 0;
         }
     }
@@ -706,6 +813,7 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
         g_style_scale = scale;
     }
     settings_list_gpus(t->instance);
+    plugins_overlay_vk(t);   // the plugins' textures: only when one came or went since the last frame
     ImGuiIO &io = ImGui::GetIO();
     int reset = g_reset.exchange(0);
     if (reset) {
@@ -716,6 +824,7 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
         // the test hook's pages keep the first row focused for stable screenshots (settings_select survives
         // settings_opened_menu, so only a plain open takes "Continue")
         g_focus_continue = (g_test.page < 0);
+        g_bottom_active = g_focus_continue;   // "Continue" takes the cursor: no row is described either
         if (GImGui->OpenPopupStack.Size) ImGui::ClosePopupToLevel(0, false);   // a confirmation left open on closing
     }
     io.DisplaySize = ImVec2((float)t->width, (float)t->height);
@@ -737,29 +846,107 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
         ev_n = 0;
         plat_mutex_unlock(&ev_lock);
     }
+    static int split = -1;
+    if (split != gfx_window_split()) {   // 3D: the system's pointer is on one half only; both get a drawn one
+        split = gfx_window_split();
+        ikb_cursor_update();
+    }
     ImGui_ImplVulkan_NewFrame();
     ui_id_check("in-game menu");
     ImGui::NewFrame();
-    plugins_overlay_draw((float)t->width, (float)t->height, scale);
-    if (open) layout_menu(t->width, t->height, scale);
+    float perf_box[4];
+    perf_rect(t, scale, perf_box);
+    plugins_overlay_draw((float)t->width, (float)t->height, scale, perf_box);
+    int native = overlay_frame(t, open);   // ui/overlay: 1: the native overlay drew, the game's text entry included
+    if (!native && open) layout_menu(t->width, t->height, scale);
     perf_draw(t, scale);
     menu_notice_draw((float)t->width, scale);
-    text_entry_draw((float)t->width, (float)t->height, scale);
+    if (!native) text_entry_draw((float)t->width, (float)t->height, scale);   // the classic keypad
+    if (split && open && ImGui::IsMousePosValid()) {   // (the font atlas has no pointer shapes)
+        ImVec2 p = io.MousePos;
+        float s = 1.4f * scale;
+        const ImVec2 v[4] = {p, ImVec2(p.x, p.y + 17 * s), ImVec2(p.x + 4.2f * s, p.y + 13 * s), ImVec2(p.x + 12 * s, p.y + 12 * s)};
+        ImDrawList *l = ImGui::GetForegroundDrawList();
+        l->AddConcavePolyFilled(v, 4, IM_COL32(255, 255, 255, 255));
+        l->AddPolyline(v, 4, IM_COL32(0, 0, 0, 255), ImDrawFlags_Closed, 1.3f * s);
+    }
     ImGui::Render();
+    plugins_overlay_submit();   // the plugins' drawings, under every list of ours
     if (open) g_save_pending = opt_save_tick(0);
     g_cost_ns += plat_now_ns() - t0;
     if (g_test.page >= 0 && frame >= g_test.opened + g_test.per_page * (uint64_t)(g_test.page + 1)) {
         static char path[512];   // this frame's image goes to a file; then the next tab, or the menu closes
-        const char *dir = cfg_get("PW_MENU_TEST_DIR");
+        const char *dir = cfg_get("MKW_MENU_TEST_DIR");
         snprintf(path, sizeof path, "%s/menu-test-%llu-%d.png", dir ? dir : ".", (unsigned long long)frame, g_test.page);
         *shot = path;
-        if (++g_test.page == TAB_COUNT) {
+        if (++g_test.page == settings_tab_count()) {
             g_test.page = -1;
             set_open(0);   // the next frame lays out nothing
         } else {
             settings_select(g_test.page);
         }
     }
+    return ImGui::GetDrawData()->TotalVtxCount > 0;
+}
+
+extern "C" int menu_prewarm_frame(const MenuTarget *t, MenuPrewarmPhase phase, uint32_t done, uint32_t total) {
+    if (g_failed_flag()) return 0;
+    uint64_t t0 = plat_now_ns();
+    if (!g_ctx_ok) make_context();
+    float scale = menu_look_scale(t->height);
+    if (!vk_up(t) || ((g_font_scale != scale || menu_look_fonts_stale()) && !fonts_up(scale))) {
+        rt_log("menu: Dear ImGui Vulkan back end set-up failed; prewarm progress not drawn");
+        g_failed.store(1);
+        return 0;
+    }
+    if (g_style_scale != scale) {
+        ImGui::GetStyle() = g_base_style;
+        ImGui::GetStyle().ScaleAllSizes(scale);
+        g_style_scale = scale;
+    }
+    ImGuiIO &io = ImGui::GetIO();
+    io.DisplaySize = ImVec2((float)t->width, (float)t->height);
+    double dt = g_last_ns ? (t0 - g_last_ns) / 1e9 : 1 / 60.0;
+    io.DeltaTime = (float)(dt < 1e-4 ? 1e-4 : dt > 0.1 ? 0.1 : dt);
+    g_last_ns = t0;
+    ImGui_ImplVulkan_NewFrame();
+    ImGui::NewFrame();
+
+    float card_w = 560.0f * scale;
+    if (card_w > (float)t->width * 0.9f) card_w = (float)t->width * 0.9f;
+    float bar_w = card_w - ImGui::GetStyle().WindowPadding.x * 2.0f;
+    if (bar_w < 120.0f * scale) bar_w = 120.0f * scale;
+    ImGui::SetNextWindowPos(ImVec2((float)t->width * 0.5f, (float)t->height * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(card_w, 0.0f), ImGuiCond_Always);
+    ImGuiWindowFlags wf = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoNav |
+                          ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize;
+    if (ImGui::Begin("##prewarm", nullptr, wf)) {
+        ImGui::TextUnformatted(menu_text(UI_PREWARM_TITLE));
+        ImGui::Spacing();
+        char status[160];
+        int det = (phase == MENU_PREWARM_PAIRS || phase == MENU_PREWARM_KEYS) && total > 0;
+        if (det) snprintf(status, sizeof status, menu_text(phase == MENU_PREWARM_PAIRS ? UI_PREWARM_PAIRS : UI_PREWARM_KEYS), done, total);
+        else snprintf(status, sizeof status, "%s", menu_text(UI_PREWARM_LOADING));
+        ImGui::TextUnformatted(status);
+        const ImVec4 *cols = ImGui::GetStyle().Colors;
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, cols[ImGuiCol_Tab]);
+        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, cols[ImGuiCol_TabSelected]);
+        if (det) {
+            float frac = done >= total ? 1.0f : (float)done / (float)total;
+            char pct[16];
+            snprintf(pct, sizeof pct, "%u%%", (unsigned)(frac * 100.0f));
+            ImGui::ProgressBar(frac, ImVec2(bar_w, 0.0f), pct);
+        } else {
+            ImGui::ProgressBar(-1.0f * (float)ImGui::GetTime(), ImVec2(bar_w, 0.0f), "");
+        }
+        ImGui::PopStyleColor(2);
+        ImGui::Spacing();
+        ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + bar_w);
+        ImGui::TextDisabled("%s", menu_text(UI_PREWARM_NOTE));
+        ImGui::PopTextWrapPos();
+    }
+    ImGui::End();
+    ImGui::Render();
     return ImGui::GetDrawData()->TotalVtxCount > 0;
 }
 
@@ -771,4 +958,41 @@ extern "C" void menu_overlay_draw(VkCommandBuffer cb) {
         rt_log("menu: %.3f ms CPU per open frame (layout and recording, mean of 600)", g_cost_ns / 600 / 1e6);
         g_cost_ns = g_cost_frames = 0;
     }
+}
+
+// Stereoscopic 3D: the same drawing scaled into one eye's part of the target. The back end draws into the rectangle
+// (0, 0, DisplaySize * FramebufferScale) from DisplayPos on, so a shifted, scaled display of the target's size does it;
+// what the lists clip to is cut to the menu's own window first, or one eye's drawing would reach into the other's.
+extern "C" void menu_overlay_draw_in(VkCommandBuffer cb, const int area[4], int tw, int th) {
+    ImDrawData *d = ImGui::GetDrawData();
+    ImVec2 pos = d->DisplayPos, size = d->DisplaySize, fb = d->FramebufferScale;
+    if (size.x <= 0 || size.y <= 0) return;
+    for (ImDrawList *l : d->CmdLists)
+        for (ImDrawCmd &c : l->CmdBuffer) {
+            c.ClipRect.x = ImMax(c.ClipRect.x, pos.x), c.ClipRect.y = ImMax(c.ClipRect.y, pos.y);
+            c.ClipRect.z = ImMin(c.ClipRect.z, pos.x + size.x), c.ClipRect.w = ImMin(c.ClipRect.w, pos.y + size.y);
+        }
+    ImVec2 s((float)area[2] / size.x, (float)area[3] / size.y);
+    d->FramebufferScale = s;
+    d->DisplayPos = ImVec2(pos.x - (float)area[0] / s.x, pos.y - (float)area[1] / s.y);
+    d->DisplaySize = ImVec2(((float)tw + 0.01f) / s.x, ((float)th + 0.01f) / s.y);   // (+: the product is cut to an int)
+    menu_overlay_draw(cb);
+    d->DisplayPos = pos, d->DisplaySize = size, d->FramebufferScale = fb;
+}
+
+extern "C" int menu_fps_target(void) {
+    const char *v = cfg_value("MKW_MENU_FPS");
+    if (!strcmp(v, "60")) return 60;
+    if (!strcmp(v, "30")) return 30;
+    return 0;
+}
+
+extern "C" int menu_fps_active(void) {
+    if (!menu_fps_target() || g_test.page >= 0) return 0;
+    return overlay_can_redraw();
+}
+
+extern "C" int menu_fps_pauses_fg(void) {
+    if (!menu_fps_target() || g_test.page >= 0) return 0;
+    return overlay_active_for_menu_fps();
 }

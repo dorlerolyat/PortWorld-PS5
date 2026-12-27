@@ -1,7 +1,8 @@
 """Add the game to Steam as a non-Steam game, for Big Picture and the Steam Deck: an entry in every Steam user's
 config/shortcuts.vdf (Steam's binary key-value format), the one Steam's own "Add a Non-Steam Game" writes. An entry with
-the same executable is replaced, not doubled. Steam reads the file when it starts, so a running Steam shows the game
-after a restart. The start screen's Tools page runs it (ui/launcher/launcher_tools.cpp).
+the same executable is replaced, not doubled. Steam reads the file when it starts and writes its own list over it while
+it runs, so with Steam running nothing is written and the player is asked to close it. The start screen's Tools page
+runs it (ui/launcher/launcher_tools.cpp).
 
 The format, from Steam's files themselves: a map is 0x00 <name> NUL <entries> 0x08, a string 0x01 <name> NUL <value>
 NUL, a 32-bit integer 0x02 <name> NUL <4 bytes LE>, a 64-bit one 0x07 <name> NUL <8 bytes LE>. The appid Steam derives
@@ -14,9 +15,10 @@ art of the game) on the start screen's dark tones: the portrait capsule <appid>p
 <appid>.png (920x430), the hero <appid>_hero.png (1920x620), the logo <appid>_logo.png and the icon <appid>_icon.png,
 which "icon" names. With --art, the start screen's own drawing of them in its look (launcher.cpp steam_art_draw:
 the waving chequered flag or the player's splash.png, the logo, the title) instead. An image already there is kept
-unless it is the one this script wrote last (<appid>_portworld.txt): the player's own (SteamGridDB's) stays.
+unless it is the one this script wrote last (<appid>_mkw-recomp.txt): the player's own (SteamGridDB's) stays.
 
-Prints one line for the start screen: "done <users> <running 0|1>", or "error <code> <detail>" (code: nosteam, io).
+Prints one line for the start screen: "done <updated> [<skipped>]", or "error <code> <detail>" (nosteam, running, io)
+if no shortcut was added. The skipped count is present when some profiles could not be updated.
 
 Usage: python tools/prepare/steam.py add --name "Mario Kart World" --exe <program> --dir <its folder> [--art DIR]
 """
@@ -62,9 +64,10 @@ def steam_running(steam: Path) -> bool:
 
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam\ActiveProcess") as k:
-                return bool(winreg.QueryValueEx(k, "pid")[0])
-        except OSError:
+                pid = int(winreg.QueryValueEx(k, "pid")[0])
+        except OSError, ValueError:
             return False
+        return pid != 0 and windows_process_alive(pid)
     pid = steam.parent / "steam.pid" if steam.name == "steam" else Path.home() / ".steam/steam.pid"
     try:
         os.kill(int(pid.read_text().strip()), 0)
@@ -73,17 +76,34 @@ def steam_running(steam: Path) -> bool:
         return False
 
 
+def windows_process_alive(pid: int) -> bool:
+    """Whether process pid still runs: Steam leaves its last pid in the registry when it does not close cleanly."""
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED: there, but not ours to open
+    try:
+        code = ctypes.c_ulong()
+        alive = kernel32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code))
+        return bool(alive) and code.value == 259  # STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+
+
 def read_map(b: bytes, i: int) -> tuple[dict, int]:
     out: dict = {}
     while b[i] != 0x08:
         t, i = b[i], i + 1
         end = b.index(0, i)
-        key, i = b[i:end].decode("utf-8", "replace"), end + 1
+        key, i = b[i:end].decode("utf-8"), end + 1
         if t == 0x00:
             out[key], i = read_map(b, i)
         elif t == 0x01:
             end = b.index(0, i)
-            out[key], i = b[i:end].decode("utf-8", "replace"), end + 1
+            out[key], i = b[i:end].decode("utf-8"), end + 1
         elif t == 0x02:
             out[key], i = struct.unpack_from("<i", b, i)[0], i + 4
         elif t == 0x07:
@@ -146,10 +166,10 @@ SIZES = {"p.png": (600, 900, True), ".png": (920, 430, True), "_hero.png": (1920
 def write_art(grid: Path, appid: int, art: Path | None = None) -> Path:
     """The library images and the icon in grid/ for a shortcut's appid; the icon's path. From art/ (the start screen's
     drawing, in its look) when given, else drawn here (the logo on a gradient). An image is written when absent, or
-    when it is still the one this script wrote last (its sha256 in <appid>_portworld.txt): a newer drawing replaces
+    when it is still the one this script wrote last (its sha256 in <appid>_mkw-recomp.txt): a newer drawing replaces
     ours, never the player's own (SteamGridDB's, or one set in Steam)."""
     grid.mkdir(parents=True, exist_ok=True)
-    mark = grid / f"{appid}_portworld.txt"
+    mark = grid / f"{appid}_mkw-recomp.txt"
     ours = (
         dict(line.split(" ", 1)[::-1] for line in mark.read_text().splitlines() if " " in line)
         if mark.is_file()
@@ -178,16 +198,30 @@ def write_art(grid: Path, appid: int, art: Path | None = None) -> Path:
 
 def write_new(path: Path, data: bytes) -> None:
     tmp = path.with_suffix(".part")
-    tmp.write_bytes(data)
-    tmp.replace(path)
+    try:
+        tmp.write_bytes(data)
+        tmp.replace(path)
+    except OSError:
+        tmp.unlink(missing_ok=True)   # no .part left beside the file
+        raise
+
+
+def same_path(a: str, b: str) -> bool:
+    """Two program paths as Steam's "Exe" holds them: on Windows the same file in any letter case."""
+    return os.path.normcase(a) == os.path.normcase(b) if os.name == "nt" else a == b
 
 
 def add(vdf: Path, name: str, exe: str, start_dir: str, icon_path: str = "") -> None:
     try:
         root = read_map(vdf.read_bytes(), 0)[0] if vdf.is_file() and vdf.stat().st_size else {}
-    except (IndexError, struct.error) as e:
+    except (IndexError, struct.error, UnicodeDecodeError) as e:
         raise ValueError(f"{vdf.name} contains incomplete or invalid Steam shortcut data") from e
-    rows = list(root.get("shortcuts", {}).values())
+    shortcuts = root.get("shortcuts", {})
+    if root.keys() - {"shortcuts"} or not isinstance(shortcuts, dict) or any(
+        not isinstance(row, dict) for row in shortcuts.values()
+    ):
+        raise ValueError(f"{vdf.name} contains incomplete or invalid Steam shortcut data")
+    rows = list(shortcuts.values())
     quoted = f'"{exe}"'
     grid = vdf.parent / "grid"
 
@@ -197,23 +231,41 @@ def add(vdf: Path, name: str, exe: str, start_dir: str, icon_path: str = "") -> 
         key as "appname"; a shortcut the player made keeps no record and stays."""
         uid = struct.unpack("<I", struct.pack("<i", r.get("appid", 0)))[0] if isinstance(r.get("appid"), int) else 0
         named = r.get("AppName", r.get("appname")) == name
-        return named and (grid / f"{uid}_portworld.txt").is_file()
+        return named and (grid / f"{uid}_mkw-recomp.txt").is_file()
 
-    rows = [r for r in rows if r.get("Exe", r.get("exe")) != quoted and not ours(r)]  # replaced, not doubled
+    replaced = [i for i, r in enumerate(rows) if same_path(r.get("Exe", r.get("exe", "")), quoted) or ours(r)]
     appid = zlib.crc32((quoted + name).encode()) | 0x80000000
-    rows.append({
+    new = {
         "appid": struct.unpack("<i", struct.pack("<I", appid))[0], "AppName": name, "Exe": quoted,
         "StartDir": f'"{start_dir}"', "icon": icon_path or exe, "ShortcutPath": "", "LaunchOptions": "", "IsHidden": 0,
         "AllowDesktopConfig": 1, "AllowOverlay": 1, "OpenVR": 0, "Devkit": 0, "DevkitGameID": "",
         "DevkitOverrideAppID": 0, "LastPlayTime": 0, "FlatpakAppID": "", "tags": {},
-    })  # fmt: skip
+    }  # fmt: skip
+    if replaced:
+        # Updated where it is: what the player set on it in Steam (launch options, categories, hidden, the
+        # overlay, last played) stays; only what this script owns changes. Steam writes some keys in lower case.
+        old = rows[replaced[0]]
+        for key in ("appid", "AppName", "Exe", "StartDir", "icon"):
+            for k in [k for k in old if k.lower() == key.lower()]:
+                del old[k]
+        rows[replaced[0]] = {**new, **old, **{k: new[k] for k in ("appid", "AppName", "Exe", "StartDir", "icon")}}
+        rows = [r for i, r in enumerate(rows) if i not in replaced[1:]]   # replaced, not doubled
+    else:
+        rows.append(new)
     data = b"\x00shortcuts\x00" + write_map({str(i): r for i, r in enumerate(rows)}) + b"\x08"
+    if vdf.is_file():
+        write_new(vdf.with_suffix(".vdf.bak"), vdf.read_bytes())   # the player's shortcuts as they were, once
     tmp = vdf.with_suffix(".vdf.part")
-    tmp.write_bytes(data)
-    tmp.replace(vdf)  # never a half-written file Steam would drop every shortcut from
+    try:
+        tmp.write_bytes(data)
+        tmp.replace(vdf)  # never a half-written file Steam would drop every shortcut from
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def main() -> None:
+    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")  # launcher_tools.cpp reads this pipe as UTF-8
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("add")
@@ -223,20 +275,43 @@ def main() -> None:
     a.add_argument("--art", type=Path, help="the library images the start screen drew (launcher.cpp steam_art_draw)")
     args = ap.parse_args()
     steam = steam_dir()
-    users = [u for u in (steam / "userdata").iterdir() if u.name.isdigit() and u.name != "0"] if steam else []
-    if not users:
-        print("error nosteam", flush=True)
-        sys.exit(1)
     try:
+        users = []
+        if steam is not None:
+            try:
+                profiles = (steam / "userdata").iterdir()
+                users = [u for u in profiles if u.name.isdigit() and u.name != "0" and u.is_dir()]
+            except FileNotFoundError, NotADirectoryError:
+                pass
+        if not users:
+            print("error nosteam", flush=True)
+            sys.exit(1)
+        if steam_running(steam):
+            print("error running", flush=True)
+            sys.exit(1)
+        appid = zlib.crc32((f'"{args.exe}"' + args.name).encode()) | 0x80000000
+        updated = 0
+        first_error = None
         for u in users:
-            (u / "config").mkdir(exist_ok=True)
-            appid = zlib.crc32((f'"{args.exe}"' + args.name).encode()) | 0x80000000
-            art = write_art(u / "config/grid", appid, args.art)
-            add(u / "config/shortcuts.vdf", args.name, args.exe, args.dir, str(art))
+            try:
+                (u / "config").mkdir(exist_ok=True)
+                art = write_art(u / "config/grid", appid, args.art)
+                add(u / "config/shortcuts.vdf", args.name, args.exe, args.dir, str(art))
+            except (OSError, ValueError) as e:
+                if first_error is None:
+                    first_error = e
+            else:
+                updated += 1
+        if not updated and first_error is not None:
+            raise first_error
     except (OSError, ValueError) as e:
         print("error io", e, flush=True)
         sys.exit(1)
-    print("done", len(users), int(steam_running(steam)), flush=True)
+    skipped = len(users) - updated
+    if skipped:
+        print("done", updated, skipped, flush=True)
+    else:
+        print("done", updated, flush=True)
 
 
 if __name__ == "__main__":

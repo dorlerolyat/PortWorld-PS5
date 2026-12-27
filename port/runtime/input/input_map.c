@@ -1,4 +1,4 @@
-// Binding tables (keyboard/mouse and gamepad), their portworld.ini overrides, the pure mapping functions and the Buttons
+// Binding tables (keyboard/mouse and gamepad), their mkw.ini overrides, the pure mapping functions and the Buttons
 // tab's edits (input_map.h). No Win32 or SDL here.
 #include <ctype.h>
 #include <math.h>
@@ -7,6 +7,7 @@
 
 #include "cfg.h"
 #include "host.h"
+#include "input.h"
 #include "input_map.h"
 
 #define STICK_MAX 32767
@@ -21,7 +22,7 @@
     {KEY_Q, B_L}, {KEY_R, B_R}, \
     {KEY_LCTRL, B_STICK_L}, {KEY_C, B_STICK_R}, \
     {KEY_1, B_LEFT}, {KEY_2, B_UP}, {KEY_3, B_RIGHT}, {KEY_4, B_DOWN}, \
-    {KEY_TAB, B_PLUS}, {KEY_M, B_MINUS}
+    {KEY_TAB, B_PLUS}, {KEY_M, B_MINUS}, {KEY_BACKSLASH, B_MUTE}, {KEY_P, B_FPCAM}
 
 // By position: south is Switch B, east A, west Y, north X (Nintendo layout); the Xbox layout swaps A with B and X with Y
 // (south A, as the Xbox labels; cross A on a PlayStation pad). The triggers are ZL and ZR.
@@ -32,7 +33,7 @@
     {PAD_ZR, B_ZR}
 #define NINTENDO_PADS DEFAULT_PADS(B_B, B_A, B_Y, B_X)
 #define XBOX_PADS DEFAULT_PADS(B_A, B_B, B_X, B_Y)
-enum { DEFAULT_KEY_COUNT = 29, DEFAULT_PAD_COUNT = 16 };
+enum { DEFAULT_KEY_COUNT = 31, DEFAULT_PAD_COUNT = 16 };
 _Static_assert(sizeof (Binding[]){DEFAULT_KEYS} / sizeof (Binding) == DEFAULT_KEY_COUNT, "DEFAULT_KEY_COUNT");
 
 static const InputMap defaults = {{DEFAULT_KEYS}, DEFAULT_KEY_COUNT, {{NINTENDO_PADS}, {XBOX_PADS}},
@@ -42,7 +43,8 @@ InputMap input_map = {{DEFAULT_KEYS}, DEFAULT_KEY_COUNT, {{NINTENDO_PADS}, {XBOX
 
 static const char *const action_names[ACTION_COUNT] = {
     "A", "B", "X", "Y", "LCLICK", "RCLICK", "L", "R", "ZL", "ZR", "PLUS", "MINUS", "LEFT", "UP", "RIGHT", "DOWN",
-    "LSTICK_LEFT", "LSTICK_UP", "LSTICK_RIGHT", "LSTICK_DOWN", "RSTICK_LEFT", "RSTICK_UP", "RSTICK_RIGHT", "RSTICK_DOWN"};
+    "LSTICK_LEFT", "LSTICK_UP", "LSTICK_RIGHT", "LSTICK_DOWN", "RSTICK_LEFT", "RSTICK_UP", "RSTICK_RIGHT", "RSTICK_DOWN", "MUTE", "FPCAM",
+    "SHAKE"};
 static const char *const pad_names[PAD_COUNT] = {
     NULL, "south", "east", "west", "north", "lstick", "rstick", "l", "r", "start", "back",
     "dpad_left", "dpad_up", "dpad_right", "dpad_down", "zl", "zr"};
@@ -130,7 +132,7 @@ int input_map_bind(const char *button, const char *list) {
         tok = trim(tok);
         if (!strcasecmp(tok, "none")) { none = 1; continue; }
         int ok = 0;
-        if (!strncasecmp(tok, "pad:", 4) && action < B_SL_LEFT) {
+        if (!strncasecmp(tok, "pad:", 4) && input_pad_bindable(action)) {
             const char *name = trim(tok + 4);
             int p = pad_id(name);
             if (!strcasecmp(name, "default")) pad_def = ok = 1;
@@ -168,7 +170,7 @@ void input_map_configure(void) {
     input_map_reset();
     for (int a = 0; a < ACTION_COUNT; a++) {
         char var[32];
-        snprintf(var, sizeof var, "PW_BIND_%s", action_names[a]);
+        snprintf(var, sizeof var, "MKW_BIND_%s", action_names[a]);
         const char *v = cfg_get(var);
         if (v && *v && input_map_bind(action_names[a], v)) rt_log("input: %s = %s", var + 5, v);
     }
@@ -203,9 +205,9 @@ int input_map_set_key(InputMap *m, int action, int slot, int key) {
 
 static int same_set(const uint8_t *a, int na, const uint8_t *b, int nb);
 
-// Every action has its default gamepad buttons in layout.
+// Every action has its default gamepad buttons in layout (the host's have none).
 static int pads_at_defaults(const InputMap *m, int layout) {
-    for (int a = 0; a < B_SL_LEFT; a++) {
+    for (int a = 0; a < ACTION_COUNT; a++) {
         uint8_t p[INPUT_PAD_BINDING_MAX], dp[INPUT_PAD_BINDING_MAX];
         int np = input_map_pads_of(m, a, layout, p, INPUT_PAD_BINDING_MAX);
         if (!same_set(p, np, dp, input_map_pads_of(&defaults, a, layout, dp, INPUT_PAD_BINDING_MAX))) return 0;
@@ -299,7 +301,8 @@ uint64_t input_map_pad_buttons(const uint8_t down[PAD_COUNT], int layout) {
 uint64_t input_map_buttons(const uint8_t down[KEY_COUNT]) {
     uint64_t b = 0;
     for (int i = 0; i < input_map.nkeys; i++)
-        if (input_map.keys[i].action < B_SL_LEFT && down[input_map.keys[i].key]) b |= 1ull << input_map.keys[i].action;
+        if ((input_map.keys[i].action < B_SL_LEFT || input_map.keys[i].action == B_SHAKE) && down[input_map.keys[i].key])
+            b |= 1ull << input_map.keys[i].action;
     return b;
 }
 
@@ -315,6 +318,16 @@ void input_map_stick(const uint8_t down[KEY_COUNT], int stick, int32_t out[2]) {
     out[1] = dy * m;
 }
 
+void input_key_echo(InputKeyEcho *echo, const int32_t pad_l[2], int32_t key[2]) {
+    for (int a = 0; a < 2; a++) {
+        int8_t s = (int8_t)((key[a] > 0) - (key[a] < 0));
+        // #52's recordings: the arrow went down with the left stick at 44-100 % of its travel that way
+        if (s != echo->prev[a]) echo->drop[a] = s && (int64_t)pad_l[a] * s > STICK_MAX / 4 ? s : 0;
+        echo->prev[a] = s;
+        if (s && s == echo->drop[a]) key[a] = 0;
+    }
+}
+
 void input_mouse_stick(int32_t dx, int32_t dy, double dt_s, float sens, int32_t out[2]) {
     out[0] = out[1] = 0;
     if (!(dt_s > 0) || !(sens > 0)) return;
@@ -325,7 +338,7 @@ void input_mouse_stick(int32_t dx, int32_t dy, double dt_s, float sens, int32_t 
     out[1] = (int32_t)lrint(y);
 }
 
-// Minus and Plus held together open or close the menu, or a press of the Guide button when PW_MENU_SHORTCUT=guide.
+// Minus and Plus held together open or close the menu, or a press of the Guide button when MKW_MENU_SHORTCUT=guide.
 // *held: latched from the poll where both go down (or the Guide goes down) until neither is down (the caller keeps
 // it). Every poll of the latch reports neither to the game, so releasing one button first does not leak the other;
 // Minus alone before Plus reaches the game unchanged. With the menu open the game sees a neutral pad.
@@ -343,23 +356,20 @@ static int chord(int *held, uint64_t *buttons, uint64_t combo) {
     return edge;
 }
 
-// (ps5) The touch pad's click alone (Minus, sdl_ps5.c) opens and closes the menu, as the maintainer asked (18/11/2026); the PS
-// button stays the system's and Options stays the game's Plus. The game no longer sees Minus there.
-#ifdef __PROSPERO__
-#define MENU_COMBO (1ull << B_MINUS)
-#else
-#define MENU_COMBO (1ull << B_MINUS | 1ull << B_PLUS)
-#endif
 int input_menu_gate(int *held, int menu_open, uint64_t *buttons, int32_t sticks[4], int guide) {
     static int last_guide = -1;   // the shortcut mode at the last poll: a switch drops a half-held chord
-    int guide_mode = !strcmp(cfg_value("PW_MENU_SHORTCUT"), "guide");
+    int guide_mode = !strcmp(cfg_value("MKW_MENU_SHORTCUT"), "guide");
     if (guide_mode != last_guide) {
         *held = 0;
         last_guide = guide_mode;
     }
     int edge = 0;
     if (!guide_mode) {
-        edge = chord(held, buttons, MENU_COMBO);
+#ifdef __PROSPERO__   // (ps5) Touch pad click (Minus) opens the menu; PS is system, Options is Plus
+        edge = chord(held, buttons, 1ull << B_MINUS);
+#else
+        edge = chord(held, buttons, 1ull << B_MINUS | 1ull << B_PLUS);
+#endif
     } else if (*held) {
         *held = guide;
     } else if (guide) {
@@ -371,6 +381,34 @@ int input_menu_gate(int *held, int menu_open, uint64_t *buttons, int32_t sticks[
         sticks[0] = sticks[1] = sticks[2] = sticks[3] = 0;
     }
     return edge;
+}
+
+// The hacks' controller shortcuts (MKW_HACK_PAD), for a player without a keyboard (Steam's Gaming Mode): the modifier
+// (Minus, or the left stick click) held with ZR is F2 (turbo), with ZL F3 (freeze), with R F4 (one more frame), each
+// only while its hack listens (on[i]): with the hacks off the game gets every pair as before. A pair latches when both
+// buttons are down and stays latched until both are up; while it is latched the game sees neither button, so letting go
+// of one first leaks nothing, and the modifier alone, before its partner, reaches the game as the menu's Minus does.
+// A key is down while its pair is latched and its second button is held: with the modifier kept down, each new press
+// of R lets one more frame through. latch[] is the caller's memory; returns the HACK_KEY_* bits down.
+uint32_t input_hack_gate(int latch[3], uint64_t *buttons, const int on[3]) {
+    static const int second[3] = {[HACK_KEY_TURBO] = B_ZR, [HACK_KEY_FREEZE] = B_ZL, [HACK_KEY_STEP] = B_R};
+    const char *m = cfg_value("MKW_HACK_PAD");
+    uint64_t mod = !strcmp(m, "minus") ? 1ull << B_MINUS : !strcmp(m, "lstick") ? 1ull << B_STICK_L : 0;
+    uint64_t raw = *buttons;   // every pair is judged on what the pad holds, not on what an earlier pair took
+    uint32_t keys = 0;
+    for (int i = 0; i < 3; i++) {
+        uint64_t bit = 1ull << second[i];
+        if (!mod || !on[i]) {
+            latch[i] = 0;
+            continue;
+        }
+        if (latch[i]) latch[i] = (raw & (mod | bit)) != 0;
+        else latch[i] = (raw & mod) && (raw & bit);
+        if (!latch[i]) continue;
+        *buttons &= ~(mod | bit);
+        if (raw & bit) keys |= 1u << i;
+    }
+    return keys;
 }
 
 // Both stick clicks held together step the performance overlay as F10 does (a gamepad has no F10: the Steam Deck in

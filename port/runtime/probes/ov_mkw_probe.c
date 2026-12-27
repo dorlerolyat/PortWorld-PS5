@@ -84,23 +84,23 @@ static void probe_offline(void) {
     printf("net: nifm, friends, ldn and nsd answer as a console with no network: %d of %d results as expected\n",
            (int)(sizeof cases / sizeof *cases) - bad, (int)(sizeof cases / sizeof *cases));
 
-    // PW_LAN=1: a local network request is connected and reports an address; an internet one stays unavailable
-    plat_setenv("PW_LAN", "1");
+    // MKW_LAN=1: a local network request is connected and reports an address; an internet one stays unavailable
+    plat_setenv("MKW_LAN", "1");
     CALL("nifm::SetLocalNetworkMode", 0);
-    CHECK(CALL("nifm::IsNetworkAvailable") == 0, "PW_LAN: an internet request stays unavailable");
+    CHECK(CALL("nifm::IsNetworkAvailable") == 0, "MKW_LAN: an internet request stays unavailable");
     CALL("nifm::SetLocalNetworkMode", 1);
     uint8_t *ip = b;
     memset(b, 0, 0x20);
     int have = !ov_lan_address(b + 0x18, b + 0x1c);   // a machine with no IPv4 address (CI) answers no network
     uint64_t r = CALL("nifm::GetCurrentIpConfigInfo", U(ip), U(ip + 4), U(ip + 8), U(ip + 12), U(ip + 16));
     CHECK(CALL("nifm::IsNetworkAvailable") == 1 && CALL("nifm::HandleNetworkRequestErrorResult") == 0,
-          "PW_LAN: local network available");
+          "MKW_LAN: local network available");
     CHECK(have ? r == 0 && ip[0] && ip[4] == 255 : (uint32_t)r == NIFM_R_NO_NETWORK,
-          "PW_LAN: address %u.%u.%u.%u mask %u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3], ip[4], ip[5], ip[6], ip[7]);
-    printf("net: PW_LAN, local network mode connected at %u.%u.%u.%u/%u.%u.%u.%u\n", ip[0], ip[1], ip[2], ip[3],
+          "MKW_LAN: address %u.%u.%u.%u mask %u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3], ip[4], ip[5], ip[6], ip[7]);
+    printf("net: MKW_LAN, local network mode connected at %u.%u.%u.%u/%u.%u.%u.%u\n", ip[0], ip[1], ip[2], ip[3],
            ip[4], ip[5], ip[6], ip[7]);
     CALL("nifm::SetLocalNetworkMode", 0);
-    plat_setenv("PW_LAN", "");
+    plat_setenv("MKW_LAN", "");
 }
 
 // ---- account: the one local user, its network service account unavailable
@@ -328,8 +328,19 @@ static void probe_codec(void) {
            "pools, slots, sync point events and NV12 reads\n", W, H, good, FRAMES + 1);
 }
 
+// Region k of a heap of at least k + 1 regions, frozen (memory.c mem_freeze): read-only until a write or mem_thaw.
+// The kernel's write into it fails (EFAULT, WSAEFAULT) instead of faulting into the thaw, so every override that has
+// the kernel write guest memory thaws the buffer first. A region thawed by mem_thaw stays thawed 5 s: one each.
+static uint8_t *frozen_region(uint64_t heap, int k) {
+    uint64_t a = heap + ((uint64_t)k << 21);
+    *(volatile uint8_t *)(uintptr_t)a = 1;   // committed (Windows' lazy commit takes the whole 2 MiB) and written
+    CHECK(mem_freeze(a) == 1 && mem_frozen(a), "freeze of heap region %d", k);
+    return (uint8_t *)(uintptr_t)a;
+}
+
 // ---- socket (ov_socket.c): datagrams over the host's loopback with the console's sockaddr, flags and errno, an
-// empty nonblocking read, poll, eventfd, and every overload once
+// empty nonblocking read, poll, eventfd, a receive, an eventfd read and random bytes into a frozen region, and every
+// overload once
 static void probe_socket(void) {
     enum { AF = 2, DGRAM = 2, UDP = 17, NONBLOCK = 2 << 28, SOL = 0xffff, EAGAIN_ = 11, EBADF_ = 9 };
     uint8_t *b = ovp_alloc(0x400);
@@ -338,7 +349,7 @@ static void probe_socket(void) {
     uint64_t *val = (uint64_t *)(b + 0x88);
     int32_t *pfd = (int32_t *)(b + 0x90);
     void **res = (void **)(b + 0xb0);
-    plat_setenv("PW_LAN", "1");   // off, probe_offline's table checks main's stub
+    plat_setenv("MKW_LAN", "1");   // off, probe_offline's table checks main's stub
     CALL("socket::SetAllocator", 0);
     CHECK(CALL("socket::internal::Initialize", 4) == 0, "Initialize");
     CHECK(CALL("socket::IsInitialized") == 1, "IsInitialized");
@@ -384,6 +395,19 @@ static void probe_socket(void) {
     CHECK((int64_t)CALL("socket::SendTo", sa, U(buf), 3, 0x80, U(ab), 16) == 3, "SendTo with MSG_DONTWAIT");
     *fromlen = 16;
     CHECK((int64_t)CALL("socket::RecvFrom", sb, U(buf), 64, 0, U(from), U(fromlen)) == 3, "RecvFrom 2");
+    // the game's receive buffer in a frozen region: the datagram lands and the region is thawed
+    uint64_t heap = 0;
+    CHECK(mem_set_heap_size(3ull << 21, &heap) == 0, "SetHeapSize 6 MiB");
+    uint8_t *fz = frozen_region(heap, 0);
+    CHECK((int64_t)CALL("socket::SendTo", sa, U("frozen"), 6, 0, U(ab), 16) == 6, "SendTo for the frozen buffer");
+    pfd[0] = sb, pfd[1] = 1;
+    CHECK((int)CALL("socket::Poll", U(pfd), 1, 1000) == 1, "Poll before the frozen receive");
+    *fromlen = 16;
+    got = (int64_t)CALL("socket::RecvFrom", sb, U(fz + 0x100), 64, 0, U(from), U(fromlen));
+    int64_t err = got < 0 ? (int64_t)CALL("socket::GetLastErrno") : 0;
+    CHECK(got == 6 && !memcmp(fz + 0x100, "frozen", 6) && !mem_frozen(U(fz)),
+          "RecvFrom into a frozen region: %lld bytes, errno %lld, still frozen %d", (long long)got, (long long)err,
+          mem_frozen(U(fz)));
     // LAN only: an internet address is refused before anything is sent (8.8.8.8:53, a public one), and so is a bind to it
     const uint8_t pub[4] = {8, 8, 8, 8};
     memset(from, 0, 16);
@@ -400,11 +424,20 @@ static void probe_socket(void) {
     *val = 0;
     CHECK(e >= 0 && (int)CALL("socket::EventFdWrite", e, 3) == 0 && (int)CALL("socket::EventFdRead", e, U(val)) == 0 &&
               *val == 3, "EventFd: %d, read %llu", e, (unsigned long long)*val);
+    uint64_t *fv = (uint64_t *)(frozen_region(heap, 1) + 0x200);   // the counter read into a frozen region
+    CHECK((int)CALL("socket::EventFdWrite", e, 5) == 0 && (int)CALL("socket::EventFdRead", e, U(fv)) == 0 && *fv == 5 &&
+              !mem_frozen(U(fv)), "EventFdRead into a frozen region: read %llu", (unsigned long long)*fv);
     CHECK((int)CALL("socket::Close", e) == 0, "Close eventfd");
 #else
     CHECK((int)CALL("socket::EventFd", 0, 4) == -1 && (int)CALL("socket::EventFdWrite", 0, 1) == -1 &&
               (int)CALL("socket::EventFdRead", 0, U(val)) == -1, "EventFd unsupported on Windows");
 #endif
+    // random bytes into a frozen region, whose fresh pages read as zeros (Linux: getrandom is the kernel's write, which
+    // failed into a fatal; Windows' BCryptGenRandom writes from user mode and faults into the thaw)
+    uint8_t *fr = frozen_region(heap, 2) + 0x300;
+    CALL("crypto.GenerateCryptographicallyRandomBytes", U(fr), 32);
+    CHECK(memcmp(fr, (uint8_t[32]){0}, 32) && !mem_frozen(U(fr)), "random bytes into a frozen region: all zero");
+    CHECK(mem_set_heap_size(0, &heap) == 0, "SetHeapSize 0");
     CHECK((int)CALL("socket::Close", sa) == 0 && (int)CALL("socket::Close", sb) == 0, "Close");
     CHECK((int)CALL("socket::Close", sa) == -1 && CALL("socket::GetLastErrno") == EBADF_, "Close twice: EBADF");
     *res = b;
@@ -413,9 +446,9 @@ static void probe_socket(void) {
     CALL("socket::FreeAddrInfo(addrinfo)", 0);
     CALL("socket::FreeAddrInfo", 0);
     CHECK(CALL("socket::Finalize") == 0, "Finalize");
-    plat_setenv("PW_LAN", "");
+    plat_setenv("MKW_LAN", "");
     CHECK((int)CALL("socket::Socket(int)", AF, DGRAM, UDP) == -1 && CALL("socket::GetLastErrno") == 50,
-          "PW_LAN off again: Socket -1, ENETDOWN");
+          "MKW_LAN off again: Socket -1, ENETDOWN");
     printf("socket: UDP on loopback port %d through the console's sockaddr, poll, EAGAIN and eventfd\n", port);
 }
 

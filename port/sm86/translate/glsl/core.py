@@ -30,17 +30,22 @@ from glsl.head import (
     declarations,
     mesh_head,
     mesh_head_cs,
+    mesh_output,
+    mesh_output_cs,
     task_head,
     task_head_cs,
 )
+from glsl import bindless
 from glsl.mem import MemOps
 from glsl.tex import TexOps
 from glsl.thread import ThreadOps
 
-# SM86_SPEC=1: fixed-address constant words read through specialization constants (Builder.const) for PW_SPEC's
+# SM86_SPEC=1: fixed-address constant words read through specialization constants (Builder.const) for MKW_SPEC's
 # variants. Off by default: on the Radeon 660M the variants left the GPU time as it was (sp-ab2, 01/11/2026) and the
 # constants make the SPIR-V 43 % larger.
 SPEC_ON = os.environ.get("SM86_SPEC", "0") == "1"
+# SM86_BINDLESS=1: constant banks and storage buffers through a per-draw table of buffer addresses (glsl/bindless.py)
+BINDLESS_ON = int(os.environ.get("SM86_BINDLESS", "0") or 0)   # 2: textures by index too
 
 
 class Builder(AluOps, MemOps, TexOps, ThreadOps):
@@ -57,6 +62,8 @@ class Builder(AluOps, MemOps, TexOps, ThreadOps):
         self.uses_subgroup = self.uses_shfl = self.uses_shared = self.uses_prmt = self.uses_arith = False
         self.uses_nminmax = False
         self.txq_tex: set[tuple[int, int]] = set()  # textures TXQ reads the size of (txqsz_* functions)
+        self.txq_levels: set[tuple[int, int]] = set()  # textures TXQ reads the level count of (txqlv_* functions)
+        self.txq_guess: set[tuple[int, int]] = set()  # textures typed only by TXQ's sampler2D so far: TLD/TMML decide
         self.uses_shadow_lod = False
         self.uses_demote = False
         self.lmem_bytes = 0  # local memory (LDL/STL): the furthest constant extent, 0 = none
@@ -91,7 +98,7 @@ class Builder(AluOps, MemOps, TexOps, ThreadOps):
         the driver keeps the plain read. Storage buffer addresses stay plain: the traced bases subtract them."""
         if bank == 0 and byte == 0x644 and self.stage == "vs" and not (self.task or self.mesh):
             # The draw's base instance, which NVN's indirect draw macros write into c0 from the GPU-written arguments
-            # (another translator swaps the read for the BaseInstance attribute; an idea). The runtime can only
+            # (eden-nx2 macro.cpp:149-155 swaps the read for the BaseInstance attribute; an idea). The runtime can only
             # fill c0 for direct draws. 139 VS add it to InstanceId; on indirect draws the trees' VS read the first
             # instances' matrices and materials: trees out of place and black (06/11/2026).
             return "uint(gl_BaseInstance)"
@@ -168,12 +175,12 @@ class Builder(AluOps, MemOps, TexOps, ThreadOps):
             return ""
         # MEMBAR orders this thread's memory accesses for the others: four compute of MKW share data between the
         # lanes of a 16-thread group through STS / MEMBAR.SC.VC / LDS with no BAR, which dropped left the compiler free
-        # to move the load first. .CTA as groupMemoryBarrier, the rest as memoryBarrier (InstEmitBarrier, MIT)
+        # to move the load first. .CTA as groupMemoryBarrier, the rest as memoryBarrier (Ryujinx InstEmitBarrier, MIT)
         if op == "MEMBAR":
             return "groupMemoryBarrier();" if i.sym("sco") == "CTA" else "memoryBarrier();"
         if op == "FMUL":
             # .D2/.D4/.D8 and .M2/.M4/.M8 scale the product by a power of two before .SAT; read as plain a * b they
-            # were 9 140 wrong multiplies in 4 579 programs
+            # were 9 140 wrong multiplies in 4 579 programs (eden-nx2 lower_to_maxwell.h FMUL, NX2navi idea)
             scale = FMUL_SCALE.get(i.sym("scale"), "")
             plain = None if scale else self.fold_ipa_w(i)
             if plain:
@@ -253,8 +260,8 @@ class Builder(AluOps, MemOps, TexOps, ThreadOps):
         if op == "PLOP3":
             return self.plop3(i)
         if op == "KILL":
-            # Demote, not discard (OpKill): the lane stays a helper to the end, as other
-            # translators emit KIL, DXVK and Dawn their discard. OpKill ends it inside divergent flow, and
+            # Demote, not discard (OpKill): the lane stays a helper to the end, as eden-nx2 emits KIL
+            # (emit_spirv_control_flow.cpp), DXVK and Dawn their discard. OpKill ends it inside divergent flow, and
             # every NVIDIA 616-621 hang of #22 ("instruction pointer invalid" after 1-1.5 s of a stuck pass) drew
             # with a fragment stage that kills: 8 of 8 pairs, against 2176 of the 7262 fragment stages (30 %).
             self.uses_demote = True
@@ -363,7 +370,8 @@ ZOMBIE_SKIPS = frozenset({"STG", "STS", "ATOMG", "ATOMS", "ATOM", "RED", "SUST",
 
 
 def translate(
-    sph: Sph | None, insns: list[Insn], stage: str, shape: tuple[int, int, int, int] | None = None, c1: bytes = b""
+    sph: Sph | None, insns: list[Insn], stage: str, shape: tuple[int, int, int, int] | None = None, c1: bytes = b"",
+    mesh_control: tuple[bytes, bytes] | None = None,
 ) -> tuple[str, dict]:
     """shape: compute_shape() of a compute program; without it the workgroup is 1x1x1 (a census without controls).
     c1: the program's own constants (extract.py <sha1>.c1), where a BRX's jump table is."""
@@ -453,7 +461,7 @@ def translate(
             # A branch to itself is the closing loop after the last EXIT: never reached, but must not spin.
             stmt = "return;" if target == i.pc else f"{{ pc = {target}u; continue; }}"
             # BRA's own predicate operand (`@!P2 BRA P4, target`): the jump is taken when the guard and it both hold
-            # Dropped, 612 jumps in 317 programs went on the guard alone: the
+            # (eden-nx2 lower_to_maxwell.h:2178-2193). Dropped, 612 jumps in 317 programs went on the guard alone: the
             # wave simulation's atan2 skipped the kx = 0 column and filled its FFT with NaN (01/11/2026).
             pp = pred(i.v("Pp"), i.v("Pp@not")) if i.has("Pp") and (i.v("Pp", PT) != PT or i.v("Pp@not", 0)) else None
             if pp and target != i.pc:
@@ -500,15 +508,18 @@ def translate(
     first_form = 0  # an append counter reset by the first invocation only (glsl/first_store.py)
     if structured is not None and stage == "cs" and shape and any("atomic" in x for x in structured):
         structured, first_form = first_store.split(structured, shape)
+        if first_form:
+            b.cbufs.add(0)  # the split's guard reads the original grid dimensions
     gsearch = b.global_search_fns() + b.ipa_dyn_fns()  # before the declarations: it reads bank 0 and may mark buffers written
     head = declarations(b, stage, shape)
     if first_form:
         head.append(first_store.declaration())
         b.reflection["first_store"] = first_form
+        b.reflection["first_store_indirect"] = 1
     regs = ", ".join([f"r{n} = 0u" for n in sorted(b.regs)] + [f"ur{n} = 0u" for n in sorted(b.uregs)]) or "rdummy = 0u"
     preds = ", ".join([f"p{n} = false" for n in range(7)] + [f"up{n} = false" for n in range(7)])
-    # precise: no FMUL + FADD fused into an FMA by the compiler (NoContraction on each FADD, FMUL and
-    # FFMA). Two programs
+    # precise: no FMUL + FADD fused into an FMA by the compiler (NoContraction, as eden-nx2 marks each FADD, FMUL and
+    # FFMA: frontend/maxwell/translate/impl/floating_point_add.cpp:25, floating_point_multiply.cpp:66). Two programs
     # computing one position (a depth pre-pass and an EQUAL colour pass) must get the same bits, as on the console;
     # fused differently, the MKW bushes failed the EQUAL test and stayed black (01/11/2026).
     decl = [f"    precise uint {regs};", f"    bool {preds};", "    uint loops = 0u;"]
@@ -527,9 +538,12 @@ def translate(
         head = task_head(head)
         tail_task = TASK_MAIN
     elif b.mesh:
-        head_cs, tail_cs = mesh_head_cs(head), MESH_MAIN_CS
-        head = mesh_head(head)
-        tail_task = MESH_MAIN
+        head_cs, tail_cs, native = mesh_head_cs(head), MESH_MAIN_CS, None
+        if mesh_control and sph:
+            head_cs, tail_cs, layout = mesh_output_cs(head, sph.words, *mesh_control)
+            b.reflection["mesh_output"] = layout
+            native = mesh_output(head, sph.words, *mesh_control)
+        head, tail_task = native or (mesh_head(head), MESH_MAIN)
     else:
         tail_task = ""
     head = [*head, *gsearch]
@@ -543,4 +557,7 @@ def translate(
         prog = [entry, *main, *body, "    default: return;", "    }", "    }", "}"]
     if head_cs is not None:
         b.reflection["cs_glsl"] = "\n".join([*head_cs, *prog, tail_cs])
-    return "\n".join([*head, *prog, tail_task]), b.reflection
+    src = "\n".join([*head, *prog, tail_task])
+    if BINDLESS_ON and head_cs is None:
+        src = bindless.apply(src, b.reflection, stage, BINDLESS_ON)
+    return src, b.reflection

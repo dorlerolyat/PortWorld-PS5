@@ -306,13 +306,13 @@ static void test_arbiter(Cpu *c) {
     CHECK(sig(c, 2, 5, 0) == 0 && g_arb == 6, "signal type 2, no waiter, count 0: value %d (want 6)", (int32_t)g_arb);
     ArbJob jc = {.type = 2, .value = 6, .timeout = -1};
     h = arb_spawn(c, &jc);
-    CHECK(sig(c, 2, 6, -1) == 0 && g_arb == 5, "signal type 2, 1 waiter, count -1: value %d (want 5)", (int32_t)g_arb);
+    CHECK(sig(c, 2, 6, -1) == 0 && g_arb == 4, "signal type 2, 1 waiter, count -1: value %d (want 4)", (int32_t)g_arb);
     join(c, h);
     CHECK(ja.r == 0 && jb.r == 0 && jc.r == 0, "wait type 2 results %#x %#x %#x", ja.r, jb.r, jc.r);
     CHECK(sig(c, 2, 7, 1) == KERN_R_BAD_STATE, "signal type 2 with a different value");
     // timeout, invalid type
     uint64_t t0 = kern_now_ns();
-    uint32_t r = sv(c, 0x34, arb, 2, 5, 5000000);
+    uint32_t r = sv(c, 0x34, arb, 2, 4, 5000000);
     double ms = ms_since(t0);
     CHECK(r == KERN_R_TIMEOUT && ms >= 5.0, "wait type 2 with a 5 ms timeout: %#x after %.2f ms", r, ms);
     // wait type 3, if the 64-bit word is equal: the upper half counts, the address is 8-aligned
@@ -424,12 +424,12 @@ static void test_cores(Cpu *c) {
     int now, held_max;
     kern_core_stats(&now, &held_max);
     uint32_t cpus = plat_cpu_count();
-    int gate = !cfg_bool("PW_FREE_CORES");   // the kernel's own switch
+    int gate = !cfg_bool("MKW_FREE_CORES");   // the kernel's own switch
     int ok = g_run_max <= PROBE_CORES && held_max <= PROBE_CORES && !g_core_clash &&
              (cpus <= PROBE_CORES || CORE_WORKERS < PROBE_CORES || g_run_max == PROBE_CORES);
     printf("virtual cores: %d threads x %d runs on %u host CPUs: at most %d running guest code at once, at most %d "
            "core holders (kernel count), %d core-number clashes: %s\n", CORE_WORKERS, CORE_RUNS, cpus, g_run_max,
-           held_max, g_core_clash, !gate ? "not checked (PW_FREE_CORES is set)" : ok ? "ok" : "FAIL");
+           held_max, g_core_clash, !gate ? "not checked (MKW_FREE_CORES is set)" : ok ? "ok" : "FAIL");
     CHECK(ok || !gate, "virtual cores");
 }
 
@@ -460,12 +460,27 @@ static void test_core_args(Cpu *c) {
     CHECK(sv(c, 0x0F, h, -1, 0, 0) != 0, "SetThreadCoreMask with an empty mask accepted");
     CHECK(sv(c, 0x0F, h, -3, 1u << 1, 0) != 0, "SetThreadCoreMask(-3) with the ideal core outside the new mask accepted");
     CHECK(sv(c, 0x0E, 0, 0, h, 0) == 0 && c->x[1] == 4 && c->x[2] == 0x18, "a refused SetThreadCoreMask changed the thread");
+    // GetThreadCoreMask reports the ideal core the guest set (Atmosphère KThread::GetCoreMask), not our scheduler
+    // hint: -1 after "don't care". The game copies a thread's (core, mask) to its network thread (#343), so the pair
+    // read back must be accepted by SetThreadCoreMask.
+    uint32_t h2;
+    CHECK(try_create(c, 0, &h2) == 0, "CreateThread on core 0");
+    CHECK(sv(c, 0x0F, h2, -1, 1u << 2, 0) == 0, "SetThreadCoreMask(-1, mask 0x4)");
+    CHECK(sv(c, 0x0E, 0, 0, h2, 0) == 0 && (int32_t)c->x[1] == -1 && c->x[2] == 0x4,
+          "GetThreadCoreMask after SetThreadCoreMask(-1, 0x4): core %d mask %#llx (want -1, 0x4)", (int32_t)c->x[1],
+          (unsigned long long)c->x[2]);
+    CHECK(sv(c, 0x0F, h2, (uint64_t)c->x[1], c->x[2], 0) == 0, "the (core, mask) read back refused by SetThreadCoreMask");
+    CHECK(sv(c, 0x0F, h2, 4, 1u << 4, 0) == 0 && sv(c, 0x0F, h2, -3, 1u << 4 | 1u << 5, 0) == 0 &&
+              sv(c, 0x0E, 0, 0, h2, 0) == 0 && c->x[1] == 4 && c->x[2] == 0x30,
+          "SetThreadCoreMask(-3) after core 4: core %llu mask %#llx (want 4, 0x30)", (unsigned long long)c->x[1],
+          (unsigned long long)c->x[2]);
     // the special ideal cores (svc_types_common.hpp): -1 don't care keeps the mask given, -2 the process's core alone
     CHECK(sv(c, 0x0F, h, -1, 0x3f, 0) == 0 && sv(c, 0x0E, 0, 0, h, 0) == 0 && c->x[2] == 0x3f,
           "SetThreadCoreMask(-1, 0x3f): mask %#llx (want 0x3f)", (unsigned long long)c->x[2]);
     CHECK(sv(c, 0x0F, h, -2, 0, 0) == 0 && sv(c, 0x0E, 0, 0, h, 0) == 0 && c->x[2] == 1,
           "SetThreadCoreMask(-2): mask %#llx (want 0x1, the process's ideal core)", (unsigned long long)c->x[2]);
     CHECK(sv(c, 0x16, h, 0, 0, 0) == 0, "CloseHandle(thread %#x)", h);
+    CHECK(sv(c, 0x16, h2, 0, 0, 0) == 0, "CloseHandle(thread %#x)", h2);
     printf("core arguments: cores 0-%d accepted, %d and masks outside refused: %s\n", PROBE_CORES - 1, PROBE_CORES,
            failures == before ? "ok" : "FAIL");
 }

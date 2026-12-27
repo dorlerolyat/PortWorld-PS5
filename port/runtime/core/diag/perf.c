@@ -1,10 +1,11 @@
-// Frame timing (PW_TRACE=perf, the frame-time summary, the performance overlay's counts), the A/B switches (rt_ab,
-// rt_knob) and PW_ONE_PER_CORE. The sampling profiler (PW_PROFILE) is the OS's (prof_win.c); without one the weak
+// Frame timing (MKW_TRACE=perf, the frame-time summary, the performance overlay's counts), the A/B switches (rt_ab,
+// rt_knob) and MKW_ONE_PER_CORE. The sampling profiler (MKW_PROFILE) is the OS's (prof_win.c); without one the weak
 // prof_sampler_* below do nothing.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "benchmark.h"
 #include "cfg.h"
 #include "flight.h"
 #include "gfx.h"
@@ -16,13 +17,13 @@
 volatile uint32_t prof_render_tid, prof_main_tid, prof_replay_tid;
 
 __attribute__((weak)) int prof_sampler_start(void) {
-    if (cfg_get("PW_PROFILE")) rt_log("prof: PW_PROFILE: no sampling profiler on this OS");
+    if (cfg_get("MKW_PROFILE")) rt_log("prof: MKW_PROFILE: no sampling profiler on this OS");
     return 0;
 }
 __attribute__((weak)) void prof_sampler_write(void) {}
 __attribute__((weak)) void prof_sampler_frame(uint64_t frame, uint64_t now, uint64_t d) { (void)frame, (void)now, (void)d; }
 
-// PW_TRACE=perf, PW_FLIGHT=1 or the full performance overlay: event counts are taken. Wait times are always taken
+// MKW_TRACE=perf, MKW_FLIGHT=1 or the full performance overlay: event counts are taken. Wait times are always taken
 // (frame-time summary). perf_base: the part fixed at start.
 static int perf_on, perf_base;
 static int overlay;   // performance overlay mode (perf_set_overlay): 0 off, 1 fps, 2 full
@@ -43,6 +44,7 @@ uint64_t perf_gpu_busy_total(void) { return (uint64_t)__atomic_load_n(&gpu_busy_
 void prof_start(void) {
     flight_init();
     ctl_init();
+    cpuload_start();
     atexit(perf_summary_flush);   // boot.c's _exit path goes through prof_write instead
     perf_base = (rt_trace & RT_TRACE_PERF) || flight_on;
     perf_on = perf_base || overlay == 2;
@@ -52,11 +54,12 @@ void prof_start(void) {
 void prof_write(void) {   // everything a run writes at exit for its diagnostics
     perf_summary_flush();
     impcensus_write();
+    fncensus_write();
     prof_sampler_write();
 }
 
-// ---- PW_TRACE=perf: frame interval and the time the render thread spends waiting, logged every 60 presents. The
-// flight recorder (PW_FLIGHT=1, flight.c) takes the same numbers per frame.
+// ---- MKW_TRACE=perf: frame interval and the time the render thread spends waiting, logged every 60 presents. The
+// flight recorder (MKW_FLIGHT=1, flight.c) takes the same numbers per frame.
 static uint64_t wait_ns[PERF_N], frame_ns[PERF_N], worst_ns[PERF_N];   // window totals, this frame, the slowest frame
 
 uint64_t perf_begin(void) { return kern_now_ns(); }
@@ -64,11 +67,16 @@ uint64_t perf_begin(void) { return kern_now_ns(); }
 void perf_replay_thread(void) { prof_replay_tid = plat_thread_id(); }
 void perf_main_thread(void) { prof_main_tid = plat_thread_id(); }
 
+static volatile int64_t fence_total_ns;   // PERF_FENCE since the start, never reset (perf_fence_total)
+
+uint64_t perf_fence_total(void) { return (uint64_t)__atomic_load_n(&fence_total_ns, __ATOMIC_RELAXED); }
+
 void perf_end(int kind, uint64_t t0) {
     if (!t0) return;
     uint32_t tid = plat_thread_id();
     if (tid != prof_render_tid && tid != prof_replay_tid) return;
     uint64_t d = kern_now_ns() - t0;
+    if (kind == PERF_FENCE) plat_add64(&fence_total_ns, (int64_t)d);
     if (tid == prof_render_tid && !prof_replay_tid) {   // one thread adds: no atomics on the synchronous path
         wait_ns[kind] += d;
         frame_ns[kind] += d;
@@ -144,8 +152,11 @@ static void ft_report(uint64_t now, const char *tag) {
 __attribute__((weak)) void gfx_exit_log(void) {}
 
 void perf_summary_flush(void) {   // at exit (prof_write)
+    frames_flush();
+    simtrace_flush();
     if (summary_t0) {
         ft_report(kern_now_ns(), "exit");
+        kern_late_exit();
         gfx_exit_log();
     }
     summary_t0 = 0;
@@ -185,6 +196,7 @@ static uint64_t ft_frame(uint64_t frame, uint64_t now, uint64_t d) {
 // process memory, and which side holds the frame back. pace: the frame waited for pacing (vsync, the frame limiter) at
 // least 15% of the window; gpu: the GPU was busy for 80% of the frame interval or more (without timestamps: threads
 // waited for fences for half the interval or more); cpu otherwise.
+__attribute__((weak)) size_t nvn_cmd_census(char *out, size_t cap);   // nvn_api_cmd.c, absent in the tools
 static void perf_gpu_line(uint64_t frame, double interval_ms, double pace_share, uint64_t n) {
     PerfGpu g;
     memset(&g, 0, sizeof g);
@@ -207,37 +219,52 @@ static void perf_gpu_line(uint64_t frame, double interval_ms, double pace_share,
     rt_log("perf: frame %llu: %s; fence wait per frame: render thread %.2f ms, other threads %.2f ms; %s; ram working set "
            "%.0f MiB, private %.0f MiB; bound: %s",
            (unsigned long long)frame, gs, rw, ow, vs, ws, priv, bound);
+    // MKW_PRIV_LOG=N: every N frames, the private memory by allocation and what grew (win32_census.c; #961's leak)
+    static int every = -1;
+    static uint64_t last;
+    if (every < 0) every = cfg_get("MKW_PRIV_LOG") ? atoi(cfg_get("MKW_PRIV_LOG")) : 0;
+    char cb[2048];
+    if (every > 0 && frame >= last + (uint64_t)every) {
+        last = frame;
+        if (plat_private_census(cb, sizeof cb)) rt_log("mem: private census frame %llu: %s", (unsigned long long)frame, cb);
+        if (nvn_cmd_census && nvn_cmd_census(cb, sizeof cb)) rt_log("mem: private census frame %llu: %s", (unsigned long long)frame, cb);
+    }
 }
 
-// PW_AB_INVERT=1 swaps the blocks (B A A B): a race's stretches are not equally heavy (sl-ab1, 06/11/2026: texture
+// MKW_AB_INVERT=1 swaps the blocks (B A A B): a race's stretches are not equally heavy (sl-ab1, 06/11/2026: texture
 // queries, which no switch changed, 8 % more in B), so a run and its inverted twin put each stretch once on each side.
 int rt_ab(void) {
-    static int64_t period = -1;   // us of world clock; 0: off
+    static int64_t period = -1;   // us of the A/B clock (frame_ab_clock_us); 0: off
     static int invert;
     if (period < 0) {
-        const char *e = cfg_get("PW_AB"), *i = cfg_get("PW_AB_INVERT");
+        const char *e = cfg_get("MKW_AB"), *i = cfg_get("MKW_AB_INVERT");
         period = e && *e ? (int64_t)(atof(e) * 1e6) : 0;
         invert = i && *i && strcmp(i, "0");
-        if (period && invert) rt_log("perf: A/B blocks in the order B A A B (PW_AB_INVERT)");
+        if (period && invert) rt_log("perf: A/B blocks in the order B A A B (MKW_AB_INVERT)");
     }
-    int64_t w = period ? frame_step_world_us() : -1;
-    if (w < 0) return 0;   // before the world clock: A
+    int64_t w = period ? frame_ab_clock_us() : -1;
+    if (w < 0) return 0;   // before the A/B clock: A
     int64_t k = w / period % 4;
     return (k == 1 || k == 2) != invert;
 }
 
 int rt_knob(const char *name, const char *def) {
     char key[64];
-    snprintf(key, sizeof key, "PW_%s", name);
+    snprintf(key, sizeof key, "MKW_%s", name);
     const char *e = cfg_get(key);
     if (!e || !*e) e = def;
-    return !strcmp(e, "ab") ? 2 : strcmp(e, "0") != 0;
+    return !strcmp(e, "ab") ? 2 : !strcmp(e, "ba") ? 3 : strcmp(e, "0") != 0;
 }
 
-// PW_ONE_PER_CORE=1: the process keeps the first logical processor of each physical core, so busy threads (the
+// MKW_ONE_PER_CORE=1: the process keeps the first logical processor of each physical core, so busy threads (the
 // render thread, the guest cores, the job workers) never share a core's execution units with another; "ab" switches
-// it with the A/B blocks. Off by default until measured here; another recompilation
-// reported +4-10% from the same rule on an 8-core SMT CPU.
+// it with the A/B blocks. Savage Wind Recomp reported +4-10% from the same rule on an 8-core SMT CPU. Off by default:
+// in players' in-run A/Bs and their inverted twins (#972, 0.1.19 and 0.1.20) it cost the render thread 1 ms a frame
+// (+6 %) with two players on a Ryzen 7 5800X3D, where the recording chunks and the guest cores want the siblings; with
+// one player there it saved 1.4 ms of the render thread and nothing of the frame, held at 60 fps; on 12 cores (5900X,
+// one plain run) it did nothing.
+// Off, the process's processors are left alone: setting them all at the first present undid a replay thread already
+// held to its own (vk_place.c).
 static void cpu_placement(void) {
     static int mode = -1, applied = -1;
     static uint64_t all, one;
@@ -250,6 +277,7 @@ static void cpu_placement(void) {
         else
             mode = 0;
     }
+    if (!mode) return;
     int on = RT_KNOB_ON(mode);
     if (on == applied) return;
     applied = on;
@@ -261,25 +289,30 @@ void perf_present(uint64_t frame) {
     static int64_t win_prev[PERF_CNT_N];
     prof_render_tid = plat_thread_id();
     if (rt_trace & RT_TRACE_SCHED) kern_sched_report(frame);
+    kern_prio_frame(frame);
     seqwatch_frame(frame);
     if (!seqwatch_window()) hostfn_time_report(frame);
     uint64_t now = kern_now_ns(), d = last ? now - last : 0;
     prof_sampler_frame(frame, now, last ? d : 0);
     uint64_t rep = ft_frame(frame, now, d);   // d is 0 on the first present: it only starts the period
+    frames_row(frame, d, frame_ns, rep);
+    bench_frame(d);
+    simtrace("pr", frame, 0, 0);
     ab_b += rt_ab();
     cpu_placement();
     if (__atomic_load_n(&overlay, __ATOMIC_RELAXED))   // the overlay's only cost while it is off: this branch
         perfmon_frame(now, d, frame_ns, rep, __atomic_load_n(&counts[PERF_CNT_TEX_UP], __ATOMIC_RELAXED));
     kern_core_diag_frame(frame, d);
+    kern_late_frame((uint32_t)frame, now, frame_present_interval());
     if (flight_on) flight_frame(frame, now, d, frame_ns, counts);
     if (!(rt_trace & RT_TRACE_PERF)) {
         memset(frame_ns, 0, sizeof frame_ns);
         last = now;
         return;
     }
-    static uint64_t slow_ns;   // PW_PERF_SLOW_MS (default 50): frames at least this long get a line of their own
+    static uint64_t slow_ns;   // MKW_PERF_SLOW_MS (default 50): frames at least this long get a line of their own
     if (!slow_ns) {
-        const char *e = cfg_get("PW_PERF_SLOW_MS");
+        const char *e = cfg_get("MKW_PERF_SLOW_MS");
         slow_ns = (uint64_t)(e && atoi(e) > 0 ? atoi(e) : 50) * 1000000ull;
     }
     if (last) {
@@ -319,11 +352,11 @@ void perf_present(uint64_t frame) {
                (span > wait_ns[PERF_PACE] ? span - wait_ns[PERF_PACE] : 0) / 1e6 / n,
                plat_xchg64(&replay_ns, 0) / 1e6 / n, (unsigned long long)ab_b, (unsigned long long)n, frame_step_world_us() / 1e6);
     if (n && span) perf_gpu_line(frame, sum / 1e6 / n, (double)wait_ns[PERF_PACE] / span, n);
-    // PW_LOCK_PROF=1: the waits per lock in this window (vk_sync.c's line needs 1,200 submissions; the boot has fewer)
+    // MKW_LOCK_PROF=1: the waits per lock in this window (vk_sync.c's line needs 1,200 submissions; the boot has fewer)
     if (n && span) {
         char lb[1024];
         if (plat_lock_report(0, lb, sizeof lb))
-            rt_log("perf: frame %llu: lock waits (PW_LOCK_PROF):%s", (unsigned long long)frame, lb);
+            rt_log("perf: frame %llu: lock waits (MKW_LOCK_PROF):%s", (unsigned long long)frame, lb);
     }
     sum = max = n = ab_b = 0;
     memset(wait_ns, 0, sizeof wait_ns);

@@ -1,4 +1,5 @@
-// Copyright (c) 2026 MacNativeGames contributors. MIT License.
+// Adapted from MacNativeGames games/totk/runtime/services.c @ b75be8c (MIT, Copyright (c) 2026 MacNativeGames
+// contributors), lines 304-382.
 // The SVC entry of the lifted code: preemption checkpoint, trace, then the thread and
 // synchronization SVCs (kernel.c), transfer memory, memory (memory.c), Break, OutputDebugString, GetInfo and ExitProcess. The 21 SVCs
 // TotK has but never reaches on MNG's boot path stop with a named fatal, the caller and the guest backtrace.
@@ -9,7 +10,8 @@
 #include "fs.h"
 #include "hacks.h"
 #include "host.h"
-#include "kernel.h"
+#include "kernel_int.h"
+#include "plugin.h"
 #include "vk.h"
 #include "platform/platform.h"
 
@@ -19,11 +21,16 @@
 #define PERM_RW 3u
 #define PROGRAM_ID 0x0400c3f00006e000ull   // Mario Kart World (main.npdm ACI0)
 
-static uint64_t g_svcs;
+static uint64_t g_svcs_orphan;   // SVCs when c->thread == NULL (tests/host calls)
 void (*volatile svc_test_exit_hook)(unsigned code);
 
 RtStats rt_stats(void) {
-    return (RtStats){__atomic_load_n(&g_svcs, __ATOMIC_RELAXED), kern_threads_created(), hostfn_calls()};
+    lock();
+    uint64_t svcs = g_svcs_exited + __atomic_load_n(&g_svcs_orphan, __ATOMIC_RELAXED);
+    for (RtThread *t = g_all; t; t = t->all) svcs += __atomic_load_n(&t->svcs, __ATOMIC_RELAXED);
+    uint64_t threads = g_created;
+    unlock();
+    return (RtStats){svcs, threads, hostfn_calls()};
 }
 
 static int readable(uint64_t a, uint64_t n) { return plat_mem_readable(a, n); }
@@ -117,7 +124,7 @@ static void get_info(Cpu *c, uint64_t pc) {
     case 8: v = 0; break;                       // debugger attached
     case 10: v = 0; break;                      // idle tick count
     case 11:                                    // random entropy
-        if (seed_random(c->x[3], &v)) break;   // core/hacks/seed.c: PW_SEED
+        if (seed_random(c->x[3], &v)) break;   // core/hacks/seed.c: MKW_SEED
         if (!plat_random(&v, sizeof v)) rt_fatal("GetInfo 11: no random bytes from the system");
         break;
     case 18: v = PROGRAM_ID; break;
@@ -137,22 +144,26 @@ static void get_info(Cpu *c, uint64_t pc) {
 static void svc_body(Cpu *c, uint32_t imm, uint64_t pc);
 
 void rt_svc(Cpu *c, uint32_t imm, uint64_t pc) {
-    kern_checkpoint();
-    if (__builtin_expect(!kern_host_track || !c->thread, 1)) {
+    if (__builtin_expect(c->thread && kern_preempt_pending(c->thread), 0)) kern_checkpoint();
+    // kern_host_track is 1 by default (MKW_ASYNC_PREEMPT): predict the tracked path.
+    if (__builtin_expect(!kern_host_track || !c->thread, 0)) {
         svc_body(c, imm, pc);
         return;
     }
+    // the thread is in this SVC, not in the host function it called last (hostfn.c hostfn_refused reads its pc)
+    __atomic_store_n(&c->pc, pc, __ATOMIC_RELAXED);
     void *t = c->thread;   // kern_host_track: the SVC counted in the thread's host depth (hostfn.c hostfn_tracked)
     int *d = kern_host_depth(t);
     __atomic_store_n(d, *d + 1, __ATOMIC_RELAXED);
     svc_body(c, imm, pc);
     int n = *d - 1;
     __atomic_store_n(d, n, __ATOMIC_RELAXED);
-    if (!n && kern_preempt_pending(t)) kern_host_left(t);
+    if (__builtin_expect(!n && kern_preempt_pending(t), 0)) kern_host_left(t);
 }
 
 static void svc_body(Cpu *c, uint32_t imm, uint64_t pc) {
-    __atomic_fetch_add(&g_svcs, 1, __ATOMIC_RELAXED);
+    if (__builtin_expect(c->thread != NULL, 1)) ((RtThread *)c->thread)->svcs++;
+    else __atomic_fetch_add(&g_svcs_orphan, 1, __ATOMIC_RELAXED);
     if (rt_trace & RT_TRACE_SVC) {
         char at[160];
         rt_log("svc %#x at %s x0=%#llx x1=%#llx x2=%#llx x3=%#llx", imm, ldr_describe(pc, at, sizeof at),
@@ -233,6 +244,7 @@ static void svc_body(Cpu *c, uint32_t imm, uint64_t pc) {
                    // profile saved, logs flushed, exit code 0
         char at[160];
         rt_log("guest ExitProcess at %s; exiting", ldr_describe(pc, at, sizeof at));
+        plugins_exit();
         fs_save_flush();
         vk_pipeline_save();
         prof_write();

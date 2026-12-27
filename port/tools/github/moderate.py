@@ -11,11 +11,19 @@ crashes came in several issues, and RecompLauncher's reports (no form) got no la
 Rules (the bot never comments where a maintainer already did):
 - empty (under 30 characters, no attachment) or asking for the game: closed as not planned
 - a bug report without a log and no replies yet: `needs-logs`, closed as not planned after 7 days without a reply from its author
+  or a log from anyone
 - a known error: `duplicate` and "looks like #N", closed as its duplicate at once; its author's reply reopens it
   (14/11/2026: the 3 days, swept once a day and late, left 13 labelled duplicates open for up to 5 days)
-- a report on a release older than the newest two, quiet for 3 days: `needs-retry`, asked to try the latest; closed as
-  not planned after 7 days without a reply from its author (14/11/2026: 43 of 130 open issues were on 0.1.8 or older)
-- a maintainer's reply with "Fixed in vX": closed if vX is out, else `fixed-next-release`; with "same as #N": duplicate
+- a report on a release older than the newest four (KEEP_RELEASES), quiet for 3 days: `needs-retry`, asked to try the
+  latest; closed as not planned after 7 days without a reply from anyone (14/11/2026: 43 of 130 open issues were on
+  0.1.8 or older; 20/11/2026: two -> four, a release a day made 63 reports "old" at two days; 05/12/2026: #481 and
+  #695 closed with other players' reports on newer releases below the question)
+- a performance form without its log: `needs-logs` (its row comes from the log); one that only measures (typical
+  frame time up to 20 ms, no complaint in its notes) with a log: `perf-data`, thanked and closed as completed
+- an issue whose last word is a maintainer's answer 14 days old: `no-reply`, closed as not planned; its author's reply
+  reopens it (20/11/2026: 132 of 224 open issues were answered, 39 never heard back)
+- a maintainer's reply with "Fixed in vX": closed if vX is out, else `fixed-next-release`; with "same as #N": duplicate;
+  with "is not part of this project" (online play, a mod's own fault): closed as not planned
 - a closed issue is reopened when its author, or anyone attaching a log, says it still happens
 - a published release closes the `fixed-next-release` issues with a link to it
 - a log from a run with mods on: a note asking for the same run without them (mods are their authors'); label `mods`
@@ -26,7 +34,6 @@ Usage: uv run tools/github/moderate.py issue N | comment N COMMENT_ID | sweep | 
 """
 
 import argparse
-import json
 import os
 import re
 import subprocess
@@ -34,11 +41,14 @@ import urllib.request
 from datetime import UTC, datetime, timedelta
 
 import classify
+import ghapi
 
 MAINTAINERS = {"OWNER", "MEMBER", "COLLABORATOR"}
 MARK = "<!-- mkw-bot:{} -->"
 DUP_DAYS, LOG_DAYS = 0, 7  # DUP_DAYS 0: duplicates labelled before 14/11/2026, when they waited 3 days, close now
 QUIET_DAYS, RETRY_DAYS = 3, 7
+# 20/11/2026: 132 of 224 open issues had our answer and 39 no word back from their author since; they stayed open for ever
+ANSWERED_DAYS = 14
 NOT_RETRIED = {"duplicate", "needs-logs", "needs-retry", "fixed-next-release", "enhancement"}
 NEW_LABELS = {
     "performance": ("fbca04", "Performance report: frame times on a player's machine"),
@@ -47,14 +57,35 @@ NEW_LABELS = {
     "needs-retry": ("d4c5f9", "Reported on an older release: waiting for a try on the latest"),
 }
 
+# Labels the bot makes and keeps (NEW_LABELS are dropped when a report is edited to another release)
+EXTRA_LABELS = {
+    "perf-data": ("fbca04", "Performance report that only measures: closed once its row can go in performance.md"),
+    "no-reply": ("ededed", "Closed: answered by a maintainer, no word back from its author"),
+}
+BOT_KINDS = (
+    "dup",
+    "dup_old",
+    "dup_next",
+    "dup_older",
+    "retry",
+    "logs",
+    "quiet",
+    "perf_data",
+    "modified",
+    "mods",
+    "warm",
+)
+BOT_CLOSED = {"duplicate", "needs-retry", "no-reply"}  # labels of what the bot closes and its author's reply reopens
+
 TEXT = {
     "wiki": " What you can do about it is in the wiki: [Troubleshooting]({repo_url}/wiki/Troubleshooting#{wiki}).",
     "empty": "This issue has no details to act on, so it is closed. Please open a new one with the "
     "[bug report form]({repo_url}/issues/new?template=bug_report.yml) and attach `logs/mkw.log`.",
-    "game": "Only Mario Kart World 1.0.0 or 1.8.0 dumped from your own console is supported; issues about obtaining the game, "
+    "game": "Only Mario Kart World 1.0.0, 1.8.0 or 1.9.0 dumped from your own console is supported; issues about obtaining the game, "
     "its files or keys are closed.",
     "logs": "Thanks for the report. To find the cause we need the log: please attach `logs/mkw.log` from the game "
-    "folder (or `logs/setup.log` and `logs/warm.log` if the setup failed) by dragging it into a comment; the wiki says "
+    "folder (or `logs/setup.log` and `logs/warm.log` if the setup failed, `logs/launcher.log` if the start screen does "
+    "not open) by dragging it into a comment; the wiki says "
     "[where it is]({repo_url}/wiki/Installation#where-things-live). Without it this issue is closed "
     f"in {LOG_DAYS} days.",
     "dup": "Thanks for the report. This looks like #{issue}: {what}. Please follow and add to that issue instead; this "
@@ -68,6 +99,12 @@ TEXT = {
     "retry": "This was reported on {ver}, and {latest} is out with many fixes since. Please try the "
     "[latest release]({repo_url}/releases/latest) and reply here: whether it still happens, with its `logs/mkw.log` "
     f"attached. Without a reply this issue is closed in {RETRY_DAYS} days.",
+    "perf_data": "Thanks for the measurement. It is a report of a machine that runs fine (typical frame time within 60 "
+    "fps), so there is nothing to fix: it is closed, and its row goes into "
+    "[docs/project/performance.md]({repo_url}/blob/main/docs/project/performance.md) from the attached log. If you "
+    "see stutter or slowdowns in the scene, reply here and it is reopened.",
+    "quiet_closed": f"Closed: we answered and heard nothing back in {ANSWERED_DAYS} days. If it still happens on the "
+    "latest release, reply here with `logs/mkw.log` attached and it is reopened.",
     "retry_closed": f"Closed: no reply in {RETRY_DAYS} days. If it still happens on the latest release, reply here with "
     "`logs/mkw.log` attached and it is reopened, or open a new issue.",
     "logs_closed": f"Closed: no log in {LOG_DAYS} days. If it still happens on the latest release, open a new issue "
@@ -76,6 +113,10 @@ TEXT = {
     "modified": "Note: this log is from a build with local changes (`MKW Recomp {ver}`). Please check whether it "
     "happens with a [release package]({repo_url}/releases/latest) or a clean build of `main`: a change outside the "
     "repository can cause it, and we cannot see it.",
+    "malware": "A comment by @{login} here asked to paste a command that downloads and runs a program from another "
+    "site. It is not from this project and it was removed: please do not run it. If you already ran it, treat this "
+    "PC as compromised: disconnect it, scan it with your antivirus and change the passwords used on it. Fixes from "
+    "this project come as releases and as settings in `mkw.ini`, never as a command to paste.",
     "mods": "Note: this run had mods on ({mods}). Mods are made by other people and can cause crashes and glitches "
     "the game does not have: please try again with them off (Mods page, Installed) and attach that `logs/mkw.log`. "
     "If it only happens with a mod, please report it to the mod's author.",
@@ -93,10 +134,12 @@ LOG_FILE = re.compile(r"https://github\.com/user-attachments/files/\d+/[^\s)\]\"
 
 
 def attached_logs(text: str) -> list[tuple[str, str]]:
-    """(file name, text) of the .log/.txt files attached in text (the first 4, up to 4 MiB each). A known error is
-    usually only in the log: #96 (11/11/2026) had "instruction pointer invalid" in mkw.1.log and nothing in its body."""
+    """(file name, text) of the .log/.txt files attached in text and its pastebin.com links (the first 4, up to 4 MiB
+    each). A known error is usually only in the log: #96 (11/11/2026) had "instruction pointer invalid" in mkw.1.log and
+    nothing in its body."""
     out = []
-    for url in list(dict.fromkeys(LOG_FILE.findall(text)))[:4]:
+    pastes = [f"https://pastebin.com/raw/{i}" for i in classify.PASTE.findall(text)]
+    for url in list(dict.fromkeys(LOG_FILE.findall(text) + pastes))[:4]:
         try:
             with urllib.request.urlopen(url, timeout=30) as r:
                 out.append((url.rsplit("/", 1)[-1], r.read(4 << 20).decode("utf-8", "replace")))
@@ -113,15 +156,7 @@ class GitHub:
         self.env = {**os.environ, "GH_REPO": repo}
 
     def get(self, path: str) -> object:
-        out = subprocess.run(
-            ["gh", "api", "--paginate", "--slurp", f"repos/{self.repo}/{path}"],
-            capture_output=True,
-            text=True,
-            check=True,
-            env=self.env,
-        ).stdout
-        pages = json.loads(out)
-        return [x for p in pages for x in p] if pages and isinstance(pages[0], list) else pages[0]
+        return ghapi.rest(f"repos/{self.repo}/{path}", env=self.env)
 
     def run(self, *args: str) -> None:
         print("  " + " ".join(a if len(a) < 60 else a[:57] + "..." for a in args))
@@ -136,6 +171,9 @@ class GitHub:
 
     def comment(self, n: int, kind: str, text: str) -> None:
         self.run("issue", "comment", str(n), "--body", f"{text}\n\n{MARK.format(kind)}")
+
+    def delete_comment(self, cid: int) -> None:
+        self.run("api", "-X", "DELETE", f"repos/{self.repo}/issues/comments/{cid}")
 
     def close(self, n: int, reason: str, text: str | None = None, dup_of: int | None = None) -> None:
         args = ["issue", "close", str(n)]
@@ -155,7 +193,7 @@ class Moderator:
     def ensure_label(self, name: str) -> None:
         if name in self.labels:
             return
-        color, desc = NEW_LABELS.get(name, ("c2e0c6", f"Reported on {name}"))
+        color, desc = (NEW_LABELS | EXTRA_LABELS).get(name, ("c2e0c6", f"Reported on {name}"))
         self.gh.run("label", "create", name, "--color", color, "--description", desc)
         self.labels.add(name)
 
@@ -208,6 +246,11 @@ class Moderator:
             if MARK.format("mods") not in said:
                 self.gh.comment(n, "mods", TEXT["mods"].format(mods=on))
         sig = classify.known_error(n, "\n".join([title, body, *(t for _, t in newest)]), ver, self.sigs)
+        # #474/#661 (21/11/2026): two attachments both named mkw.log (0.1.11 and 0.1.13) both count as the newest, and
+        # the older one's video-memory errors closed a performance report whose current log has none. With several
+        # logs, every one must carry the signature.
+        if sig and len(newest) > 1 and any(not classify.known_error(n, t, ver, [sig]) for _, t in newest):
+            sig = None
         for name, text in [] if sig else older:
             if (s := classify.known_error(n, text, ver, self.sigs)) and MARK.format("dup_older") not in said:
                 self.gh.comment(n, "dup_older", TEXT["dup_older"].format(name=name, issue=s.issue, what=s.what))
@@ -217,6 +260,8 @@ class Moderator:
         if sig and MARK.format("dup") not in said:
             # #483 (16/11/2026): "fixed in v0.1.13, please update" while v0.1.12 was the newest release
             key = ("dup_old" if sig.fixed in self.releases else "dup_next") if sig.fixed else "dup"
+            if sig.old_code and not (ver.startswith("v") and classify.vkey(ver) < classify.vkey(sig.fixed)):
+                ver = f"an older release (your log is from before {sig.fixed})"  # the form's release is wrong
             text = TEXT[key].format(issue=sig.issue, what=sig.what, fixed=sig.fixed, ver=ver, repo_url=self.repo_url)
             if sig.wiki:
                 text += TEXT["wiki"].format(repo_url=self.repo_url, wiki=sig.wiki)
@@ -228,24 +273,41 @@ class Moderator:
         elif not sig and not comments and classify.wants_log(title, reported, have | add):
             self.gh.label(n, "needs-logs")
             self.gh.comment(n, "logs", TEXT["logs"].format(repo_url=self.repo_url))
+        if (
+            not sig
+            and "perf-data" not in have
+            and MARK.format("perf_data") not in said
+            and classify.perf_is_data(title, body)
+            and classify.has_log(reported)
+        ):
+            self.ensure_label("perf-data")
+            self.gh.label(n, "perf-data")
+            self.gh.comment(n, "perf_data", TEXT["perf_data"].format(repo_url=self.repo_url))
+            self.gh.close(n, "completed")
 
     def on_comment(self, issue: dict, c: dict) -> bool:
         """A maintainer's reply that settles the issue, or its author answering the bot. True if it closed it."""
         n = issue["number"]
         have = {lb["name"] for lb in issue["labels"]}
+        if c["author_association"] not in MAINTAINERS and (cmd := classify.remote_exec(c["body"])):
+            print(f"#{n}: {c['user']['login']}'s comment runs code from elsewhere ({cmd[:60]}), deleted")
+            self.gh.delete_comment(c["id"])
+            if MARK.format("malware") not in "".join(x["body"] for x in self.comments(n)):
+                self.gh.comment(n, "malware", TEXT["malware"].format(login=c["user"]["login"]))
+            return False
         if issue["state"] != "open":
             # #38 (11/11/2026): closed by a "fixed in v0.1.7" reply, then "same error in v0.1.7" with a new log
             mine = c["user"]["login"] == issue["user"]["login"]
             # closed by the bot as a known error or for no reply: whatever its author says next reopens it
             by_bot = (
                 mine
-                and ({"duplicate", "needs-retry"} & have)
-                and any(MARK.format(k) in x["body"] for x in self.comments(n) for k in ("dup", "retry"))
+                and (BOT_CLOSED & have)
+                and any(MARK.format(k) in x["body"] for x in self.comments(n) for k in ("dup", "retry", "quiet"))
             )
             if by_bot:
                 print(f"#{n} {issue['title'][:70]}: its author replied after the bot closed it, reopened")
                 self.gh.run("issue", "reopen", str(n))
-                self.gh.unlabel(n, *sorted({"duplicate", "needs-retry"} & have))
+                self.gh.unlabel(n, *sorted(BOT_CLOSED & have))
                 return False
             if c["author_association"] not in MAINTAINERS and classify.still_happens(c["body"], mine):
                 print(f"#{n} {issue['title'][:70]}: still happens, reopened")
@@ -262,19 +324,40 @@ class Moderator:
             if kind == "duplicate":
                 self.gh.close(n, "duplicate", dup_of=int(arg))
                 return True
+            if kind == "not planned":
+                self.gh.close(n, "not planned")
+                return True
             if arg in self.releases:
                 self.gh.close(n, "completed")
                 return True
             if "fixed-next-release" not in have:
                 self.gh.label(n, "fixed-next-release")
             return False
-        if c["user"]["login"] == issue["user"]["login"]:
-            drop = {"duplicate", "needs-retry"} & have
-            if "needs-logs" in have and classify.has_log(c["body"]):
-                drop.add("needs-logs")
-            if drop:
-                print(f"#{n}: its author replied")
-                self.gh.unlabel(n, *sorted(drop))
+        mine = c["user"]["login"] == issue["user"]["login"]
+        drop = {
+            lb
+            for lb in ("duplicate", "needs-retry", "needs-logs", "no-reply")
+            if lb in have and self.answered(issue, lb, [c])
+        }
+        if mine and "needs-logs" in drop and not classify.has_log(c["body"]):
+            drop.discard("needs-logs")  # its author talking keeps the sweep away; only a log takes the label off
+        if drop:
+            print(f"#{n}: {'its author' if mine else c['user']['login']} replied")
+            self.gh.unlabel(n, *sorted(drop))
+        return False
+
+    @staticmethod
+    def answered(issue: dict, label: str, comments: list[dict]) -> bool:
+        """Whether these comments answer what the label waits for. "Looks like #N" and our "no word back" wait for its
+        author; a try on the latest release or a log can come from anyone with the same problem (#481 #695)."""
+        author = issue["user"]["login"]
+        for c in comments:
+            if c["user"]["login"].endswith("[bot]") or any(MARK.format(k) in c["body"] for k in BOT_KINDS):
+                continue
+            if c["user"]["login"] == author:
+                return True
+            if label == "needs-retry" or (label == "needs-logs" and classify.has_log(c["body"])):
+                return True
         return False
 
     def labeled_at(self, n: int, label: str) -> datetime | None:
@@ -307,11 +390,19 @@ class Moderator:
         n = issue["number"]
         have = {lb["name"] for lb in issue["labels"]}
         now = datetime.now(UTC)
+        if "needs-retry" in have and not any(classify.behind(lb, set(self.releases)) for lb in have):
+            # Asked when the report was behind the newest two releases; with KEEP_RELEASES 4 it no longer is
+            print(f"#{n} {issue['title'][:70]}: no longer behind, needs-retry dropped")
+            self.gh.unlabel(n, "needs-retry")
+            have.discard("needs-retry")
         for label, days in (("duplicate", DUP_DAYS), ("needs-logs", LOG_DAYS), ("needs-retry", RETRY_DAYS)):
             if label not in have or not (since := self.labeled_at(n, label)) or now - since < timedelta(days=days):
                 continue
-            author = issue["user"]["login"]
-            if any(c["user"]["login"] == author and datetime.fromisoformat(c["created_at"]) > since for c in comments):
+            if self.answered(issue, label, [c for c in comments if datetime.fromisoformat(c["created_at"]) > since]):
+                # #481 #695 (05/12/2026): closed for "no reply" with other players' logs on newer releases below it
+                if label == "needs-retry":  # any reply is that try; a talk without a log still waits for one
+                    print(f"#{n} {issue['title'][:70]}: {label} answered, dropped")
+                    self.gh.unlabel(n, label)
                 continue
             print(f"#{n} {issue['title'][:70]}: {label} since {since:%d/%m %H:%M}")
             if label == "duplicate":
@@ -326,7 +417,37 @@ class Moderator:
             else:
                 self.gh.close(n, "not planned", TEXT["logs_closed"])
                 return
+        if self.close_if_unanswered(issue, comments, have):
+            return
         self.ask_retry(issue, comments)
+
+    def close_if_unanswered(self, issue: dict, comments: list[dict], have: set[str]) -> bool:
+        """Closes an issue whose last word is a maintainer's answer, ANSWERED_DAYS old: its author never came back.
+        Not what is waiting for a release (`fixed-next-release`), a feature request, an issue a known error points to
+        (it tracks that error) or an answer the bot gave. Its author's reply reopens it (on_comment)."""
+        n = issue["number"]
+        said = [c for c in comments if not any(MARK.format(k) in c["body"] for k in BOT_KINDS)]
+        if not said or said[-1]["author_association"] not in MAINTAINERS or issue["author_association"] in MAINTAINERS:
+            return False
+        waiting = have & (NOT_RETRIED | BOT_CLOSED)
+        # #382 #392 #510 (14/12/2026): its author answered `needs-logs` with a link the bot does not read as a log and
+        # we replied after; the label kept it out of this close for a month. Our later answer is what it waits for now.
+        logs_at = self.labeled_at(n, "needs-logs") if waiting == {"needs-logs"} else None
+        if logs_at and logs_at < datetime.fromisoformat(said[-1]["created_at"]):
+            waiting.discard("needs-logs")
+        if waiting or n in {s.issue for s in self.sigs}:
+            return False
+        if classify.reply_decision(said[-1]["body"]):
+            return False
+        since = datetime.fromisoformat(said[-1]["created_at"])
+        if datetime.now(UTC) - since < timedelta(days=ANSWERED_DAYS):
+            return False
+        print(f"#{n} {issue['title'][:70]}: answered {since:%d/%m}, no word back")
+        self.ensure_label("no-reply")
+        self.gh.label(n, "no-reply")
+        self.gh.comment(n, "quiet", TEXT["quiet_closed"])
+        self.gh.close(n, "not planned")
+        return True
 
     def release(self, tag: str) -> None:
         url = self.releases.get(tag) or f"{self.repo_url}/releases/tag/{tag}"
@@ -343,7 +464,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("event", choices=["issue", "comment", "sweep", "release", "backlog"])
     ap.add_argument("args", nargs="*")
-    ap.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY") or None, required=not os.environ.get("GITHUB_REPOSITORY"))
+    ap.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", "adriadam10/mkw-recomp"))
     ap.add_argument("--apply", action="store_true", help="act; without it, print what it would do")
     a = ap.parse_args()
     m = Moderator(GitHub(a.repo, a.apply))

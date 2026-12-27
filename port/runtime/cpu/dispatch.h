@@ -57,5 +57,3 @@ RtDispatchStats rt_dispatch_stats(void);
 
 // Runtime fatal error: message to stderr, then exit. Used by the dispatcher and the stubs.
 void rt_fatal(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
-// Called once by rt_fatal before the process ends (NULL: none); a frame capture closes its file there (gfx/cap).
-extern void (*rt_fatal_hook)(void);

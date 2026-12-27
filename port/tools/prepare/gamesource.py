@@ -7,17 +7,20 @@ on its own.
 """
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
-from machine import Failed, emit
+from machine import Failed, emit, runtime_exe
 from nup import Nup, is_nup
 
 # (prepare.py put recomp/ on the path, through build.py)
 from versions import ROMFS_PRODUCT, Version, build_id_of, detect_id, romfs_mismatch
 
-ROMFS_MARGIN = 0.95  # a few short still passes: some dumping tools skip empty files
+# Good dumps differ by a few hundred files (1.0.0: 205 660-205 781; 1.8.0: 206 202-206 411) and MKW's RomFS has no empty
+# files to skip, so 1% is margin enough; 0.95 let a 1.0.0 copy 7 089 files short through, and it crashed at boot (#784).
+ROMFS_MARGIN = 0.99
 
 
 def is_nx(path: Path) -> bool:
@@ -32,7 +35,7 @@ def is_nx(path: Path) -> bool:
 def unpack(runtime: Path, pkg: Path, dest: Path | str, *prefixes: str) -> str:
     """Files of a packed dump (.nup or .nx) under dest as loose files, by the runtime: only those under the prefixes
     ("exefs", "romfs/Mals"). Returns its "unpack: N files, B bytes" line (the log lines come first); dest "-" counts only."""
-    exe = runtime / ("mkw.exe" if os.name == "nt" else "mkw")
+    exe = runtime_exe(runtime)
     p = subprocess.Popen([str(exe), "--unpack", str(pkg), str(dest), *prefixes], stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")  # fmt: skip
     head, tail = "", []
@@ -46,6 +49,41 @@ def unpack(runtime: Path, pkg: Path, dest: Path | str, *prefixes: str) -> str:
     if p.wait():
         raise Failed(f"{pkg} could not be unpacked: {' / '.join(tail)}", "source", str(pkg))
     return head
+
+
+def package_key(pkg: Path) -> str | None:
+    """What changes when a packed dump is replaced or written: its path, size and last write; None for loose folders."""
+    if not pkg.is_file():
+        return None
+    st = pkg.stat()
+    return f"{pkg} {st.st_size} {st.st_mtime_ns}"
+
+
+def verify_package(runtime: Path, pkg: Path) -> None:
+    """Every file of a packed dump read back and each .zs decompressed, by the runtime (mkw --verify,
+    runtime/sdk/fs/pack_verify.c). Why: the file count let damaged copies through, and they crashed far from the cause:
+    a .nup entry that does not decompress when a course loads (#684), a damaged Product_180.sarc.zs after Play (#404).
+    pkg a loose romfs/ folder: only the .zs files the game reads before the title, 65 MB, so at every setup."""
+    exe = runtime_exe(runtime)
+    p = subprocess.Popen([str(exe), "--verify", str(pkg)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         encoding="utf-8", errors="replace")  # fmt: skip
+    damaged, summary = [], ""
+    for line in p.stdout:
+        if line.startswith("progress "):
+            emit(*line.split())
+            continue
+        sys.stderr.write(line)
+        if line.startswith("damaged: "):
+            damaged.append(line[len("damaged: ") :].strip())
+        elif line.startswith("verify: "):
+            summary = line.strip()
+    code = p.wait()
+    if damaged:
+        n = m[1] if (m := re.search(r"(\d+) damaged", summary)) else str(len(damaged))
+        raise Failed(f"the game copy {pkg.name} is damaged: {n} files do not read back, the first {damaged[0]}; copy "
+                     "or dump it again", "failed")  # fmt: skip
+    if code or not summary:
+        raise Failed(f"{pkg} could not be checked: the runtime's --verify ended with {code}", "source", str(pkg))
 
 
 def loose_romfs(runtime: Path, romfs: Path, work: Path, *dirs: str) -> Path:
@@ -72,8 +110,9 @@ def find_game(src: Path) -> tuple[Path, Path]:
 
 def count_files(top: Path, enough: int) -> int:
     n = 0
-    for _, _, files in os.walk(top):
-        n += len(files)
+    for _, dirs, files in os.walk(top):
+        dirs[:] = [x for x in dirs if not x.startswith(".")]  # not game files, as copy_tree (#1199)
+        n += sum(1 for f in files if not f.startswith("."))
         if n >= enough:
             break
     return n

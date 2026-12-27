@@ -13,7 +13,7 @@ runs in (docked: 720 -> For3D 1108 -> a 1280x720 scene; handheld: For3D 720), as
 
 Usage: uv run tools/romfs/resolution.py [--3d LINES | --3d-internal LINES [--mode docked|handheld]] [--screen LINES]
        [--upscale 0|1] [--out build/romfs-res]
-Then run with PW_ROMFS_PATCHES=<out>. Only the values given change.
+Then run with MKW_ROMFS_PATCHES=<out>. Only the values given change.
 """
 
 import argparse
@@ -76,7 +76,7 @@ def byml_root_fields(b: bytes, at: int) -> dict[str, tuple[int, int]]:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--romfs", type=Path, default=Path(os.environ.get("PW_GAME", "game")) / "romfs")
+    ap.add_argument("--romfs", type=Path, default=Path(os.environ.get("MKW_GAME", "game")) / "romfs")
     ap.add_argument("--3d", dest="r3d", type=int, help="lines of the 3D render (every *For3D* field)")
     ap.add_argument(
         "--3d-internal",
@@ -87,15 +87,19 @@ def main() -> None:
     ap.add_argument(
         "--mode",
         choices=SCENE_SCALE,
-        default=os.environ.get("PW_OPERATION_MODE") or "docked",
-        help="the operation mode the game runs in, for --3d-internal (default: PW_OPERATION_MODE, else docked)",
+        default=os.environ.get("MKW_OPERATION_MODE") or "docked",
+        help="the operation mode the game runs in, for --3d-internal (default: MKW_OPERATION_MODE, else docked)",
     )
     ap.add_argument("--screen", type=int, help="lines of the screen (2D) render (every *Screen* field)")
     ap.add_argument("--upscale", type=int, choices=(0, 1), help="PostProcess.IsEnableUpscale")
     ap.add_argument("--out", type=Path, default=ROOT / "build/romfs-res")
     args = ap.parse_args()
+    # 2 players (For3DForDiv, not ForDiv4) render each half at all of its lines, not 65 % (build/cap/race2pl at 720:
+    # 984x1108 per half with 1108; 28/11/2026, runtime/sdk/fs/romfs_res.c): with --3d-internal it gets those lines
+    r3d_div = None
     if args.r3d_internal:
         args.r3d = math.ceil(args.r3d_internal / SCENE_SCALE[args.mode])
+        r3d_div = args.r3d_internal
     arc = archive(args.romfs)
     orig = romfs_read(args.romfs, arc)
     sarc = bytearray(zstd.decompress(orig))
@@ -103,7 +107,9 @@ def main() -> None:
     at = bytes(sarc).index(member)
     for name, (off, t) in sorted(byml_root_fields(bytes(sarc), at).items()):
         new = None
-        if args.r3d and "For3D" in name and t in (0xD1, 0xD3):
+        if r3d_div and "For3DForDiv" in name and "For3DForDiv4" not in name and t in (0xD1, 0xD3):
+            new = r3d_div
+        elif args.r3d and "For3D" in name and t in (0xD1, 0xD3):
             new = args.r3d
         elif args.screen and "Screen" in name and t in (0xD1, 0xD3):
             new = args.screen
@@ -118,7 +124,7 @@ def main() -> None:
     dest.write_bytes(data)
     line = f"{arc}\t{len(data)}\t{hashlib.sha256(data).hexdigest()}\t{hashlib.sha256(orig).hexdigest()}\n"
     (args.out / "manifest.tsv").write_text(line)
-    print(f"{dest} ({len(data)} bytes); run with PW_ROMFS_PATCHES={args.out}")
+    print(f"{dest} ({len(data)} bytes); run with MKW_ROMFS_PATCHES={args.out}")
 
 
 if __name__ == "__main__":

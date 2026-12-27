@@ -1,0 +1,34 @@
+Third-party software used by mkw-recomp
+=======================================
+
+The libraries below are not in this package. The settings download each one, from its maker's own release and
+checked by its SHA-256, only when the player picks the option that needs it (tools/prepare/libs.tsv); the gamepad
+mappings at every setup. Each one stays under its own license.
+
+NVIDIA DLSS
+  This product uses NVIDIA DLSS (Deep Learning Super Sampling): DLSS Super Resolution (nvngx_dlss) and DLSS Frame
+  Generation (nvngx_dlssg) from the NVIDIA DLSS SDK 310.9.16. Copyright (c) NVIDIA Corporation. NVIDIA, NVIDIA RTX
+  and DLSS are trademarks of NVIDIA Corporation. Licensed under the NVIDIA RTX SDK license:
+  https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt
+  This project is not sponsored or endorsed by NVIDIA.
+
+AMD FidelityFX Super Resolution 3.1
+  The FSR 3.1 upscaler and frame generation (amd_fidelityfx_*_vk.dll) from the AMD FidelityFX SDK 2.4.0.
+  Copyright (c) Advanced Micro Devices, Inc. MIT license: FidelityFX-LICENSE.txt in this folder (the same text also
+  covers the FidelityFX shader code built into the program).
+
+Intel XeSS
+  Intel XeSS Super Resolution (libxess.dll from the XeSS SDK 3.0.2). Copyright (C) 2025 Intel Corporation. Licensed
+  under the Intel Simplified Software License (Version October 2022):
+  https://github.com/intel/xess/blob/de0fb9c1c510661c571164e1418ceca8101dab69/LICENSE.txt
+  Its API headers, compiled into the program: Copyright (c) 2026 Intel Corporation, MIT license, Intel-XeSS-LICENSE.txt
+  in this folder.
+
+RenHDrum
+  HD vibration for DualSense and other controllers (renhdrum.dll 0.5.0, https://github.com/trzz1214/RenHDrum).
+  MIT license: RenHDrum-LICENSE-MIT in this folder (it also covers RenHDrum's C bridge built into the program).
+
+SDL_GameControllerDB
+  The community's gamepad mappings for SDL (sdl-gamecontrollerdb.txt, https://github.com/mdqinc/SDL_GameControllerDB
+  at commit b16969c7388b62429cc7e6da7d1a4c93891d85e4). zlib license:
+  https://github.com/mdqinc/SDL_GameControllerDB/blob/b16969c7388b62429cc7e6da7d1a4c93891d85e4/LICENSE

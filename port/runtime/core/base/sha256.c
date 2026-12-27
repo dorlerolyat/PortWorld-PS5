@@ -79,7 +79,7 @@ static void blocks(uint32_t h[8], const uint8_t *p, size_t n) {
 #if defined(__x86_64__)
     static int ni = -1;
 #if defined(__SHA__) && defined(__SSE4_1__)
-    ni = 1;   // (ps5) built for a CPU with them (-march=znver2); the PS5's clang 18 rejects the "sha" feature name
+    ni = 1;   // (ps5) built for -march=znver2; PS5 clang 18 rejects "sha" in __builtin_cpu_supports
 #else
     if (ni < 0) ni = __builtin_cpu_supports("sha") && __builtin_cpu_supports("sse4.1");
 #endif

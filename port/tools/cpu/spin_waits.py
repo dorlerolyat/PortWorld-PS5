@@ -1,4 +1,4 @@
-# Copyright (c) 2026 Valiantsin Dzerakh; Copyright (c) 2026 seedds. MIT License. The spin wait search
+# Taken from totk-pc-recomp tools/spin_waits.py @ c3b9a4e (MIT), itself adapted from nxnative dm/tools/patch_nso.py @ 6d34984 (MIT, Copyright (c) 2026 seedds): the spin wait search
 # ("Spin waits": spin_rw, spin_kind, spin_rmw, spin_lock, spin_store, spin_quick, spin_region, spin_region1).
 """Find the spin waits of the ExeFS modules and print them as `spin` lines of a patch table (recomp/patches.py).
 
@@ -7,7 +7,7 @@ Usage: uv run tools/cpu/spin_waits.py --exefs game/exefs > recomp/patches-mkw.tx
 A guest loop that polls memory until another thread changes it fills only its own core on the Switch, where a better
 thread pinned there preempts it. Here it holds one of the three virtual cores (runtime/kernel.c) and a host core, and
 when the poll takes and releases a lock on every pass, two pollers hand the lock's cache line between their cores so
-that the thread whose item it is rarely wins its exclusive store (Breath of the Wild's job queue,
+that the thread whose item it is rarely wins its exclusive store (nxnative 6d34984: Breath of the Wild's job queue,
 main+0xef62dc, CPU frames of 30-210 ms every 1-10 s). The generator sends the back-edges of such loops through
 rt_spin_gate (runtime/kernel.c kern_spin_gate), which slows the poll down and hands the virtual core to a waiting
 thread once the loop has polled for a while.

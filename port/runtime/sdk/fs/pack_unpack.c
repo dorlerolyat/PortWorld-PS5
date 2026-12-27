@@ -58,10 +58,10 @@ int pack_unpack_main(int argc, char **argv) {
                 uint8_t *data = pack_read_whole(p, &e[i]);
                 if (!data || !plat_file_write(path, data, e[i].size)) {
                     fprintf(stderr, "unpack: %s: %s\n", e[i].name, data ? "cannot write" : "cannot read");
-                    plat_flex_free(data);
+                    free(data);
                     return 1;
                 }
-                plat_flex_free(data);
+                free(data);
                 done += e[i].size;
                 if (done >= next || done == total) {
                     printf("progress %" PRIu64 " %" PRIu64 "\n", done, total);
