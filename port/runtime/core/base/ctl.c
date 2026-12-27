@@ -177,6 +177,10 @@ static void ctl_main(void *arg) {
 void ctl_init(void) {
     const char *path = cfg_get("MKW_CTL");
     if (!path || !*path) return;
+#ifdef __PROSPERO__   // (ps5) no mkfifo in PS5 title libc
+    (void)path;
+    return;
+#else
     struct stat st;
     if (stat(path, &st) ? mkfifo(path, 0600) != 0 : !S_ISFIFO(st.st_mode)) {
         rt_log("ctl: %s is not a FIFO and cannot be made one, off", path);
@@ -184,6 +188,7 @@ void ctl_init(void) {
     }
     if (!plat_thread_spawn(ctl_main, (void *)path, "ctl", 0)) rt_log("ctl: cannot start its thread");
     else rt_log("ctl: reading commands from %s", path);
+#endif
 }
 #else
 #include <windows.h>

@@ -430,3 +430,103 @@ bool SDL_ShowSimpleMessageBox(SDL_MessageBoxFlags flags, const char *title, cons
     rt_log("message box (no window on the console): %s: %s", title ? title : "", message ? message : "");
     return true;
 }
+
+// ---- (ps5) Additional SDL3 stubs for wheel / haptic / virtual-joystick / string helpers added upstream
+#include <SDL3/SDL_haptic.h>
+#include <ctype.h>
+#include <strings.h>
+
+const char *SDL_GetPlatform(void) { return "PS5"; }
+Uint64 SDL_GetTicksNS(void) { return plat_now_ns(); }
+bool SDL_SetHintWithPriority(const char *name, const char *value, SDL_HintPriority priority) {
+    (void)name, (void)value, (void)priority;
+    return true;
+}
+const bool *SDL_GetKeyboardState(int *numkeys) {
+    static const bool empty[SDL_SCANCODE_COUNT] = {0};
+    if (numkeys) *numkeys = SDL_SCANCODE_COUNT;
+    return empty;
+}
+void SDL_UpdateJoysticks(void) {}
+SDL_Joystick *SDL_GetGamepadJoystick(SDL_Gamepad *g) { return (void)g, NULL; }
+SDL_GamepadBinding **SDL_GetGamepadBindings(SDL_Gamepad *g, int *count) {
+    (void)g;
+    if (count) *count = 0;
+    return NULL;
+}
+SDL_GUID SDL_GetGamepadGUIDForID(SDL_JoystickID id) {
+    (void)id;
+    SDL_GUID g;
+    memset(&g, 0, sizeof g);
+    return g;
+}
+SDL_GUID SDL_GetJoystickGUIDForID(SDL_JoystickID id) {
+    (void)id;
+    SDL_GUID g;
+    memset(&g, 0, sizeof g);
+    return g;
+}
+void SDL_GetJoystickGUIDInfo(SDL_GUID guid, Uint16 *vendor, Uint16 *product, Uint16 *version, Uint16 *crc16) {
+    (void)guid;
+    if (vendor) *vendor = 0;
+    if (product) *product = 0;
+    if (version) *version = 0;
+    if (crc16) *crc16 = 0;
+}
+SDL_Joystick *SDL_GetJoystickFromID(SDL_JoystickID id) { return (void)id, NULL; }
+SDL_JoystickID SDL_GetJoystickID(SDL_Joystick *j) { return (void)j, 0; }
+const char *SDL_GetJoystickNameForID(SDL_JoystickID id) { return (void)id, NULL; }
+Uint16 SDL_GetJoystickVendor(SDL_Joystick *j) { return (void)j, 0; }
+Uint16 SDL_GetJoystickVendorForID(SDL_JoystickID id) { return (void)id, 0; }
+Uint16 SDL_GetJoystickProduct(SDL_Joystick *j) { return (void)j, 0; }
+Uint16 SDL_GetJoystickProductForID(SDL_JoystickID id) { return (void)id, 0; }
+Sint16 SDL_GetJoystickAxis(SDL_Joystick *j, int axis) { return (void)j, (void)axis, 0; }
+bool SDL_GetJoystickButton(SDL_Joystick *j, int button) { return (void)j, (void)button, false; }
+bool SDL_IsJoystickVirtual(SDL_JoystickID id) { return (void)id, false; }
+bool SDL_DetachVirtualJoystick(SDL_JoystickID id) { return (void)id, false; }
+bool SDL_SetJoystickVirtualButton(SDL_Joystick *j, int button, bool down) { return (void)j, (void)button, (void)down, false; }
+bool SDL_SendJoystickVirtualSensorData(SDL_Joystick *j, SDL_SensorType type, Uint64 ts, const float *data, int n) {
+    (void)j, (void)type, (void)ts, (void)data, (void)n;
+    return false;
+}
+bool SDL_SendGamepadEffect(SDL_Gamepad *g, const void *data, int size) { return (void)g, (void)data, (void)size, false; }
+
+SDL_HapticID *SDL_GetHaptics(int *count) {
+    if (count) *count = 0;
+    return NULL;
+}
+const char *SDL_GetHapticNameForID(SDL_HapticID id) { return (void)id, NULL; }
+const char *SDL_GetHapticName(SDL_Haptic *h) { return (void)h, NULL; }
+SDL_Haptic *SDL_OpenHaptic(SDL_HapticID id) { return (void)id, NULL; }
+SDL_Haptic *SDL_OpenHapticFromJoystick(SDL_Joystick *j) { return (void)j, NULL; }
+bool SDL_IsJoystickHaptic(SDL_Joystick *j) { return (void)j, false; }
+void SDL_CloseHaptic(SDL_Haptic *h) { (void)h; }
+Uint32 SDL_GetHapticFeatures(SDL_Haptic *h) { return (void)h, 0; }
+int SDL_GetMaxHapticEffectsPlaying(SDL_Haptic *h) { return (void)h, 0; }
+bool SDL_HapticEffectSupported(SDL_Haptic *h, const SDL_HapticEffect *e) { return (void)h, (void)e, false; }
+SDL_HapticEffectID SDL_CreateHapticEffect(SDL_Haptic *h, const SDL_HapticEffect *e) { return (void)h, (void)e, -1; }
+bool SDL_UpdateHapticEffect(SDL_Haptic *h, SDL_HapticEffectID id, const SDL_HapticEffect *e) { return (void)h, (void)id, (void)e, false; }
+bool SDL_RunHapticEffect(SDL_Haptic *h, SDL_HapticEffectID id, Uint32 iters) { return (void)h, (void)id, (void)iters, false; }
+bool SDL_StopHapticEffects(SDL_Haptic *h) { return (void)h, false; }
+bool SDL_SetHapticGain(SDL_Haptic *h, int gain) { return (void)h, (void)gain, false; }
+bool SDL_SetHapticAutocenter(SDL_Haptic *h, int ac) { return (void)h, (void)ac, false; }
+
+int SDL_tolower(int x) { return tolower(x); }
+int SDL_strcasecmp(const char *a, const char *b) { return strcasecmp(a, b); }
+int SDL_strncasecmp(const char *a, const char *b, size_t n) { return strncasecmp(a, b, n); }
+char *SDL_strstr(const char *h, const char *n) { return strstr(h, n); }
+char *SDL_strcasestr(const char *h, const char *n) { return strcasestr(h, n); }
+size_t SDL_strlcpy(char *dst, const char *src, size_t maxlen) {
+    size_t n = strlen(src);
+    if (maxlen) {
+        size_t c = n < maxlen - 1 ? n : maxlen - 1;
+        memcpy(dst, src, c);
+        dst[c] = 0;
+    }
+    return n;
+}
+size_t SDL_strlcat(char *dst, const char *src, size_t maxlen) {
+    size_t d = strnlen(dst, maxlen);
+    if (d == maxlen) return d + strlen(src);
+    return d + SDL_strlcpy(dst + d, src, maxlen - d);
+}
