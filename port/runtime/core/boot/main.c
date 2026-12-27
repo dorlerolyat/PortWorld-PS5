@@ -87,10 +87,86 @@ void ps5_log_mirror(const char *p, size_t n);   // platform/ps5_log.c
 #endif
 volatile uint64_t rt_log_write_since, rt_log_write_tid;
 
+static void log_write(const char *p, size_t n);
+
+#ifdef __PROSPERO__
+// (ps5) Move log file/stderr writes off the calling threads: a line goes to UDP immediately and into a 4 MiB queue
+// drained by one background thread. On PS5, write()/fwrite(stderr) can stall for 350-2100 ms on disk/klog backpressure,
+// which froze the replay, chunk, present and game threads while holding tex_lock/cmd_lock/stderr.
+#define LOGQ_CAP (4u << 20)
+static char g_logq[LOGQ_CAP];
+static size_t g_logq_n;
+static uint64_t g_logq_dropped;
+static PlatMutex g_logq_lock = PLAT_MUTEX_INIT;
+static PlatCond g_logq_cv;
+static int g_logq_started;
+
+static size_t logq_take(char *out, size_t cap) {   // under g_logq_lock
+    size_t n = g_logq_n < cap ? g_logq_n : cap;
+    memcpy(out, g_logq, n);
+    memmove(g_logq, g_logq + n, g_logq_n - n);
+    g_logq_n -= n;
+    return n;
+}
+
+static void logq_main(void *arg) {
+    (void)arg;
+    static char chunk[256 << 10];
+    plat_mutex_lock(&g_logq_lock);
+    for (;;) {
+        while (!g_logq_n) plat_cond_wait(&g_logq_cv, &g_logq_lock);
+        size_t n = logq_take(chunk, sizeof chunk);
+        uint64_t dropped = g_logq_dropped;
+        g_logq_dropped = 0;
+        plat_mutex_unlock(&g_logq_lock);
+        log_write(chunk, n);
+        if (dropped) {
+            char note[96];
+            int k = snprintf(note, sizeof note, "[host] log: %llu bytes dropped, the queue to the drive was full\n",
+                             (unsigned long long)dropped);
+            log_write(note, (size_t)k);
+        }
+        plat_mutex_lock(&g_logq_lock);
+    }
+}
+
+void rt_log_drain(void) {
+    static char chunk[256 << 10];
+    for (;;) {
+        plat_mutex_lock(&g_logq_lock);
+        size_t n = logq_take(chunk, sizeof chunk);
+        plat_mutex_unlock(&g_logq_lock);
+        if (!n) return;
+        log_write(chunk, n);
+    }
+}
+#endif
+
 void rt_log_raw(const char *p, size_t n) {
 #ifdef __PROSPERO__
-    ps5_log_mirror(p, n);
+    ps5_log_mirror(p, n);   // first: UDP mirror gets the line even if disk writes stall
+    plat_mutex_lock(&g_logq_lock);
+    // Start the background writer once log_open() has run (platform/threads are initialized).
+    if (!g_logq_started && __atomic_load_n(&g_log_state, __ATOMIC_ACQUIRE) != LOG_EARLY) {
+        g_logq_started = 1;
+        plat_cond_init(&g_logq_cv);
+        if (!plat_thread_spawn(logq_main, NULL, "log writer", 0)) g_logq_started = -1;
+    }
+    if (g_logq_started > 0) {
+        if (g_logq_n + n <= LOGQ_CAP) memcpy(g_logq + g_logq_n, p, n), g_logq_n += n;
+        else g_logq_dropped += n;
+        plat_cond_signal(&g_logq_cv);
+        plat_mutex_unlock(&g_logq_lock);
+        return;
+    }
+    plat_mutex_unlock(&g_logq_lock);
 #endif
+    log_write(p, n);
+}
+
+static void log_write(const char *p, size_t n) {
+    uint64_t was = __atomic_exchange_n(&rt_log_write_since, plat_now_ns(), __ATOMIC_RELAXED);
+    if (!was) __atomic_store_n(&rt_log_write_tid, (uint64_t)plat_thread_id(), __ATOMIC_RELAXED);
     fwrite(p, 1, n, stderr);
     int state = __atomic_load_n(&g_log_state, __ATOMIC_ACQUIRE);
     if (state == LOG_EARLY) {
@@ -105,9 +181,21 @@ void rt_log_raw(const char *p, size_t n) {
             plat_append_write(g_log_file, cut, sizeof cut - 1);
         }
     }
+    if (!was) __atomic_store_n(&rt_log_write_since, 0, __ATOMIC_RELAXED);
+}
+
+// Player mode (MKW_PLAYER_MODE=1, portworld.ini player_mode = 1): log only FATAL lines and suppress PS5 heartbeat/telemetry.
+int rt_player_mode(void) {
+    static int pm = -1;
+    if (pm < 0) {
+        const char *e = cfg_get("MKW_PLAYER_MODE");
+        if (e) pm = *e && atoi(e) != 0;
+    }
+    return pm == 1;
 }
 
 void rt_vlogf(const char *fmt, va_list ap) {
+    if (rt_player_mode() && !strstr(fmt, "FATAL")) return;
     char buf[2048];
     int n = vsnprintf(buf, sizeof buf, fmt, ap);
     if (n > 0) rt_log_raw(buf, n < (int)sizeof buf ? (size_t)n : sizeof buf - 1);
@@ -121,6 +209,7 @@ void rt_logf(const char *fmt, ...) {
 }
 
 void rt_log(const char *fmt, ...) {
+    if (rt_player_mode() && !strstr(fmt, "FATAL")) return;
     char buf[2048];
     int n = snprintf(buf, sizeof buf, "[host] ");
     va_list ap;
@@ -133,6 +222,9 @@ void rt_log(const char *fmt, ...) {
 }
 
 void rt_log_sync(void) {
+#ifdef __PROSPERO__
+    rt_log_drain();
+#endif
     if (__atomic_load_n(&g_log_state, __ATOMIC_ACQUIRE) == LOG_FILE) plat_append_sync(g_log_file);
 }
 

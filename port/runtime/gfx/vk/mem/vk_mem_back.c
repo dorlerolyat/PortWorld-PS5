@@ -133,7 +133,7 @@ static void placed_release(VkCtx *c, PoolRec *r) {
     __atomic_sub_fetch(&placed_n, 1, __ATOMIC_RELAXED), __atomic_sub_fetch(&placed_bytes, (int64_t)n, __ATOMIC_RELAXED);
 }
 
-static int import_host(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size);
+static int import_host(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size, int log_fallback);
 static int import_needs_write(void);
 
 // MKW_IMPORT_FAIL=N (a test): every Nth host memory import is refused as if the driver had, to check the shadow
@@ -160,7 +160,7 @@ int import_pool(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size) {
     if (c->has_placed && placed_pool(c, r, addr, size)) return 1;
     if (zc_pool(c, r, addr, size)) return 1;
     int ready = plat_mem_gpu_ready(addr, size);
-    if (ready == 1 && c->has_emh && import_host(c, r, addr, size)) return 1;
+    if (ready == 1 && c->has_emh && import_host(c, r, addr, size, 0)) return 1;
     // A pool whose copy does not fit (MKW: one of 2.4 GB, flags 0x24, over MKW_GPU_MEM_LIMIT; run77-run78 died on it)
     // is imported instead: the other paths check each pool's smap, so imported and shadowed pools mix.
     // (Importing every CPU_NO_ACCESS pool too was tried, run82-run86: the pinned pages count in the process's memory
@@ -174,7 +174,7 @@ int import_pool(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size) {
                    (unsigned long long)addr, (unsigned long long)size);
         return 0;
     }
-    if (import_host(c, r, addr, size)) return 1;
+    if (import_host(c, r, addr, size, 1)) return 1;
     // In import mode (Windows), a pool the driver refuses to import gets a shadow copy instead, and the shadow syncs and
     // write-backs start running for it (shadow_live). Without it the pool had no GPU storage: its addresses resolved as
     // unbacked and a zero buffer was bound in their place, so whatever the game drew from them vanished, more of it at
@@ -212,13 +212,14 @@ static int import_needs_write(void) {
 #endif
 }
 
-static int import_host(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size) {
+static int import_host(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size, int log_fallback) {
     if (!c->has_emh) {
         rt_log("vk: pool %#llx+%#llx: no shadow and no VK_EXT_external_memory_host to import it", (unsigned long long)addr,
                (unsigned long long)size);
         return 0;
     }
-    if (shadow_on) rt_log("vk: pool %#llx+%#llx: imported instead", (unsigned long long)addr, (unsigned long long)size);
+    if (log_fallback && shadow_on)
+        rt_log("vk: pool %#llx+%#llx: imported instead", (unsigned long long)addr, (unsigned long long)size);
     if (!p_host_props)
         p_host_props = (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(c->device, "vkGetMemoryHostPointerPropertiesEXT");
     // never below the host page (16 KiB on Apple silicon under Linux), whatever the driver says

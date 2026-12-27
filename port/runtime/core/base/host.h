@@ -17,6 +17,7 @@
 
 // ---- logging and results
 void rt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));   // "[host] <msg>\n" to the log, one write
+int rt_player_mode(void);   // core/boot/main.c: MKW_PLAYER_MODE=1, FATAL-only logging and no PS5 heartbeat/reports
 // The log is stderr plus, in a game run whose stderr is not a file or started by RecompLauncher, logs\mkw.log in the
 // game folder (main.c log_open);
 // the start screen writes logs\launcher.log there.

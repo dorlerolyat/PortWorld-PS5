@@ -1,7 +1,7 @@
-; Port World Plus PS5 config (rebased on mkw-recomp v0.1.27+ with PS5 zero-copy UMA & split-screen tuning)
+; Port World Plus PS5 config (rebased on mkw-recomp v0.1.27+ with PS5 zero-copy UMA & crisp 1080p)
 romfs = Mario Kart World (v1.9.0).nup
 
-; Live FPS + 1% low / 0.1% low counter (fps mode avoids 31ms perfmon heap-stats stalls)
+; Live FPS + 1% low / 0.1% low counter
 perf_overlay = fps
 
 ; PS5 zero-copy UMA memory & GPU setup
@@ -13,9 +13,10 @@ sparse_images = 0
 ; Terrain arrays (8192x8192x68) only receive levels <=1024: tex_array_max=1024 saves ~825 MiB VRAM with zero visual loss
 tex_max = 2048
 tex_array_max = 1024
-; Save VRAM & cut ASTC streaming compute load 4x while keeping sharp visuals
-tex_quality = half
-tex_pressure = 1
+; Crisp full-res textures (auto-drops only if VMA allocations >85% of budget)
+tex_quality = dynamic
+; Off on PS5 UMA: RADV heapUsage includes the 4 GB guest heap so tex_pressure saw "spilled" constantly
+tex_pressure = 0
 gpu_mem_limit = 6144
 tex_released_mib = 128
 vram_headroom = 0
@@ -29,12 +30,11 @@ ps5_reclaim = 1
 ps5_log_fsync_ms = 0
 gpu_crumbs = 0
 
-; Resolution: 720 renders internal 3D at ~1970x1108 (~1080p) on a 1080p display — sharp & cuts GPU load ~55%
-resolution = 720
+; Crisp 1080p internal rendering (matches original PortWorld-PS5; GPU only uses 4.4 ms/frame!)
+resolution = 1080
 
-; Pacing & split-screen performance
-fps = 60
-; Let game CPU, replay thread, and GPU pipeline asynchronously (avoids ~6-10 ms/frame stall & 500ms fence timeouts)
+; Pacing & split-screen performance (auto: 60fps in 1P/2P, real-time 1.00x 30fps in 3P/4P with no slow-motion)
+fps = auto
 submit_catchup = 0
 shadow_draws = auto
 shadow_auto_runs = 2

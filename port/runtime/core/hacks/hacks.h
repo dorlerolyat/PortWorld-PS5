@@ -38,6 +38,9 @@ int unlock_save(uint8_t *save, uint64_t size);  // the changes made; 0 for a sav
 // ---- players 2 to 4's settings page kept between starts (keep_players.c): MKW_KEEP_PLAYERS=1
 void keep_players_init(void);              // boot.c: after race_scene_init, before hostfn_seal
 
+// ---- 2P/3P/4P split-screen Free Roam (freeroam_mp.c): MKW_FREEROAM_MP=1
+void freeroam_mp_init(void);               // boot.c: after keep_players_init, before hostfn_seal
+
 // ---- Classic Grand Prix and VS (classic.c): MKW_CLASSIC_GP=1 / MKW_CLASSIC_VS=1, every race of a Grand Prix cup / of
 // VS is laps on one course
 void classic_seen(void *p, size_t n);      // ov_zstd.c: n bytes the host zstd decoder wrote (the archive, when it is)

@@ -422,6 +422,7 @@ void rt_boot(void) {
     if (rt_game()->npatch_sets) scene_order_init(rt_game()->patch_page);
     if (rt_game()->npatch_sets) lod_distance_init(rt_game()->patch_page);
     keep_players_init();   // core/hacks/keep_players.c: after race_scene_init, before hostfn_seal
+    freeroam_mp_init();    // core/hacks/freeroam_mp.c: 2P/3P/4P split-screen Free Roam hook
     impcensus_init();
     fncensus_init();
     cb_addr[0] = hostfn_register("<rtld loader_ready>", cb_loader_ready);

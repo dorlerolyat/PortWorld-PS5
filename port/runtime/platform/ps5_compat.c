@@ -22,9 +22,11 @@
 // ---- PortWorld-PS5 internal globals/helpers referenced by ps5_log.c / ps5_mem.c / ps5_sys.c
 volatile uint64_t rt_hitch[3];
 uint64_t nvn_agl_tex_pool_base, nvn_agl_tex_pool_size;
-void rt_log_drain(void) { fflush(stderr); }
-int rt_player_mode(void) { return 0; }
-void kern_threads_log(void) {}
+extern void kern_dump_threads(void);
+void kern_threads_log(const char *why) {
+    rt_log("hang: %s (dumping guest threads)", why ? why : "?");
+    kern_dump_threads();
+}
 
 // ---- platform.h additions
 uint64_t plat_page_size(void) { return 16384; }
