@@ -155,6 +155,30 @@ static int host_errno(void) {
     default: return G_EIO;
     }
 }
+#elif defined(__PROSPERO__)
+static int host_errno(void) {
+    // PS5 (FreeBSD) errno numbers differ from Linux's (which the Switch game checks, e.g. EAGAIN == 11).
+    switch (errno) {
+    case EAGAIN: return G_EAGAIN;
+    case EINTR: return G_EINTR;
+    case EBADF: return G_EBADF;
+    case ENOTSOCK: return G_ENOTSOCK;
+    case EACCES: return G_EACCES;
+    case EINVAL: return G_EINVAL;
+    case EMFILE: return G_EMFILE;
+    case EMSGSIZE: return G_EMSGSIZE;
+    case ENOPROTOOPT: return G_ENOPROTOOPT;
+    case EAFNOSUPPORT: return G_EAFNOSUPPORT;
+    case EADDRINUSE: return G_EADDRINUSE;
+    case EADDRNOTAVAIL: return G_EADDRNOTAVAIL;
+    case ENETUNREACH: return G_ENETUNREACH;
+    case ECONNRESET: return G_ECONNRESET;
+    case ENOBUFS: return G_ENOBUFS;
+    case ETIMEDOUT: return G_ETIMEDOUT;
+    case EHOSTUNREACH: return G_EHOSTUNREACH;
+    default: return errno;
+    }
+}
 #else
 static int host_errno(void) { return errno; }
 #endif
@@ -191,6 +215,9 @@ static int set_nonblock(HostSock s) {
 static int addr_in(const uint8_t *b, uint32_t len, struct sockaddr_in *h) {
     if (!b || len < 8 || b[1] != B_AF_INET) return fail(G_EAFNOSUPPORT), -1;
     memset(h, 0, sizeof *h);
+#ifdef __PROSPERO__
+    h->sin_len = sizeof *h;
+#endif
     h->sin_family = AF_INET;
     memcpy(&h->sin_port, b + 2, 2);
     memcpy(&h->sin_addr, b + 4, 4);
@@ -400,7 +427,11 @@ static void ov_bind(Cpu *c) {
     if (!slot_get((int)arg_x(c, 0), &sl) && !addr_in(arg_p(c, 1), (uint32_t)arg_x(c, 2), &a) && !lan_check(&a, "Bind")) {
         if (!a.sin_addr.s_addr) a.sin_addr.s_addr = ov_lan_bind_address();
         r = bind(sl.s, (struct sockaddr *)&a, sizeof a);
-        if (r < 0) fail(host_errno());
+        if (r < 0) {
+            int he = host_errno();
+            rt_log("socket: Bind port %u failed (host errno %d -> %d)", ntohs(a.sin_port), errno, he);
+            fail(he);
+        }
     }
     ret_x(c, (uint64_t)(int64_t)r);
 }
@@ -453,7 +484,11 @@ static void ov_setsockopt(Cpu *c) {
     }
     mem_io_read((uint64_t)(uintptr_t)v, len);   // the kernel reads these buffers: committed, no trapped page (memory.c)
     int r = setsockopt(sl.s, hl, ho, v, (socklen_t)len);
-    if (r < 0) fail(host_errno());
+    if (r < 0) {
+        int he = host_errno();
+        rt_log("socket: SetSockOpt level %#x opt %#x failed (host errno %d -> %d)", level, opt, errno, he);
+        fail(he);
+    }
     ret_x(c, (uint64_t)(int64_t)r);
 }
 

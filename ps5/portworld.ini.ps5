@@ -1,4 +1,4 @@
-; Port World PS5 config (rebased on mkw-recomp v0.1.27+ with local multiplayer / split-screen tuning)
+; Port World Plus PS5 config (rebased on mkw-recomp v0.1.27+ with PS5 + split-screen tuning)
 romfs = Mario Kart World (v1.9.0).nup
 
 ; PS5 memory & GPU setup
@@ -8,29 +8,32 @@ ps5_display = 1920x1080
 ps5_bigcommit = 1
 sparse_images = 0
 tex_max = 2048
-tex_array_max = 1024
+; Save ~1.5 GB VRAM/direct memory on PS5 (replaces old tex_array_max=1024, prevents OOM trims & big_lock stalls)
+tex_quality = medium
 gpu_mem_limit = 6144
 tex_released_mib = 128
 vram_headroom = 0
 ps5_write_watch = 1
 ps5_tsc = 1
-trim_keep_gpu = 1
 depth_clear_all = 0
+
+; Eliminate periodic 200ms SSD fsync stalls & GPU breadcrumb overhead
+ps5_log_fsync_ms = 0
+gpu_crumbs = 0
 
 ; Resolution (1080p default; drop to 720 if running 3-4 player split-screen heavily)
 resolution = 1080
 
-; Split-screen / local multiplayer pacing & performance (mkw-recomp v0.1.27+)
-; - fps = auto uses the rewritten BC-250/PS5-APU hysteresis + game-time-loss controller (no 60/N pacing stalls)
+; Pacing & split-screen performance
+; - fps = 60 avoids auto-FPS jumping between 60/30/15 every second on PS5
 ; - shadow_draws = auto + shadow_auto_runs = 2 skips cascaded shadow-map passes in 2P-4P split-screen
-;   (saves ~17% draws in 2P and ~22% in 4P; keeps full shadows in 1P)
-; - replay_par_cost = 1 cuts parallel command-buffer chunks by measured draw cost instead of flat draw counts
-; - sleep_yield = 1 yields short guest sleeps to ready threads
-fps = auto
+; - replay_par_threads = 6 + replay_par_draws = 128 (p163 PS5 sweet spot) + cost-balanced chunks
+fps = 60
 shadow_draws = auto
 shadow_auto_runs = 2
 replay_par = 1
-replay_par_threads = 5
+replay_par_threads = 6
+replay_par_draws = 128
 replay_par_cost = 1
 replay_par_pipe = 1
 replay_par_scan = 1
@@ -41,4 +44,3 @@ sleep_yield = 1
 lan = 1
 ; Experimental 2P/3P/4P Free Roam (ReadyFreeRun keeps local player count instead of forcing 1P)
 freeroam_mp = 1
-
