@@ -212,6 +212,8 @@ def runtime_sources(target: Target) -> list[Path]:
             and "ui/launcher" not in p.relative_to(RUNTIME).as_posix()
             and "ui/shell" not in p.relative_to(RUNTIME).as_posix()
             and "ui/overlay" not in p.relative_to(RUNTIME).as_posix()
+            and "ui/kit" not in p.relative_to(RUNTIME).as_posix()
+            and "ui/pages" not in p.relative_to(RUNTIME).as_posix()
             and p.relative_to(RUNTIME).as_posix() not in PS5_LATER
         )
     return sorted(p for p in srcs if not p.stem.startswith(("linux", "ps5")) and not p.stem.endswith("_ps5"))

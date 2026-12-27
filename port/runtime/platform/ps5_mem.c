@@ -2033,7 +2033,7 @@ uint64_t plat_mem_populated(uint64_t addr, uint64_t n, uint64_t (*runs)[2], uint
 // region's write), then the crash hook for a fault in this executable or at no code at all. Runs on the thread's
 // signal stack (alt_stack, ps5.c).
 static int (*fault_hook)(uint64_t addr);
-static int (*lazy_hook)(uint64_t addr);
+static int (*lazy_hook)(uint64_t addr, int write);
 static int (*watch_fn)(uint64_t addr, uint64_t rip);
 static void (*crash_fn)(const PlatCrash *c);
 
@@ -2069,7 +2069,7 @@ static void fault_handler(int sig, siginfo_t *si, void *uc) {
                     pstate && addr < PS_LIMIT ? pstate[addr / PG] : -1, ph ? "ours" : "not ours", q, s0, e0, kp);
         }
     } else rep_page = addr & ~(PG - 1), rep_n = 0;
-    if (mem && lazy_hook && lazy_hook(addr)) return;
+    if (mem && lazy_hook && lazy_hook(addr, (err & 2) != 0)) return;
     if (mem && watch_fn && (err & 2) && watch_fn(addr, (uint64_t)UC_PC(u))) return;
     plat_fault_write = (err & 2) != 0, plat_fault_pc = (uint64_t)UC_PC(u);
     // a leaf (libc memcpy): its caller, as on Linux; not when the stack itself is not readable (a lazy stack unit that
@@ -2140,7 +2140,7 @@ static void fault_install(void) {   // once, and every caller returns after it i
     pthread_once(&once, fault_install_once);
 }
 
-void plat_mem_lazy_hook(int (*fn)(uint64_t addr)) {
+void plat_mem_lazy_hook(int (*fn)(uint64_t addr, int write)) {
     lazy_hook = fn;
     fault_install();
 }
