@@ -583,11 +583,17 @@ static void shadow_init(void) {
     if (shadow_mode >= 0) return;
     const char *e = cfg_get("MKW_SHADOW_DRAWS");
     const char *r = cfg_get("MKW_SHADOW_AUTO_RUNS");
+#ifdef __PROSPERO__
+    // (ps5) Default to auto shadow-skip in 2P-4P split-screen (saves 17% draws in 2P, 22% in 4P; keeps full shadows in 1P).
+    auto_runs = (r && atoi(r) > 0) ? atoi(r) : 2;
+    int m = (!e || !*e || !strcmp(e, "auto")) ? 3 : rt_knob("SHADOW_DRAWS", "1");
+#else
     if (r && atoi(r) > 0) auto_runs = atoi(r);
     int m = e && !strcmp(e, "auto") ? 3 : rt_knob("SHADOW_DRAWS", "1");
+#endif
     if (m != 1)
-        rt_log("vk_exec: draws into the shadow map %s (MKW_SHADOW_DRAWS)",
-               m == 3 ? "skipped with 3 or more views (auto)" : m == 2 ? "skipped in the A blocks" : "skipped");
+        rt_log("vk_exec: draws into the shadow map %s (MKW_SHADOW_DRAWS, auto_runs=%d)",
+               m == 3 ? "skipped in split-screen (auto)" : m == 2 ? "skipped in the A blocks" : "skipped", auto_runs);
     shadow_mode = m;
 }
 

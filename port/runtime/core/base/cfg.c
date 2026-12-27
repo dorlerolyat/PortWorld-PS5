@@ -28,6 +28,12 @@ static CfgEntry entries[CFG_MAX_KEYS];
 static int n_entries;
 static unsigned version;
 static unsigned names_gen;                      // bumped when a name may be found elsewhere: names_changed
+#ifdef __PROSPERO__
+#define CFG_INI_NAME "portworld.ini"
+#else
+#define CFG_INI_NAME "mkw.ini"
+#endif
+
 static PlatMutex set_lock = PLAT_MUTEX_INIT;   // cfg_set, cfg_reset, cfg_save
 static int save_ok = 1;                         // the last cfg_save_to wrote (or had nothing to write)
 
@@ -989,7 +995,7 @@ int cfg_reload_key(const char *name) {
     if (snprintf(key, sizeof key, "%s", name) >= (int)sizeof key) return 0;
     ReloadKey r = {norm_key(key), NULL};
     if (!*r.key) return 0;
-    snprintf(path, sizeof path, "%s/mkw.ini", cfg_game_dir());
+    snprintf(path, sizeof path, "%s/" CFG_INI_NAME, cfg_game_dir());
     if (!read_ini(path, read_key, &r) || !r.value) {
         rt_log("cfg: could not reload %s from %s; keeping its previous value", name, path);
         return 0;
@@ -1602,7 +1608,7 @@ static int find_ini(void) {
     char *cut = plat_last_sep(path);
     if (!cut) cut = strrchr(path, '/');
     if (!cut || cut + 10 >= path + sizeof path) return 0;
-    strcpy(cut + 1, "mkw.ini");
+    strcpy(cut + 1, CFG_INI_NAME);
     snprintf(ini_path, sizeof ini_path, "%s", path);
     snprintf(launcher_ini, sizeof launcher_ini, "%s", path);
     *cut = 0;
@@ -1689,7 +1695,7 @@ void cfg_init(void) {
 #endif
         } else if (strcmp(game_dir, dir)) {
             snprintf(game_dir, sizeof game_dir, "%s", dir);
-            snprintf(ini_path, sizeof ini_path, "%s/mkw.ini", game_dir);
+            snprintf(ini_path, sizeof ini_path, "%s/" CFG_INI_NAME, game_dir);
             // Each installation keeps its own RomFS path and settings. The launcher ini holds the selection only.
             cfg_load(ini_path);
             char key[] = "GAME_DIR", value[sizeof game_dir];
