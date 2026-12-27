@@ -110,7 +110,7 @@ static int ev_guest(int h) { return h & 0x3f; }
 #define NSOCK 64   // ponytail: fixed table; Pia opens a handful, raise it if MKW_LOG shows "no free socket"
 
 typedef struct {
-    int used, nonblock, eventfd;
+    int used, nonblock, eventfd, virt;
     HostSock s;
 } Slot;
 // The table is read and written under one lock: a Poll on one thread while another opens or closes a slot sees either
@@ -413,8 +413,16 @@ static void ov_close(Cpu *c) {
 static void ov_shutdown(Cpu *c) {
     Slot sl;
     LAN_OR_DOWN(c);
-    int ok = !slot_get((int)arg_x(c, 0), &sl), r = ok ? shutdown(sl.s, (int)arg_x(c, 1)) : -1;
-    if (ok && r < 0) fail(host_errno());
+    if (slot_get((int)arg_x(c, 0), &sl)) {
+        ret_x(c, (uint64_t)-1);
+        return;
+    }
+    if (sl.virt) {
+        ret_x(c, 0);
+        return;
+    }
+    int r = shutdown(sl.s, (int)arg_x(c, 1));
+    if (r < 0) fail(host_errno());
     ret_x(c, (uint64_t)(int64_t)r);
 }
 
@@ -422,11 +430,20 @@ static void ov_shutdown(Cpu *c) {
 static void ov_bind(Cpu *c) {
     Slot sl;
     struct sockaddr_in a;
-    int r = -1;
+    int fd = (int)arg_x(c, 0), r = -1;
     LAN_OR_DOWN(c);
-    if (!slot_get((int)arg_x(c, 0), &sl) && !addr_in(arg_p(c, 1), (uint32_t)arg_x(c, 2), &a) && !lan_check(&a, "Bind")) {
+    if (!slot_get(fd, &sl) && !addr_in(arg_p(c, 1), (uint32_t)arg_x(c, 2), &a) && !lan_check(&a, "Bind")) {
         if (!a.sin_addr.s_addr) a.sin_addr.s_addr = ov_lan_bind_address();
         r = bind(sl.s, (struct sockaddr *)&a, sizeof a);
+#ifdef __PROSPERO__
+        if (r < 0 && errno == EACCES) {
+            plat_mutex_lock(&slots_lock);
+            if (fd >= 0 && fd < NSOCK && slots[fd].used) slots[fd].virt = 1;
+            plat_mutex_unlock(&slots_lock);
+            rt_log("socket: Bind port %u blocked by PS5 sandbox (EACCES): using offline virtual socket", ntohs(a.sin_port));
+            r = 0;
+        } else
+#endif
         if (r < 0) {
             int he = host_errno();
             rt_log("socket: Bind port %u failed (host errno %d -> %d)", ntohs(a.sin_port), errno, he);
@@ -445,6 +462,10 @@ static void ov_setsockopt(Cpu *c) {
     uint32_t len = (uint32_t)arg_x(c, 4);
     if (slot_get((int)arg_x(c, 0), &sl)) {
         ret_x(c, (uint64_t)-1);
+        return;
+    }
+    if (sl.virt) {
+        ret_x(c, 0);
         return;
     }
     if (level == B_SOL_SOCKET) {
@@ -510,6 +531,16 @@ static void ov_recvfrom(Cpu *c) {
         return;
     }
     int dontwait, hf = msg_flags((int)arg_x(c, 3), &dontwait);
+    if (sl.virt) {
+        if (!dontwait && !sl.nonblock) {
+            int away = kern_core_away();
+            plat_sleep_ms(50);
+            kern_core_back(&away);
+        }
+        fail(G_EAGAIN);
+        ret_x(c, (uint64_t)-1);
+        return;
+    }
     if (!wait_readable(sl.s, dontwait || sl.nonblock ? 0 : -1)) {
         fail(G_EAGAIN);
         ret_x(c, (uint64_t)-1);
@@ -550,6 +581,10 @@ static void ov_sendto(Cpu *c) {
             return;
         }
         to = &a;
+    }
+    if (sl.virt) {
+        ret_x(c, arg_x(c, 2));
+        return;
     }
     // ponytail: a datagram send does not wait on a LAN, so MSG_DONTWAIT changes nothing here
     mem_io_read(arg_x(c, 1), arg_x(c, 2));   // the kernel reads the datagram (memory.c)
@@ -594,6 +629,10 @@ static void ov_poll(Cpu *c) {
         if (fd < 0) continue;   // ignored, as poll(2) does
         if (fd >= NSOCK || !slots[fd].used) {
             g[i].revents = G_POLLNVAL;
+            continue;
+        }
+        if (slots[fd].virt) {
+            if (g[i].events & G_POLLOUT) g[i].revents = G_POLLOUT;
             continue;
         }
         h[i].fd = slots[fd].s, h[i].events = ev_host(g[i].events);

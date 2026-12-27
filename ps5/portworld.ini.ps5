@@ -8,9 +8,10 @@ ps5_display = 1920x1080
 ps5_bigcommit = 1
 sparse_images = 0
 tex_max = 2048
-; Save ~1.5 GB VRAM/direct memory on PS5 (replaces old tex_array_max=1024, prevents OOM trims & big_lock stalls)
-tex_quality = medium
-gpu_mem_limit = 6144
+; Save ~2 GB VRAM/direct memory on PS5 (half drops 1 top mip, tex_pressure evicts idle textures before OOM)
+tex_quality = half
+tex_pressure = 1
+gpu_mem_limit = 4608
 tex_released_mib = 128
 vram_headroom = 0
 ps5_write_watch = 1
