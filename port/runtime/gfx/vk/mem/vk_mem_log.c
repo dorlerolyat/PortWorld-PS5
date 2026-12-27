@@ -330,9 +330,20 @@ static void mirror_mode(int discrete) {
     shadow_cpu_gen = rt_knob("SHADOW_CPU_GEN", "1");
     // Submissions a region stays unwritten before it is frozen. 60 rather than 300: in a fight 100 of the 257 MiB
     // queried a frame lay in regions idle for 30-299 submissions, and a thaw by a write costs about 60 us.
+    // On PS5 with soft write-watch (MKW_PS5_WRITE_WATCH=1), plat_mem_written is a user-space byte scan with zero
+    // syscalls, whereas mem_freeze calls plat_mem_protect(PLAT_PROT_READ) which takes big_lock and prevents reclaim.
     const char *fi = cfg_get("MKW_FREEZE_IDLE");
+#ifdef __PROSPERO__
+    const char *pww = cfg_get("MKW_PS5_WRITE_WATCH");
+    int soft_ww = !pww || !*pww || atoi(pww) != 0;
+    freeze_idle = fi && *fi ? atoi(fi) : (soft_ww ? 0 : 60);
+    if (freeze_idle < 0) freeze_idle = 0;
+    rt_log("mem: freeze_idle %d%s (MKW_FREEZE_IDLE)", freeze_idle,
+           (!fi || !*fi) && soft_ww ? " (PS5 soft write-watch: guest pages stay PS_RW)" : "");
+#else
     freeze_idle = fi && *fi ? atoi(fi) : 60;
     if (freeze_idle < 0) freeze_idle = 0;
+#endif
     // Volatile write-watch regions (vk_mem_gen.c): on by default on Windows, where they were measured; elsewhere the
     // write watch is userfaultfd's, with costs of its own, and MKW_WW_VOLATILE=1 turns them on.
 #ifdef _WIN32

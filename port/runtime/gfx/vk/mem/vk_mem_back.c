@@ -153,15 +153,27 @@ static Refusal import_fail = {.name = "MKW_IMPORT_FAIL"}, shadow_fail = {.name =
 
 // CPU-visible storage: the guest pages themselves become the buffer's memory (VK_EXT_external_memory_host), or a
 // shadow copy of them (vk_mem_shadow.c).
+// plat_mem_gpu_ready says where the platform allows direct zero-copy import: 1 the pages already carry GPU access
+// (the PS5's 2 MiB guest blocks with ps5_gpu_access), imported first with no shadow copy; 0 never import there (on
+// PS5 RADV's import adds GPU bits via mprotect, which hangs the console on non-GPU-ready memory); -1 unknown.
 int import_pool(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size) {
     if (c->has_placed && placed_pool(c, r, addr, size)) return 1;
     if (zc_pool(c, r, addr, size)) return 1;
+    int ready = plat_mem_gpu_ready(addr, size);
+    if (ready == 1 && c->has_emh && import_host(c, r, addr, size)) return 1;
     // A pool whose copy does not fit (MKW: one of 2.4 GB, flags 0x24, over MKW_GPU_MEM_LIMIT; run77-run78 died on it)
     // is imported instead: the other paths check each pool's smap, so imported and shadowed pools mix.
     // (Importing every CPU_NO_ACCESS pool too was tried, run82-run86: the pinned pages count in the process's memory
     // and it died sooner, frame 97-103 against 130.)
     if (shadow_on && !refused(&shadow_fail) && shadow_pool(c, r, addr, size)) return 1;
     if (shadow_on && import_needs_write() && shadow_pool_past_cap(c, r, addr, size)) return 1;
+    if (ready == 0) {
+        static volatile int32_t n_said;
+        if (plat_inc32(&n_said) <= 4)
+            rt_log("vk: pool %#llx+%#llx: not imported (the platform gives no GPU access there) and no shadow",
+                   (unsigned long long)addr, (unsigned long long)size);
+        return 0;
+    }
     if (import_host(c, r, addr, size)) return 1;
     // In import mode (Windows), a pool the driver refuses to import gets a shadow copy instead, and the shadow syncs and
     // write-backs start running for it (shadow_live). Without it the pool had no GPU storage: its addresses resolved as
@@ -272,15 +284,7 @@ static int import_host(VkCtx *c, PoolRec *r, uint64_t addr, uint64_t size) {
         ps5_mem_gpu_pin(r->import_lo, n, -1);
 #endif
         rt_log("vk: pool %#llx+%#llx: host memory import failed (%d)", (unsigned long long)addr, (unsigned long long)size, (int)res);
-        if (r->mem) {
-        vkFreeMemory(c->device, r->mem, NULL);
-#ifdef __PROSPERO__
-        if (!r->placed && r->import_hi > r->import_lo) {
-            extern void ps5_mem_gpu_pin(uint64_t addr, uint64_t n, int delta);
-            ps5_mem_gpu_pin(r->import_lo, r->import_hi - r->import_lo, -1);
-        }
-#endif
-    }
+        if (r->mem) vkFreeMemory(c->device, r->mem, NULL);
         vkDestroyBuffer(c->device, r->buf, NULL);
         r->buf = VK_NULL_HANDLE;
         r->mem = VK_NULL_HANDLE;

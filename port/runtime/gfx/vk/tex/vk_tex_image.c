@@ -26,17 +26,32 @@
 // 1.7 GiB on a GPU with sparse images, and the render targets failed after them (black race). The game copies only
 // levels 3-11 into the arrays; their top levels were zero without sparse binding anyway. The image's level 0 is NVN level
 // drop (VkTexImage.drop); sampling picks its levels from the smaller size as on a smaller texture.
-static uint32_t tex_drop(VkImageType type, uint32_t w, uint32_t h, uint32_t levels, uint32_t samples) {
-    static int64_t limit = -1;
+// MKW_TEX_ARRAY_MAX=<texels> (default MKW_TEX_MAX): the same cut for 2D arrays of 8192 texels or more. The terrain
+// arrays (8192x8192x68) only receive NVN levels 3 and below (1024 texels), so 1024 loses nothing the game writes and
+// saves ~825 MiB of device-local VRAM on PS5.
+// MKW_TEX_SPARSE_2D_MAX=<texels> (default MKW_TEX_MAX): separate cap for non-compressed 2D sparse textures of 8192+.
+static uint32_t tex_drop(VkImageType type, uint32_t w, uint32_t h, uint32_t levels, uint32_t samples, uint32_t layers,
+                         int sparse_uncomp) {
+    static int64_t limit = -1, array_limit = -1, sparse_2d_limit = -1;
     if (limit < 0) {
         const char *e = cfg_get("MKW_TEX_MAX");
         VkCtx *c = vk_ctx();
         limit = e && *e ? atoll(e) : c && c->props.vendorID == 0x5143 ? 1024 : 0;
         if (limit > 0) rt_log("vk: textures of 8192 texels or more cut to %lld (MKW_TEX_MAX)", (long long)limit);
+        const char *a = cfg_get("MKW_TEX_ARRAY_MAX");
+        array_limit = a && *a ? atoll(a) : limit;
+        if (array_limit != limit)
+            rt_log("vk: texture arrays of 8192 texels or more cut to %lld (MKW_TEX_ARRAY_MAX)", (long long)array_limit);
+        const char *s2 = cfg_get("MKW_TEX_SPARSE_2D_MAX");
+        sparse_2d_limit = s2 && *s2 ? atoll(s2) : limit;
+        if (sparse_2d_limit != limit)
+            rt_log("vk: dynamic 2D terrain textures of 8192 texels or more cut to %lld (MKW_TEX_SPARSE_2D_MAX)",
+                   (long long)sparse_2d_limit);
     }
+    const int64_t cut = layers > 1 ? array_limit : sparse_uncomp ? sparse_2d_limit : limit;
     uint32_t side = w > h ? w : h, drop = 0;
-    if (limit <= 0 || type != VK_IMAGE_TYPE_2D || samples > 1 || side < 8192) return 0;
-    while ((side >> drop) > (uint64_t)limit && drop + 1 < levels && drop < 15) drop++;
+    if (cut <= 0 || type != VK_IMAGE_TYPE_2D || samples > 1 || side < 8192) return 0;
+    while ((side >> drop) > (uint64_t)cut && drop + 1 < levels && drop < 15) drop++;
     return drop;
 }
 
@@ -649,6 +664,28 @@ static VkResult image_past_budget(VkCtx *c, const VkImageCreateInfo *ci, const V
     return vmaCreateImage(c->vma, ci, &p, img, alloc, NULL);
 }
 
+// MKW_IMG_DEDICATED_KIB=<KiB> (1024 on PS5, 0 = off elsewhere): non-RT images of that size or more get dedicated VMA
+// memory so destroying/evicting them returns direct memory to the PS5 OS instead of stranding it inside 256 MiB blocks.
+static int dedicated_image(VkCtx *c, const VkImageCreateInfo *ci) {
+    static int64_t min_bytes = -1;
+    if (min_bytes < 0) {
+        const char *e = cfg_get("MKW_IMG_DEDICATED_KIB");
+#ifdef __PROSPERO__
+        min_bytes = (e && *e ? atoll(e) : 1024) << 10;
+#else
+        min_bytes = (e && *e ? atoll(e) : 0) << 10;
+#endif
+        if (min_bytes < 0) min_bytes = 0;
+        if (min_bytes)
+            rt_log("vk: images of %lld KiB or more get memory of their own (MKW_IMG_DEDICATED_KIB)",
+                   (long long)(min_bytes >> 10));
+    }
+    if (!min_bytes) return 0;
+    uint64_t texels = (uint64_t)ci->extent.width * ci->extent.height * ci->extent.depth * ci->arrayLayers;
+    if (texels < 256u * 1024u / 4u) return 0;
+    return image_bytes(c, ci) >= (VkDeviceSize)min_bytes;
+}
+
 VkResult vma_image(VkCtx *c, const VkImageCreateInfo *ci, const VmaAllocationCreateInfo *ai, VkImage *img,
                    VmaAllocation *alloc) {
     VmaPool pool = __atomic_load_n(&tex_pool, __ATOMIC_ACQUIRE);
@@ -667,6 +704,12 @@ VkResult vma_image(VkCtx *c, const VkImageCreateInfo *ci, const VmaAllocationCre
             pd.priority = rt_priority();
             if (vmaCreateImage(c->vma, ci, &pd, img, alloc, NULL) == VK_SUCCESS) return VK_SUCCESS;
         }
+    }
+    if (!tl_rt && !ai->pool && dedicated_image(c, ci)) {
+        VmaAllocationCreateInfo da = *ai;
+        da.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+        tl_place = TEX_PLACE_DEFAULT;
+        if (vmaCreateImage(c->vma, ci, &da, img, alloc, NULL) == VK_SUCCESS) return VK_SUCCESS;
     }
     int follow = !tl_rt && !ai->pool && tex_yield_on(), room = 1;
     if (follow && tl_remake && format_compressed(ci->format) && !(ci->flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) {
@@ -849,7 +892,8 @@ static Tex *create_tex_(const tex_t *t, const TexKey *k, int defer_init) {
     if (levels > most) levels = most;
     uint32_t samples = d->samples > 1 ? (uint32_t)d->samples : 1;
     if (samples > 1) levels = 1;
-    uint32_t drop = tex_drop(type, w, h, levels, samples);
+    int sparse_uncomp = (d->flags & NVN_TEXTURE_FLAGS_SPARSE) && !format_compressed(f.vk);
+    uint32_t drop = tex_drop(type, w, h, levels, samples, layers, sparse_uncomp);
     if (!drop && type == VK_IMAGE_TYPE_2D && samples == 1 && t->mem && !nvn_gpu_only(k->addr) &&
         !(d->flags & NVN_TEXTURE_FLAGS_SPARSE) && (drop = tex_quality_drop(&f, w, h, levels))) {
         static volatile int32_t n_qdrop;

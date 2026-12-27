@@ -3300,16 +3300,17 @@ static void *ps5_reclaim_thread(void *arg) {
         uint32_t now = ps5_now_s();
         uint64_t free_mib = ps5_direct_free_mib(NULL, NULL, NULL);
         uint64_t lrg_mib = ps5_largest_free_mib();
-        // p214: periodically return empty segments and free tops of libps5platform's 8 dlmalloc arenas to direct memory.
-        uint32_t trim_iv = (free_mib < 640 || lrg_mib < 128) ? 3u : 15u;
-        if (now >= 30u && now >= last_heap_trim_s + trim_iv) {
+        // p214: periodically return empty segments and free tops of libps5platform's 8 dlmalloc arenas only when
+        // direct memory is actually getting tight (avoids periodic dlmalloc stalls during normal gameplay).
+        uint32_t trim_iv = (free_mib < 512 || lrg_mib < 96) ? 3u : 15u;
+        if (now >= 30u && (free_mib < 1024 || lrg_mib < 192) && now >= last_heap_trim_s + trim_iv) {
             last_heap_trim_s = now;
             plat_heap_trim();
         }
-        // p290: order guest reclaim watermarks ABOVE MKW_SYS_FREE_MIN_MIB (1536) so guest reclaim/compaction acts at full
-        // rate before GPU texture pressure trims live textures (in p289 urgent=1280 was below sys_free_min_mib=1600).
-        int urgent = free_mib < 1728 || lrg_mib < 512;
-        int need = free_mib < 2048 || lrg_mib < 640;
+        // Emergency-only watermarks: stay completely asleep (0 big_lock contention, 0 fault wakes) while free direct
+        // memory is plentiful; only activate if long Free Roam play actually approaches OOM.
+        int urgent = free_mib < 384 || lrg_mib < 64;
+        int need = free_mib < 640 || lrg_mib < 128;
         if (now < 45u || !need || big_on <= 0) {
             sceKernelUsleep(1500000);
             continue;
