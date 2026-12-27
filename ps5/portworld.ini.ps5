@@ -1,5 +1,5 @@
 ; Port World PS5 config (rebased on mkw-recomp v0.1.27+ with local multiplayer / split-screen tuning)
-romfs = Mario Kart World + Update 1.9.0.nup
+romfs = Mario Kart World (v1.9.0).nup
 
 ; PS5 memory & GPU setup
 memory = import
