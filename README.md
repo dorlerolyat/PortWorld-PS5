@@ -14,6 +14,15 @@ legally obtained copy. No keys, no firmware, no Sony SDK files.
 
 > Experimental. For research and personal use on your own console.
 
+## PortWorld Plus Changes (This Fork — `rebase-mkw-head`)
+
+Additions on top of upstream `Portablelle/PortWorld-PS5`:
+
+- **Local 2P/3P/4P split-screen Free Roam** (`port/runtime/core/hacks/freeroam_mp.c`, `MKW_FREEROAM_MP=1`, `MKW_FREEROAM_PLAYERS=0|2|3|4`):
+  - Selecting **LAN Play → 2P** automatically upgrades the local player count to match connected controllers (2P, 3P, or 4P), or `MKW_FREEROAM_PLAYERS` if set.
+  - Holding **L1** while selecting **Multiplayer → 2P / 3P / 4P** redirects directly into split-screen Free Roam with that exact player count (2, 3, or 4).
+- **PS5 stability & performance updates:** async log writer (eliminating I/O hitches), `fps=auto`, zero-copy UMA import / `tex_array_max` / dedicated images / async submit, sandbox virtual socket fallback, `fs_host.c`, `ov_codec.c`, `ps5_mem.c`, and updated `ps5/portworld.ini.ps5` defaults.
+
 ## Where it stands (November 2026)
 
 > [!IMPORTANT]
