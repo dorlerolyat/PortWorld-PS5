@@ -37,15 +37,41 @@ static int env_on(const char *name) {
 static int connected_players(void) {
     uint32_t mask = input_player_mask();
     int n = 0;
-    while (n < 4 && (mask >> n & 1u)) n++;
+    for (int i = 0; i < 4; i++)
+        if (mask & (1u << i)) n++;
     return n < 1 ? 1 : n;
 }
 
 static void host_title_msg(Cpu *c) {
     uint64_t node = c->x[0];
     uint8_t was_confirmed = *(const uint8_t *)(uintptr_t)(node + 0x34);
+    uint8_t was_freerun = *(const uint8_t *)(uintptr_t)(node + 0x29);
     rt_call(c, orig_title_msg, 8, c->x[0], c->x[1], c->x[2], c->x[3], c->x[4], c->x[5], c->x[6], c->x[7]);
     uint8_t now_confirmed = *(const uint8_t *)(uintptr_t)(node + 0x34);
+    uint8_t now_freerun = *(const uint8_t *)(uintptr_t)(node + 0x29);
+
+    int pads = connected_players();
+    const char *fp = cfg_get("MKW_FREEROAM_PLAYERS");
+    int forced = fp && *fp ? atoi(fp) : 0;
+
+    // Regular "Free Roam" button on Title Menu (SimpleFreerun, node+0x29):
+    // When 2-4 controllers are connected (or MKW_FREEROAM_PLAYERS is set), route straight
+    // into LAN Play with that player count so players can create a split-screen Free Roam room.
+    if (!was_freerun && now_freerun == 1) {
+        uint32_t want = (forced >= 2 && forced <= 4) ? (uint32_t)forced : (uint32_t)pads;
+        if (want >= 2) {
+            *(uint8_t *)(uintptr_t)(node + 0x29) = 0;
+            *(uint32_t *)(uintptr_t)(node + 0x2c) = want;
+            *(uint32_t *)(uintptr_t)(node + 0x30) = 3;
+            *(uint8_t *)(uintptr_t)(node + 0x34) = 1;
+            rt_log("freeroam_mp: Title Free Roam -> %uP LAN Free Roam (pads=%d, forced=%d)", want, pads, forced);
+            char msg[96];
+            snprintf(msg, sizeof msg, "Free Roam: %uP Split-Screen (Create Room)", want);
+            menu_notice(msg, 6);
+        }
+        return;
+    }
+
     if (was_confirmed || now_confirmed != 1) return;
 
     uint32_t *players = (uint32_t *)(uintptr_t)(node + 0x2c);
@@ -54,9 +80,6 @@ static void host_title_msg(Cpu *c) {
     int32_t lx = 0, ly = 0, rx = 0, ry = 0;
     input_poll_player(0, &btns, &lx, &ly, &rx, &ry);
     int hold_l1 = (btns & BTN_L1) != 0;
-    int pads = connected_players();
-    const char *fp = cfg_get("MKW_FREEROAM_PLAYERS");
-    int forced = fp && *fp ? atoi(fp) : 0;
 
     if (*mode == 3 && *players == 2) {
         uint32_t want = (forced >= 2 && forced <= 4) ? (uint32_t)forced : (uint32_t)(pads >= 2 ? pads : 2);

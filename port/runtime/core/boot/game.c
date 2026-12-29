@@ -246,7 +246,17 @@ static int auto_interval(uint64_t obj) {
         side = b;
     }
     a.median_up = !RT_KNOB_ON(loss_mode);
-    fps_auto_cap(&a, race_scene_on() ? 0 : OUT_OF_RACE_MAX * n / 60);   // 20 and 15 only in a race (host_frame_update)
+    a.fg = vk_fg_wanted();
+    int in_race = race_scene_on();
+    if (!in_race && frame_logic_hz() == 60) {
+        if (a.iv != 1) {
+            rt_log("game: auto interval %d -> 1 (out of a race: native 60 fps)", a.iv);
+            fps_auto_reset(&a), a.hz = n;
+        }
+        last = kern_now_ns(), last_steps = atomic_load_explicit(&steps, memory_order_relaxed);
+        return 1;
+    }
+    fps_auto_cap(&a, in_race ? 0 : OUT_OF_RACE_MAX * n / 60);   // 20 and 15 only in a race (host_frame_update)
     uint64_t now = kern_now_ns(), t = atomic_load_explicit(&steps, memory_order_relaxed);
     double ms = (double)*(const int64_t *)(uintptr_t)(obj + FRAME_MEASURED) * RT_TICK_NS / 1e6;
     double real = last ? (now - last) / 1e6 / turbo_speed() : 0, game = last ? (t - last_steps) * 1000.0 / n : -1;
@@ -270,8 +280,10 @@ static int auto_interval(uint64_t obj) {
 // got interval 1 at 120 Hz, 1/120 s of game time, and the game ran at half speed; the controller's interval always.
 static int auto_want(uint64_t obj) {
     int iv = auto_interval(obj);
-    if (vk_fg_wanted() || frame_logic_hz() != 60) return iv;
-    return iv > OUT_OF_RACE_MAX && race_scene_on() ? iv : 0;
+    if (frame_logic_hz() != 60) return iv;
+    if (!race_scene_on()) return 0;
+    if (vk_fg_wanted()) return iv;
+    return iv > OUT_OF_RACE_MAX ? iv : 0;
 }
 
 // The game thread, once per frame: MKW_FPS into the fixed interval, then the game's own function. saved: the game's

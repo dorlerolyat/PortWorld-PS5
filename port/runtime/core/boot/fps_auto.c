@@ -167,7 +167,9 @@ static int trial_step(FpsAuto *a, double v) {
     // race's time at 30 as it was (fta-219-1/2, 26/11/2026, two Grand Prix with the A/B blocks one way and the other:
     // -0.05 points, the scenes' part 7.4) for 0.9 more changes a minute: in the game the rule that comes down left 30
     // within 10 s in 6 of 11 stretches, sooner than a closed loop on frames recorded at 60 had it
-    if (a->iv <= slow || a->iv >= 32 || !(a->held & ((1u << a->iv) - 1)) || v > a->iv * period_ms(a) * UP_MARGIN)
+    int fg_retry = a->fg && a->iv == slow && a->n >= UP_FRAMES && median(a, UP_FRAMES) <= 1.30 * period_ms(a);
+    if (!fg_retry && (a->iv <= slow || a->iv >= 32 || !(a->held & ((1u << a->iv) - 1)) ||
+                      v > a->iv * period_ms(a) * UP_MARGIN))
         return 0;
     if (!a->trial_s) a->trial_s = TRIAL_FIRST_S;
     if (!a->trial_wait) a->trial_wait = frames_of(a, a->trial_s, a->iv);

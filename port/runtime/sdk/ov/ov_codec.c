@@ -202,10 +202,18 @@ static void push_frame(Dec *d, uint8_t *nv12, uint32_t w, uint32_t h, int64_t pt
     TRACE(T_FRAME, "decoder %u frame %llu %ux%u eos %d", d->id, (unsigned long long)f->ord, w, h, eos);
 }
 
+// A libvpx built without threads (the PS5's, --disable-multithread) must not get row multithreading: its row job queue
+// then waits for jobs with a no-op condition wait, and vp9_jobq_dequeue spins forever on the first frame.
 static int vpx_open(Dec *d) {
-    vpx_codec_dec_cfg_t cfg = {.threads = 4};
+    static int threaded = -1;
+    if (threaded < 0) {
+        const char *b = vpx_codec_build_config();
+        threaded = !(b && strstr(b, "--disable-multithread"));
+        if (!threaded) rt_log("codec: libvpx built without threads: VP9 decodes on one thread, no row multithreading");
+    }
+    vpx_codec_dec_cfg_t cfg = {.threads = threaded ? 4 : 1};
     if (vpx_codec_dec_init(&d->vpx, vpx_codec_vp9_dx(), &cfg, 0) != VPX_CODEC_OK) return 0;
-    vpx_codec_control(&d->vpx, VP9D_SET_ROW_MT, 1);
+    if (threaded) vpx_codec_control(&d->vpx, VP9D_SET_ROW_MT, 1);
     d->live = 1;
     return 1;
 }
@@ -395,7 +403,9 @@ static void ov_vp9_fini(Cpu *c) {
     d->stop = 1;
     plat_cond_broadcast(&d->cv);
     plat_mutex_unlock(&lock);
+    int away = kern_core_away();
     plat_thread_join(d->thread);
+    kern_core_back(&away);
     queue_drop(d);
     free(d->queue);
     if (d->live) vpx_codec_destroy(&d->vpx);
@@ -423,12 +433,14 @@ static void ov_vp9_ok(Cpu *c) { (void)dec_of(c, 0); ret_x(c, 0); }   // Start, S
 
 static void ov_vp9_flush(Cpu *c) {   // drops what was submitted and not decoded
     Dec *d = dec_of(c, 0);
+    int away = kern_core_away();
     plat_mutex_lock(&lock);
     queue_drop(d);
     while (d->busy) plat_cond_wait(&d->cv, &lock);
     if (d->live) vpx_codec_destroy(&d->vpx), d->live = 0;
     vpx_open(d);
     plat_mutex_unlock(&lock);
+    kern_core_back(&away);
     ret_x(c, 0);
 }
 

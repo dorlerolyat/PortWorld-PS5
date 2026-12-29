@@ -13,28 +13,46 @@ sparse_images = 0
 ; Terrain arrays (8192x8192x68) only receive levels <=1024: tex_array_max=1024 saves ~825 MiB VRAM with zero visual loss
 tex_max = 2048
 tex_array_max = 1024
-; Crisp full-res textures (auto-drops only if VMA allocations >85% of budget)
-tex_quality = dynamic
+; Drop 1 top mip level on ASTC textures >=256px (huge VRAM savings; looks great in 4P split-screen quarters)
+tex_drop = 1
+tex_quality = half
 ; Off on PS5 UMA: RADV heapUsage includes the 4 GB guest heap so tex_pressure saw "spilled" constantly
 tex_pressure = 0
-gpu_mem_limit = 6144
+; 3840 MiB total cap (heap 1 = 3072, heap 0 = 768): fits 720p + half-res ASTC (~2.95 GiB heap1 peak) with
+; zero spillover into heap0 and zero staging OOM stalls, while keeping ~1 GiB+ direct RAM free in GP/4P
+gpu_mem_limit = 3840
+gpu_mem_limit_heap1 = 3072
+gpu_mem_limit_heap0 = 768
+; Don't allocate an extra 256 MiB past gpu_mem_limit on 12 GiB UMA
+tex_past_mib = 0
+; Allow RADV device memory to use non-contiguous pieces when direct RAM fragments over long sessions
+ps5_radv_pieces = 1
 tex_released_mib = 128
 vram_headroom = 0
 ps5_write_watch = 1
 ps5_tsc = 1
 depth_clear_all = 0
-; Emergency-only cold page reclaim (asleep until <640 MiB free)
+; In-RAM cold page reclaim (no /data/ swap: PS5 /data/ I/O caused 2.8-4.6 s stalls on read-back)
 ps5_reclaim = 1
+ps5_zpool_flex_mib = 192
+ps5_swap = 0
 
 ; Eliminate periodic 200ms SSD fsync stalls & GPU breadcrumb overhead
 ps5_log_fsync_ms = 0
 gpu_crumbs = 0
 
-; Crisp 1080p internal rendering (matches original PortWorld-PS5; GPU only uses 4.4 ms/frame!)
-resolution = 1080
+; Crisp visuals with ~1.5+ GiB extra RAM headroom in 2P/4P: 720p (1108p 3D supersampled) + 16x AF + CAS 60
+resolution = 720
+aniso = 16
+cas = on
+cas_sharpness = 60
 
-; Pacing & split-screen performance (auto: 60fps in 1P/2P, real-time 1.00x 30fps in 3P/4P with no slow-motion)
+; Pacing & split-screen performance (auto: 60fps in 1P/2P, real-time 1.00x 30fps native in 3P/4P)
 fps = auto
+; GPU optical-flow framegen: off in 1P/2P (60fps native), 2x in 3P/4P (30 native -> 60fps display, sharp HUD)
+framegen = auto
+fg_engine = flow
+fg_hud = own
 submit_catchup = 0
 shadow_draws = auto
 shadow_auto_runs = 2

@@ -41,9 +41,10 @@ static void node_start(Cpu *c, int k) {
     if (role == RT_RACE_ARM) armed = 1, in_race = 0;
     else if (role == RT_RACE_START && armed) armed = 0, in_race = 1;
     else if (role == RT_RACE_LEAVE) armed = free_armed = 0, in_race = 0;
-    else if (role == RT_RACE_FREE_ARM) free_armed = 1, in_race = 0;
+    else if (role == RT_RACE_FREE_ARM) free_armed = 1, in_race = 1;
     // ChatUIReady starts at a race's finish (the standings over the course, vf1) and when free roam begins, right
-    // after ReadyFreeRun (fl124a/b/f): free roam is driving, so it counts as a race
+    // after ReadyFreeRun (fl124a/b/f): free roam is driving, so it counts as a race. LAN Free Roam enters
+    // ReadyFreeRun without ChatUIReady, so arming sets in_race immediately as well.
     else if (role == RT_RACE_CHAT) in_race = free_armed, free_armed = armed = 0;
     if (in_race) on_course = 1;
     else if (role == RT_RACE_ARM || role == RT_RACE_LEAVE || role == RT_RACE_FREE_ARM) on_course = 0;

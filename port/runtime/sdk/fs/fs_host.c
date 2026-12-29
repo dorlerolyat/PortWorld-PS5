@@ -42,7 +42,13 @@
 enum { M_FREE, M_SAVE, M_TEMP, M_CACHE, M_SAVE_RO };   // M_SAVE: the working copy; M_SAVE_RO: the committed save
 
 typedef struct { int kind; char name[32]; char root[1024]; } Mount;
-typedef struct { PlatFile *h; int mode, save; } File;   // h NULL = free; save: on a save-data mount
+typedef struct {
+    PlatFile *h;
+    int mode, save;
+#ifdef __PROSPERO__
+    char *save_rel;
+#endif
+} File;   // h NULL = free; save: on a save-data mount
 typedef struct { char *name; int kind; uint64_t size; } Listed;
 typedef struct { Listed *e; int n, next, mode, used; } Dir;   // the directory's entries at open; used 0 = free
 
@@ -105,6 +111,59 @@ static void save_touched(void) {
     plat_xchg64(&save_changed_ns, (int64_t)plat_now_ns());
     plat_xchg32(&save_dirty, 1);
 }
+
+#ifdef __PROSPERO__
+// PS5 title sandbox refuses link(2) (EPERM), so full-tree commits copy all 55+ MiB of unchanged Reenactors/*.rp
+// replays on every CommitSaveData (55+ s per commit, stalling post-race menus for minutes in save_wait_commit).
+// Track only modified relative paths under work_root and sync them atomically per file into save_root.
+#define PS5_DIRTY_CAP 128
+static PlatMutex ps5_dirty_lock = PLAT_MUTEX_INIT;
+static char ps5_dirty_paths[PS5_DIRTY_CAP][512];
+static int ps5_dirty_count;
+static int ps5_dirty_full;
+
+static void ps5_dirty_reset(void) {
+    plat_mutex_lock(&ps5_dirty_lock);
+    ps5_dirty_count = 0;
+    ps5_dirty_full = 0;
+    plat_mutex_unlock(&ps5_dirty_lock);
+}
+
+static void ps5_mark_dirty_rel(const char *rel) {
+    if (!rel || !*rel) {
+        plat_mutex_lock(&ps5_dirty_lock);
+        ps5_dirty_full = 1;
+        plat_mutex_unlock(&ps5_dirty_lock);
+        return;
+    }
+    size_t len = strlen(rel);
+    plat_mutex_lock(&ps5_dirty_lock);
+    if (!ps5_dirty_full) {
+        if (len >= sizeof ps5_dirty_paths[0]) {
+            ps5_dirty_full = 1;
+        } else {
+            int found = 0;
+            for (int i = 0; i < ps5_dirty_count; i++) {
+                if (!strcmp(ps5_dirty_paths[i], rel)) {
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found) {
+                if (ps5_dirty_count < PS5_DIRTY_CAP) strcpy(ps5_dirty_paths[ps5_dirty_count++], rel);
+                else ps5_dirty_full = 1;
+            }
+        }
+    }
+    plat_mutex_unlock(&ps5_dirty_lock);
+}
+
+static void ps5_mark_dirty_path(const char *host_p) {
+    size_t wl = strlen(work_root);
+    if (wl && !strncmp(host_p, work_root, wl) && host_p[wl] == '/') ps5_mark_dirty_rel(host_p + wl + 1);
+    else ps5_mark_dirty_rel(NULL);
+}
+#endif
 int fs_save_busy(void) {
     if (plat_cas32(&save_writers, 0, 0) > 0) return 1;
     return plat_cas32(&save_dirty, 0, 0) &&
@@ -520,6 +579,37 @@ static void save_recover(void) {
                         : "completed a finished commit";
     if (work_clear() && !strcmp(did, "nothing to recover"))
         did = "dropped the last run's working copy (changes after its last Commit)";
+#ifdef __PROSPERO__
+    // Clean any leftover per-file atomic staging files from an interrupted incremental commit.
+    if (exists(save_root)) {
+        // Walk up to two levels (save_root and Play/Reenactors subdirectories).
+        Listing top;
+        if (!list_dir(save_root, &top)) {
+            for (int i = 0; i < top.n; i++) {
+                char *p = join(save_root, top.e[i].name);
+                size_t nl = strlen(top.e[i].name);
+                if (top.e[i].kind == PLAT_FS_FILE && nl > 7 && !strcmp(top.e[i].name + nl - 7, ".mkwtmp")) {
+                    plat_fs_unlink(p);
+                } else if (top.e[i].kind == PLAT_FS_DIR) {
+                    Listing sub;
+                    if (!list_dir(p, &sub)) {
+                        for (int j = 0; j < sub.n; j++) {
+                            size_t sl = strlen(sub.e[j].name);
+                            if (sub.e[j].kind == PLAT_FS_FILE && sl > 7 && !strcmp(sub.e[j].name + sl - 7, ".mkwtmp")) {
+                                char *q = join(p, sub.e[j].name);
+                                plat_fs_unlink(q);
+                                free(q);
+                            }
+                        }
+                        listing_free(sub.e, sub.n);
+                    }
+                }
+                free(p);
+            }
+            listing_free(top.e, top.n);
+        }
+    }
+#endif
     rt_log("host save recovery: %s", did);
 }
 
@@ -530,14 +620,139 @@ static void work_create(void) {
     if (remove_tree(work_root) || copy_tree(newest_save(), work_root, NULL, 0, &n, &linked, &bytes))
         rt_fatal("fs: cannot make the save working copy in %s: the game must be able to write there without administrator "
                  "rights (move its folder out of Program Files)", work_root);
+#ifdef __PROSPERO__
+    ps5_dirty_reset();
+#endif
     rt_log("host save working copy: %d files, %.1f MiB", n, bytes / 1048576.0);
 }
 
 // The last save unmount: changes no Commit took are dropped.
 static void work_discard(void) {
     if (plat_xchg32(&save_dirty, 0)) rt_log("fs: save unmounted without Commit; changes discarded");
+#ifdef __PROSPERO__
+    ps5_dirty_reset();
+#endif
     if (remove_tree(work_root)) rt_log("fs: save working copy not fully deleted (a file still open?)");
 }
+
+#ifdef __PROSPERO__
+static int ps5_sync_file(const char *src, const char *dst, int *written, int *skipped, uint64_t *bytes) {
+    if (exists(dst) && plat_fs_kind(dst) == PLAT_FS_FILE && same_file(src, dst)) {
+        ++*skipped;
+        return 0;
+    }
+    const char *slash = strrchr(dst, '/');
+    if (slash && slash > dst) {
+        char parent[PATH_CAP];
+        size_t pl = (size_t)(slash - dst);
+        if (pl < sizeof parent) {
+            memcpy(parent, dst, pl);
+            parent[pl] = 0;
+            make_dirs(parent);
+        }
+    }
+    if (plat_fs_kind(dst) == PLAT_FS_DIR) remove_tree(dst);
+    char tmp[PATH_CAP + 16];
+    if (snprintf(tmp, sizeof tmp, "%s.mkwtmp", dst) >= (int)sizeof tmp) return -1;
+    plat_fs_unlink(tmp);
+    if (copy_file(src, tmp, 1, bytes)) {
+        plat_fs_unlink(tmp);
+        return -1;
+    }
+    if (!plat_file_replace(tmp, dst)) {
+        plat_fs_unlink(tmp);
+        return -1;
+    }
+    ++*written;
+    return 0;
+}
+
+static int ps5_sync_tree(const char *src_dir, const char *dst_dir, int *written, int *skipped, int *deleted,
+                         uint64_t *bytes) {
+    make_dirs(dst_dir);
+    Listing ls;
+    if (list_dir(src_dir, &ls)) return -1;
+    int bad = 0;
+    for (int i = 0; i < ls.n && !bad; i++) {
+        if (ls.e[i].kind == PLAT_FS_LINK) continue;
+        char *s = join(src_dir, ls.e[i].name), *d = join(dst_dir, ls.e[i].name);
+        if (ls.e[i].kind == PLAT_FS_DIR) bad = ps5_sync_tree(s, d, written, skipped, deleted, bytes);
+        else bad = ps5_sync_file(s, d, written, skipped, bytes);
+        free(s);
+        free(d);
+    }
+    listing_free(ls.e, ls.n);
+    if (bad) return -1;
+    Listing ld;
+    if (!list_dir(dst_dir, &ld)) {
+        for (int i = 0; i < ld.n; i++) {
+            char *s = join(src_dir, ld.e[i].name), *d = join(dst_dir, ld.e[i].name);
+            if (!exists(s)) {
+                remove_tree(d);
+                ++*deleted;
+            }
+            free(s);
+            free(d);
+        }
+        listing_free(ld.e, ld.n);
+    }
+    return 0;
+}
+
+static uint32_t ps5_save_commit_locked(void) {
+    uint64_t t0 = plat_now_ns(), bytes = 0;
+    int written = 0, skipped = 0, deleted = 0;
+    static char local_paths[PS5_DIRTY_CAP][512];   // serialized by tx_lock; keep off thread stack
+    int local_count = 0, local_full = 0;
+    plat_mutex_lock(&ps5_dirty_lock);
+    local_full = ps5_dirty_full;
+    local_count = ps5_dirty_count;
+    if (!local_full && local_count > 0) memcpy(local_paths, ps5_dirty_paths, (size_t)local_count * sizeof local_paths[0]);
+    ps5_dirty_full = 0;
+    ps5_dirty_count = 0;
+    plat_xchg32(&save_dirty, 0);
+    plat_mutex_unlock(&ps5_dirty_lock);
+
+    if (!local_full && local_count == 0) {
+        rt_log("fs commit save (ps5): nothing dirty, in %.0f ms", (plat_now_ns() - t0) / 1e6);
+        return 0;
+    }
+    make_dirs(save_root);
+    int bad = 0;
+    if (local_full) {
+        bad = ps5_sync_tree(work_root, save_root, &written, &skipped, &deleted, &bytes);
+    } else {
+        for (int i = 0; i < local_count && !bad; i++) {
+            char *src = join(work_root, local_paths[i]);
+            char *dst = join(save_root, local_paths[i]);
+            int kind = plat_fs_kind(src);
+            if (kind == PLAT_FS_MISSING) {
+                if (exists(dst)) {
+                    remove_tree(dst);
+                    deleted++;
+                }
+            } else if (kind == PLAT_FS_DIR) {
+                if (plat_fs_kind(dst) == PLAT_FS_FILE) plat_fs_unlink(dst);
+                make_dirs(dst);
+            } else if (kind == PLAT_FS_FILE) {
+                bad = ps5_sync_file(src, dst, &written, &skipped, &bytes);
+            }
+            free(src);
+            free(dst);
+        }
+    }
+    if (bad) {
+        rt_log("fs: ps5 incremental save commit failed; retrying full sync next commit");
+        plat_mutex_lock(&ps5_dirty_lock);
+        ps5_dirty_full = 1;
+        plat_mutex_unlock(&ps5_dirty_lock);
+        return FS_R_INVALID_ARGUMENT;
+    }
+    rt_log("fs commit save (ps5): %d written (%.2f MiB), %d unchanged, %d deleted%s, in %.0f ms",
+           written, bytes / 1048576.0, skipped, deleted, local_full ? " [full]" : "", (plat_now_ns() - t0) / 1e6);
+    return 0;
+}
+#endif
 
 // Commit of the save mount, tx_lock held. Steps (1) to (5) above; a failure before (2) leaves the newest save as it
 // was, one after it leaves the commit waiting in ready_root.
@@ -597,7 +812,21 @@ void fs_save_flush(void) { save_wait_commit(); }
 
 static uint32_t commit_run(void) {
     plat_mutex_lock(&tx_lock);
-    uint32_t r = save_commit_locked();
+    uint32_t r = 0;
+#ifdef __PROSPERO__
+    for (;;) {
+        r = tx_crash_at ? save_commit_locked() : ps5_save_commit_locked();
+        if (r || !plat_cas32(&save_dirty, 0, 0)) break;
+    }
+    plat_dec32(&save_writers);
+    plat_mutex_unlock(&tx_lock);
+    plat_mutex_lock(&pend_lock);
+    commit_pending = 0;
+    plat_cond_broadcast(&pend_cv);
+    plat_mutex_unlock(&pend_lock);
+    return r;
+#else
+    r = save_commit_locked();
     plat_dec32(&save_writers);
     plat_mutex_unlock(&tx_lock);
     plat_mutex_lock(&pend_lock);
@@ -605,10 +834,12 @@ static uint32_t commit_run(void) {
     plat_mutex_unlock(&pend_lock);
     plat_cond_broadcast(&pend_cv);
     return r;
+#endif
 }
 
 static void commit_main(void *arg) {
     (void)arg;
+    plat_thread_background();
     commit_run();
     return;
 }
@@ -618,6 +849,29 @@ static uint32_t save_commit(void) {
         plat_xchg32(&save_dirty, 0);
         return 0;
     }
+#ifdef __PROSPERO__
+    // On PS5, back-to-back CommitSaveData calls (e.g. post-race) would otherwise block the game thread
+    // for 60+ s waiting on /data/ writes. Coalesce into the active background commit so menus stay instant.
+    static int quiet;
+    plat_mutex_lock(&pend_lock);
+    if (commit_pending) {
+        plat_mutex_unlock(&pend_lock);
+        return 0;
+    }
+    if (!plat_cas32(&save_dirty, 0, 0)) {
+        plat_mutex_unlock(&pend_lock);
+        if (!quiet++) rt_log("fs commit save: nothing changed (logged once)");
+        return 0;
+    }
+    plat_inc32(&save_writers);   // fs_save_busy until the thread is done
+    commit_pending = 1;
+    plat_mutex_unlock(&pend_lock);
+    if (plat_thread_spawn(commit_main, NULL, "save commit", 0)) {
+        return 0;
+    }
+    rt_log("fs: cannot start the save commit thread; committing on the game thread");
+    return commit_run();
+#else
     save_wait_commit();   // the previous Commit
     static int quiet;
     if (!plat_cas32(&save_dirty, 0, 0)) {
@@ -631,6 +885,7 @@ static uint32_t save_commit(void) {
     }
     rt_log("fs: cannot start the save commit thread; committing on the game thread");
     return commit_run();
+#endif
 }
 
 // ---- the profile RecompLauncher's game folder left behind
@@ -822,7 +1077,12 @@ static uint32_t save_change_path(const char *path, char *out, size_t cap) {
     int kind = M_FREE;
     uint32_t r = host_path_kind(path, out, cap, &kind);
     if (!r && kind == M_SAVE_RO) return FS_R_UNSUPPORTED_OPEN;
-    if (!r && kind == M_SAVE) save_touched();
+    if (!r && kind == M_SAVE) {
+        save_touched();
+#ifdef __PROSPERO__
+        ps5_mark_dirty_path(out);
+#endif
+    }
     return r;
 }
 
@@ -1007,8 +1267,12 @@ static void unlock_on_open(const char *host_path, int kind) {
     }
     uint64_t size = 0;
     uint8_t *data = plat_file_read(host_path, &size);
-    if (data && unlock_save(data, size) && !plat_file_write_atomic(host_path, data, size))
-        rt_log("unlock: cannot write %s", host_path);
+    if (data && unlock_save(data, size)) {
+        if (!plat_file_write_atomic(host_path, data, size)) rt_log("unlock: cannot write %s", host_path);
+#ifdef __PROSPERO__
+        else ps5_mark_dirty_path(host_path);
+#endif
+    }
     free(data);
 }
 
@@ -1031,19 +1295,36 @@ static uint32_t open_file(uint64_t *out, const char *path, int mode) {
     int err = 0;
     PlatFile *f = plat_fs_open(p, (mode & FS_OPEN_WRITE) != 0, &err);
     if (!f) return fs_result(err);
+#ifdef __PROSPERO__
+    char *save_rel = NULL;
+    if (save_writer) {
+        size_t wl = strlen(work_root);
+        if (wl && !strncmp(p, work_root, wl) && p[wl] == '/') save_rel = strdup(p + wl + 1);
+    }
+#endif
     plat_mutex_lock(&lock);
     for (int i = 0; i < NFILES; i++)
         if (!files[i].h) {
+#ifdef __PROSPERO__
+            files[i] = (File){f, mode, save_writer, save_rel};
+#else
             files[i] = (File){f, mode, save_writer};
+#endif
             *out = FILE_BASE + (uint64_t)i;
             plat_mutex_unlock(&lock);
             if (save_writer) {
                 plat_inc32(&save_writers);
                 save_touched();
+#ifdef __PROSPERO__
+                ps5_mark_dirty_path(p);
+#endif
             }
             return 0;
         }
     plat_mutex_unlock(&lock);
+#ifdef __PROSPERO__
+    free(save_rel);
+#endif
     rt_fatal("fs: host file handle table full (%d)", NFILES);
 }
 
@@ -1080,7 +1361,16 @@ static uint32_t write_file(uint64_t h, int64_t offset, const void *buffer, uint6
     PlatFileId id;
     if (!plat_file_id(f, &id)) rt_fatal("fs: host save size");
     if ((uint64_t)offset + size > id.size && !(mode & FS_OPEN_APPEND)) return FS_R_APPEND_REQUIRED;
-    if (file->save) save_touched();
+    if (file->save) {
+        save_touched();
+#ifdef __PROSPERO__
+        char rel[512] = "";
+        plat_mutex_lock_shared(&lock);
+        if (file->save_rel) snprintf(rel, sizeof rel, "%s", file->save_rel);
+        plat_mutex_unlock_shared(&lock);
+        ps5_mark_dirty_rel(rel[0] ? rel : NULL);
+#endif
+    }
     mem_io_read((uint64_t)(uintptr_t)buffer, size);   // the kernel reads it: committed, no trapped page (memory.c)
     for (uint64_t done = 0; done < size;) {
         uint32_t chunk = size - done > 0x40000000 ? 0x40000000 : (uint32_t)(size - done);
@@ -1107,7 +1397,16 @@ static uint32_t set_file_size(uint64_t h, int64_t size) {
     File *file = size < 0 ? NULL : file_of(h, &f, &mode);
     if (!file) return FS_R_INVALID_ARGUMENT;
     if (!(mode & FS_OPEN_WRITE)) return FS_R_OPEN_MODE;
-    if (file->save) save_touched();
+    if (file->save) {
+        save_touched();
+#ifdef __PROSPERO__
+        char rel[512] = "";
+        plat_mutex_lock_shared(&lock);
+        if (file->save_rel) snprintf(rel, sizeof rel, "%s", file->save_rel);
+        plat_mutex_unlock_shared(&lock);
+        ps5_mark_dirty_rel(rel[0] ? rel : NULL);
+#endif
+    }
     return fs_result(plat_file_set_size(f, (uint64_t)size));
 }
 
@@ -1128,13 +1427,22 @@ static void close_file(uint64_t h) {
     plat_mutex_lock(&lock);
     PlatFile *f = files[h - FILE_BASE].h;
     int save = files[h - FILE_BASE].save;
+#ifdef __PROSPERO__
+    char *save_rel = files[h - FILE_BASE].save_rel;
+#endif
     files[h - FILE_BASE] = (File){0};
     plat_mutex_unlock(&lock);
     plat_file_close(f);
     if (save) {
         save_touched();
+#ifdef __PROSPERO__
+        ps5_mark_dirty_rel(save_rel);
+#endif
         plat_dec32(&save_writers);
     }
+#ifdef __PROSPERO__
+    free(save_rel);
+#endif
 }
 
 static uint32_t create_file(const char *path, int64_t size) {
@@ -1161,7 +1469,7 @@ static uint32_t delete_file(const char *path) {
 static uint32_t rename_file(const char *from, const char *to) {
     char a[PATH_CAP], b[PATH_CAP];
     uint32_t r = save_change_path(from, a, sizeof a);
-    if (!r) r = host_path(to, b, sizeof b);
+    if (!r) r = save_change_path(to, b, sizeof b);
     if (r) return r;
     size_t n = strcspn(from, ":");
     if (strcspn(to, ":") != n || strncmp(from, to, n)) return FS_R_INVALID_PATH;   // across mounts

@@ -432,6 +432,7 @@ typedef struct {
     double lost, lost_held;
     int cap;         // the slowest interval the caller uses now, 0: none (fps_auto_cap)
     int median_up;   // 1: up on the median alone, without the game time lost (the rule before it; set by the caller)
+    int fg;          // 1: frame generation wanted; allow 30->60 trial when measured frames are near 60 fps
 } FpsAuto;
 void fps_auto_reset(FpsAuto *a);   // interval 1, no history
 void fps_auto_cap(FpsAuto *a, int cap);   // the slowest interval in use now (out of a race: 30 fps), 0 none

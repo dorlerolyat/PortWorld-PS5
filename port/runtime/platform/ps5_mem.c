@@ -3302,15 +3302,15 @@ static void *ps5_reclaim_thread(void *arg) {
         uint64_t lrg_mib = ps5_largest_free_mib();
         // p214: periodically return empty segments and free tops of libps5platform's 8 dlmalloc arenas only when
         // direct memory is actually getting tight (avoids periodic dlmalloc stalls during normal gameplay).
-        uint32_t trim_iv = (free_mib < 512 || lrg_mib < 96) ? 3u : 15u;
-        if (now >= 30u && (free_mib < 1024 || lrg_mib < 192) && now >= last_heap_trim_s + trim_iv) {
+        uint32_t trim_iv = (free_mib < 512 || lrg_mib < 32) ? 3u : 15u;
+        if (now >= 30u && (free_mib < 1024 || lrg_mib < 64) && now >= last_heap_trim_s + trim_iv) {
             last_heap_trim_s = now;
             plat_heap_trim();
         }
         // Emergency-only watermarks: stay completely asleep (0 big_lock contention, 0 fault wakes) while free direct
-        // memory is plentiful; only activate if long Free Roam play actually approaches OOM.
-        int urgent = free_mib < 384 || lrg_mib < 64;
-        int need = free_mib < 640 || lrg_mib < 128;
+        // memory is plentiful; with ps5_radv_pieces=1 + 4 MiB slabs, largest >= 32 MiB is healthy.
+        int urgent = free_mib < 384 || lrg_mib < 16;
+        int need = free_mib < 640 || lrg_mib < 32;
         if (now < 45u || !need || big_on <= 0) {
             sceKernelUsleep(1500000);
             continue;
